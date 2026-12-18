@@ -141,11 +141,16 @@ rot_status rot_cut_strips(const rot_image *img, uint32_t max_height, uint32_t se
 
 rot_status rot_align_estimate(const rot_image *prev, const rot_image *curr, uint32_t top_crop, uint32_t bottom_crop,
                               rot_align_result *out);
+rot_status rot_align_estimate_masked(const rot_image *prev, const rot_image *curr, uint32_t top_crop,
+                                     uint32_t bottom_crop, uint32_t prev_dmg_y0, uint32_t prev_dmg_y1,
+                                     uint32_t curr_dmg_y0, uint32_t curr_dmg_y1, rot_align_result *out);
 
 rot_tracker_config rot_tracker_config_default(void);
 rot_status rot_tracker_open(const rot_tracker_config *cfg, rot_tracker **out);
 void rot_tracker_close(rot_tracker *tracker);
 rot_status rot_tracker_push(rot_tracker *tracker, const rot_image *frame, bool cursor_damaged);
+rot_status rot_tracker_push_masked(rot_tracker *tracker, const rot_image *frame, uint32_t damaged_y0,
+                                   uint32_t damaged_y1);
 bool rot_tracker_is_locked(const rot_tracker *tracker);
 rot_status rot_tracker_assemble(rot_tracker *tracker, rot_image *out_image, rot_gap **out_gaps, size_t *out_gap_count,
                                 rot_tracker_stats *out_stats);

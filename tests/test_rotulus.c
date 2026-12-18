@@ -1,3 +1,5 @@
+#include "config.h"
+#include "cursor.h"
 #include "rotulus/rotulus.h"
 
 #include <assert.h>
@@ -172,10 +174,215 @@ static void test_pixel_conversion_and_png_roundtrip(void) {
     rot_image_free(&img);
 }
 
+static void paint_cursor_sprite(rot_image *img, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    for (uint32_t y = y0; y < y0 + h && y < img->height; ++y) {
+        uint8_t *row = img->rgba + (size_t)y * img->stride;
+        for (uint32_t x = x0; x < x0 + w && x < img->width; ++x) {
+            size_t off = (size_t)x * 4U;
+            bool dark = ((((x - x0) / 4U) + ((y - y0) / 4U)) & 1U) == 0U;
+            row[off + 0U] = dark ? 0U : 255U;
+            row[off + 1U] = 0U;
+            row[off + 2U] = dark ? 0U : 255U;
+            row[off + 3U] = 255U;
+        }
+    }
+}
+
+static void test_cursor_band_clamping_and_watcher(void) {
+    rot_rect region = {.x = 100, .y = 200, .width = 400, .height = 400};
+
+    /* Single centered pointer at 1.25x scale (frame_height = 500). */
+    rot_cursor_pos s1 = {.x = 250, .y = 300, .valid = true};
+    uint32_t y0 = 0U;
+    uint32_t y1 = 0U;
+    assert(rot_cursor_damaged_band(region, 500U, &s1, 1U, &y0, &y1));
+    assert(y0 == 105U);
+    assert(y1 == 175U);
+
+    /* Two samples (before/after grab) span the union of both bands. */
+    rot_cursor_pos moving[2] = {
+        {.x = 250, .y = 300, .valid = true},
+        {.x = 260, .y = 340, .valid = true},
+    };
+    assert(rot_cursor_damaged_band(region, 500U, moving, 2U, &y0, &y1));
+    assert(y0 == 105U);
+    assert(y1 == 225U);
+
+    /* Clamping at top edge (hotspot just above region top, tail still enters). */
+    rot_cursor_pos top_edge = {.x = 200, .y = 190, .valid = true};
+    assert(rot_cursor_damaged_band(region, 400U, &top_edge, 1U, &y0, &y1));
+    assert(y0 == 0U);
+    assert(y1 == 30U);
+
+    /* Clamping at bottom edge (hotspot just below region bottom, top margin still enters). */
+    rot_cursor_pos bot_edge = {.x = 200, .y = 605, .valid = true};
+    assert(rot_cursor_damaged_band(region, 400U, &bot_edge, 1U, &y0, &y1));
+    assert(y0 == 389U);
+    assert(y1 == 400U);
+
+    /* Sideways margin boundary: BESIDE=40 included on left, excluded beyond. */
+    rot_cursor_pos left_in = {.x = 60, .y = 300, .valid = true};
+    rot_cursor_pos left_out = {.x = 59, .y = 300, .valid = true};
+    rot_cursor_pos right_in = {.x = 539, .y = 300, .valid = true};
+    rot_cursor_pos right_out = {.x = 540, .y = 300, .valid = true};
+    assert(rot_cursor_damaged_band(region, 400U, &left_in, 1U, &y0, &y1));
+    assert(!rot_cursor_damaged_band(region, 400U, &left_out, 1U, &y0, &y1));
+    assert(rot_cursor_damaged_band(region, 400U, &right_in, 1U, &y0, &y1));
+    assert(!rot_cursor_damaged_band(region, 400U, &right_out, 1U, &y0, &y1));
+
+    /* Outside vertical margins returns false. */
+    rot_cursor_pos far_above = {.x = 200, .y = 160, .valid = true};
+    rot_cursor_pos far_below = {.x = 200, .y = 616, .valid = true};
+    assert(!rot_cursor_damaged_band(region, 400U, &far_above, 1U, &y0, &y1));
+    assert(!rot_cursor_damaged_band(region, 400U, &far_below, 1U, &y0, &y1));
+
+    /* JSON parser accepts whitespace, negative coordinates, and rejects malformed payloads. */
+    rot_cursor_pos parsed = {0};
+    const char *ok_json = "\n{\n    \"x\": -120,\n    \"y\": 410\n}\n";
+    assert(rot_cursor_parse_json(ok_json, strlen(ok_json), &parsed));
+    assert(parsed.valid && parsed.x == -120 && parsed.y == 410);
+    const char *bad_json = "{\"x\": 10}";
+    assert(!rot_cursor_parse_json(bad_json, strlen(bad_json), &parsed));
+
+    /* Watcher backs off permanently after 3 consecutive failures. */
+    rot_cursor_watcher w = {0};
+    rot_cursor_watcher_init_path(&w, "/tmp/rotulus-nonexistent-cursor.sock", 3U, 5);
+    assert(w.enabled);
+    assert(!rot_cursor_watcher_sample(&w).valid && w.enabled && w.silences == 1U);
+    assert(!rot_cursor_watcher_sample(&w).valid && w.enabled && w.silences == 2U);
+    assert(!rot_cursor_watcher_sample(&w).valid && !w.enabled && w.silences == 3U);
+    assert(!rot_cursor_watcher_sample(&w).valid && !w.enabled && w.silences == 3U);
+
+    /* Legacy capture.mask_cursor config key remains accepted without error. */
+    const char *cfg_tmp = "/tmp/rotulus-test-legacy-config.toml";
+    FILE *fp = fopen(cfg_tmp, "w");
+    assert(fp != NULL);
+    fputs("[capture]\nmask_cursor = false\nfps = 20\n", fp);
+    fclose(fp);
+    rot_config cfg = {0};
+    char err_buf[128] = "";
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK);
+    assert(fabs(cfg.fps - 20.0) < 1e-6);
+    remove(cfg_tmp);
+}
+
+static void test_cursor_alignment_and_assembly_avoidance(void) {
+    rot_image page = make_synthetic_page(480U, 900U, false, false);
+
+    /* (b) Alignment ignores a synthetic cursor painted inside the damaged band. */
+    rot_image prev = crop_rows(&page, 0U, 360U);
+    rot_image curr = crop_rows(&page, 64U, 360U);
+    /* Paint a high-contrast cursor sprite at the exact same screen band in both frames so
+       unmasked correlation is pulled toward dy=0 while masked alignment recovers dy=64. */
+    paint_cursor_sprite(&prev, 40U, 120U, 380U, 48U);
+    paint_cursor_sprite(&curr, 40U, 120U, 380U, 48U);
+
+    rot_align_result unmasked_res = {0};
+    assert(rot_align_estimate(&prev, &curr, 0U, 0U, &unmasked_res) == ROT_OK);
+    assert(unmasked_res.shift_y != 64);
+
+    rot_align_result masked_res = {0};
+    assert(rot_align_estimate_masked(&prev, &curr, 0U, 0U, 112U, 176U, 112U, 176U, &masked_res) == ROT_OK);
+    assert(!masked_res.blank_frame);
+    assert(masked_res.shift_y == 64);
+    assert(masked_res.confidence > 0.90f);
+
+    /* Also verify moving cursor in different vertical bands across frames. */
+    rot_image curr_moved = crop_rows(&page, 64U, 360U);
+    paint_cursor_sprite(&curr_moved, 100U, 220U, 260U, 48U);
+    rot_align_result moved_res = {0};
+    assert(rot_align_estimate_masked(&prev, &curr_moved, 0U, 0U, 112U, 176U, 212U, 276U, &moved_res) == ROT_OK);
+    assert(!moved_res.blank_frame);
+    assert(moved_res.shift_y == 64);
+    assert(moved_res.confidence > 0.90f);
+
+    rot_image_free(&prev);
+    rot_image_free(&curr);
+    rot_image_free(&curr_moved);
+
+    /* (c) Assembly replaces cursor-painted rows with clean rows from adjacent frames. */
+    rot_tracker_config cfg = rot_tracker_config_default();
+    rot_tracker *tr = NULL;
+    assert(rot_tracker_open(&cfg, &tr) == ROT_OK);
+
+    rot_image f0 = crop_rows(&page, 0U, 360U);
+    rot_image f1 = crop_rows(&page, 64U, 360U);
+    rot_image f2 = crop_rows(&page, 128U, 360U);
+    /* f0 damaged at doc [140, 172): f1 is clean there. */
+    paint_cursor_sprite(&f0, 120U, 140U, 40U, 32U);
+    /* f1 damaged at local [180, 212) (doc [244, 276)): both f0 and f2 are clean there. */
+    paint_cursor_sprite(&f1, 160U, 180U, 40U, 32U);
+    /* f2 damaged at local [60, 92) (doc [188, 220)): f1 is clean there (later damaged must not clobber earlier clean). */
+    paint_cursor_sprite(&f2, 200U, 60U, 40U, 32U);
+
+    assert(rot_tracker_push_masked(tr, &f0, 132U, 180U) == ROT_OK);
+    assert(rot_tracker_push_masked(tr, &f1, 172U, 220U) == ROT_OK);
+    assert(rot_tracker_push_masked(tr, &f2, 52U, 100U) == ROT_OK);
+
+    rot_image assembled = {0};
+    rot_gap *gaps = NULL;
+    size_t gap_count = 0U;
+    assert(rot_tracker_assemble(tr, &assembled, &gaps, &gap_count, NULL) == ROT_OK);
+    assert(gap_count == 0U);
+    assert(assembled.height == 128U + 360U);
+
+    /* Every assembled row must match the clean source page with zero cursor pixels remaining. */
+    for (uint32_t y = 0; y < assembled.height; ++y) {
+        assert(memcmp(assembled.rgba + (size_t)y * assembled.stride, page.rgba + (size_t)y * page.stride,
+                      (size_t)assembled.width * 4U) == 0);
+    }
+
+    free(gaps);
+    rot_image_free(&assembled);
+    rot_image_free(&f0);
+    rot_image_free(&f1);
+    rot_image_free(&f2);
+    rot_tracker_close(tr);
+
+    /* Fallback when every frame covering a row is damaged: row is still populated, never left blank. */
+    assert(rot_tracker_open(&cfg, &tr) == ROT_OK);
+    rot_image top_dmg = crop_rows(&page, 0U, 360U);
+    rot_image next_clean = crop_rows(&page, 80U, 360U);
+    paint_cursor_sprite(&top_dmg, 100U, 10U, 32U, 32U);
+    assert(rot_tracker_push_masked(tr, &top_dmg, 4U, 48U) == ROT_OK);
+    assert(rot_tracker_push_masked(tr, &next_clean, 0U, 0U) == ROT_OK);
+    assert(rot_tracker_assemble(tr, &assembled, &gaps, &gap_count, NULL) == ROT_OK);
+    assert(gap_count == 0U);
+    assert(memcmp(assembled.rgba + (size_t)20U * assembled.stride, top_dmg.rgba + (size_t)20U * top_dmg.stride,
+                  (size_t)assembled.width * 4U) == 0);
+
+    free(gaps);
+    rot_image_free(&assembled);
+    rot_tracker_close(tr);
+
+    /* Stationary duplicate frame with cursor moved away heals the initial keyframe's damaged band. */
+    assert(rot_tracker_open(&cfg, &tr) == ROT_OK);
+    rot_image top_clean = crop_rows(&page, 0U, 360U);
+    assert(rot_tracker_push_masked(tr, &top_dmg, 4U, 48U) == ROT_OK);
+    assert(rot_tracker_push_masked(tr, &top_clean, 0U, 0U) == ROT_OK);
+    assert(rot_tracker_push_masked(tr, &next_clean, 0U, 0U) == ROT_OK);
+    assert(rot_tracker_assemble(tr, &assembled, &gaps, &gap_count, NULL) == ROT_OK);
+    assert(gap_count == 0U);
+    for (uint32_t y = 0; y < assembled.height; ++y) {
+        assert(memcmp(assembled.rgba + (size_t)y * assembled.stride, page.rgba + (size_t)y * page.stride,
+                      (size_t)assembled.width * 4U) == 0);
+    }
+
+    free(gaps);
+    rot_image_free(&assembled);
+    rot_image_free(&top_dmg);
+    rot_image_free(&top_clean);
+    rot_image_free(&next_clean);
+    rot_tracker_close(tr);
+    rot_image_free(&page);
+}
+
 int main(void) {
     test_strips_blank_dividers_and_overlap();
     test_align_light_dark_and_tracker_gaps();
     test_pixel_conversion_and_png_roundtrip();
+    test_cursor_band_clamping_and_watcher();
+    test_cursor_alignment_and_assembly_avoidance();
     puts("test_rotulus: OK");
     return 0;
 }

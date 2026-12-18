@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "config.h"
+#include "cursor.h"
 #include "overlay.h"
 #include "rotulus/rotulus.h"
 #include "wayland_capture.h"
@@ -265,8 +266,6 @@ typedef struct cli_opts {
     bool notify;
     bool overlay_set;
     bool overlay;
-    bool mask_cursor_set;
-    bool mask_cursor;
     bool fps_set;
     double fps;
 } cli_opts;
@@ -409,8 +408,7 @@ static int cmd_shot(const cli_opts *opts, const rot_config *cfg) {
         return 2;
     }
     rot_image img = {0};
-    bool mask_cursor = opts->mask_cursor_set ? opts->mask_cursor : cfg->mask_cursor;
-    rot_status st = rot_wl_grab(wl, rect, mask_cursor, &img);
+    rot_status st = rot_wl_grab(wl, rect, &img);
     rot_wl_close(wl);
     if (st == ROT_ERR_MIXED_SCALE) {
         fprintf(stderr, "rotulus: region spans monitors with different scales (unsupported in v1)\n");
@@ -485,20 +483,28 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
         return 2;
     }
 
-    bool mask_cursor = opts->mask_cursor_set ? opts->mask_cursor : cfg->mask_cursor;
     bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
     double fps = opts->fps_set ? opts->fps : cfg->fps;
     double interval = (fps > 0.0) ? (1.0 / fps) : 0.066;
 
+    rot_cursor_watcher cursor_watcher = {0};
+    rot_cursor_watcher_init(&cursor_watcher);
+
+    rot_cursor_pos init_samples[2] = {0};
+    init_samples[0] = rot_cursor_watcher_sample(&cursor_watcher);
     rot_image first = {0};
-    st = rot_wl_grab(wl, rect, mask_cursor, &first);
+    st = rot_wl_grab(wl, rect, &first);
     if (st != ROT_OK) {
         rot_tracker_close(tr);
         rot_wl_close(wl);
         fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
         return 2;
     }
-    rot_tracker_push(tr, &first, false);
+    init_samples[1] = rot_cursor_watcher_sample(&cursor_watcher);
+    uint32_t init_dmg_y0 = 0U;
+    uint32_t init_dmg_y1 = 0U;
+    (void)rot_cursor_damaged_band(rect, first.height, init_samples, 2U, &init_dmg_y0, &init_dmg_y1);
+    rot_tracker_push_masked(tr, &first, init_dmg_y0, init_dmg_y1);
     rot_image_free(&first);
 
     rot_overlay *ov = NULL;
@@ -515,9 +521,15 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
             break;
         }
         double t0 = mono_seconds();
+        rot_cursor_pos samples[2] = {0};
+        samples[0] = rot_cursor_watcher_sample(&cursor_watcher);
         rot_image frame = {0};
-        if (rot_wl_grab(wl, rect, mask_cursor, &frame) == ROT_OK) {
-            rot_tracker_push(tr, &frame, false);
+        if (rot_wl_grab(wl, rect, &frame) == ROT_OK) {
+            samples[1] = rot_cursor_watcher_sample(&cursor_watcher);
+            uint32_t dmg_y0 = 0U;
+            uint32_t dmg_y1 = 0U;
+            (void)rot_cursor_damaged_band(rect, frame.height, samples, 2U, &dmg_y0, &dmg_y1);
+            rot_tracker_push_masked(tr, &frame, dmg_y0, dmg_y1);
             rot_image_free(&frame);
             if (ov != NULL) {
                 rot_overlay_set_locked(ov, rot_tracker_is_locked(tr));
@@ -685,12 +697,6 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-overlay") == 0) {
             opts.overlay_set = true;
             opts.overlay = false;
-        } else if (strcmp(a, "--mask-cursor") == 0) {
-            opts.mask_cursor_set = true;
-            opts.mask_cursor = true;
-        } else if (strcmp(a, "--no-mask-cursor") == 0) {
-            opts.mask_cursor_set = true;
-            opts.mask_cursor = false;
         } else if ((strcmp(a, "--copy") == 0 || strcmp(a, "--storage") == 0 || strcmp(a, "--memory-limit-mib") == 0 ||
                     strcmp(a, "--polarity") == 0 || strcmp(a, "--confidence") == 0 || strcmp(a, "--min-shift") == 0 ||
                     strcmp(a, "--overlay-color") == 0 || strcmp(a, "--overlay-width") == 0) &&

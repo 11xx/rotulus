@@ -13,7 +13,6 @@ typedef struct rot_config {
     double fps;
     float confidence;
     uint32_t min_shift;
-    bool mask_cursor;
     bool overlay_enabled;
     uint32_t overlay_color_rgba;
     uint32_t overlay_width;

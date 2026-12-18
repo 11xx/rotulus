@@ -20,6 +20,6 @@ rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap);
 rot_status rot_wl_resolve_output(const rot_wl_capture *cap, rot_rect region, char *out_name, size_t out_name_cap,
                                  rot_rect *out_local_rect);
 
-rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, bool mask_cursor, rot_image *out);
+rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, rot_image *out);
 
 #endif

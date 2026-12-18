@@ -35,7 +35,7 @@ PROTO_OBJS = \
 	build/proto/wlr-screencopy-unstable-v1.o
 
 CORE_SRCS = src/image.c src/strips.c src/align.c
-APP_SRCS = $(CORE_SRCS) src/config.c src/wayland_capture.c src/overlay.c src/main.c
+APP_SRCS = $(CORE_SRCS) src/config.c src/cursor.c src/wayland_capture.c src/overlay.c src/main.c
 
 .PHONY: all check core-test sanitized corpus install clean
 
@@ -83,12 +83,12 @@ build/rotulus: $(PROTO_HDRS) $(PROTO_OBJS) $(APP_SRCS) include/rotulus/rotulus.h
 	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(APP_SRCS) $(PROTO_OBJS) \
 		-o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/test_rotulus: $(CORE_SRCS) src/config.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
-	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
+build/test_rotulus: $(CORE_SRCS) src/config.c src/cursor.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c src/cursor.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
 
-build/test_rotulus_asan: $(CORE_SRCS) src/config.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
+build/test_rotulus_asan: $(CORE_SRCS) src/config.c src/cursor.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
+		$(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c src/cursor.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
 
 build/corpus_runner: $(CORE_SRCS) tests/corpus_runner.c include/rotulus/rotulus.h | build/proto
 	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(CORE_SRCS) tests/corpus_runner.c -o $@ $(PKG_PNG_LIBS) -lm

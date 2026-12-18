@@ -543,16 +543,14 @@ static const struct ext_image_copy_capture_frame_v1_listener ext_frm_listener = 
     .failed = ext_frm_failed,
 };
 
-static rot_status capture_output_ext(rot_wl_capture *cap, const wl_output_info *o, bool mask_cursor,
-                                     rot_image *out_full) {
+static rot_status capture_output_ext(rot_wl_capture *cap, const wl_output_info *o, rot_image *out_full) {
     struct ext_image_capture_source_v1 *src =
         ext_output_image_capture_source_manager_v1_create_source(cap->ext_source_mgr, o->output);
     if (src == NULL) {
         return ROT_ERR_WAYLAND;
     }
-    uint32_t opts = mask_cursor ? 0U : EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
     struct ext_image_copy_capture_session_v1 *sess =
-        ext_image_copy_capture_manager_v1_create_session(cap->ext_copy_mgr, src, opts);
+        ext_image_copy_capture_manager_v1_create_session(cap->ext_copy_mgr, src, 0U);
     if (sess == NULL) {
         ext_image_capture_source_v1_destroy(src);
         return ROT_ERR_WAYLAND;
@@ -707,10 +705,8 @@ static const struct zwlr_screencopy_frame_v1_listener wlr_frm_listener = {
     .buffer_done = wlr_buf_done,
 };
 
-static rot_status capture_output_wlr(rot_wl_capture *cap, const wl_output_info *o, bool mask_cursor,
-                                     rot_image *out_full) {
-    struct zwlr_screencopy_frame_v1 *frm =
-        zwlr_screencopy_manager_v1_capture_output(cap->wlr_mgr, mask_cursor ? 0 : 1, o->output);
+static rot_status capture_output_wlr(rot_wl_capture *cap, const wl_output_info *o, rot_image *out_full) {
+    struct zwlr_screencopy_frame_v1 *frm = zwlr_screencopy_manager_v1_capture_output(cap->wlr_mgr, 0, o->output);
     if (frm == NULL) {
         return ROT_ERR_WAYLAND;
     }
@@ -764,7 +760,7 @@ static rot_status capture_output_wlr(rot_wl_capture *cap, const wl_output_info *
     return st;
 }
 
-rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, bool mask_cursor, rot_image *out) {
+rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, rot_image *out) {
     if (cap == NULL || out == NULL || region.width == 0U || region.height == 0U) {
         return ROT_ERR_INVALID_ARG;
     }
@@ -799,10 +795,10 @@ rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, bool mask_cursor, r
         rot_image full = {0};
         st = ROT_ERR_UNSUPPORTED;
         if (cap->ext_copy_mgr != NULL && cap->ext_source_mgr != NULL) {
-            st = capture_output_ext(cap, o, mask_cursor, &full);
+            st = capture_output_ext(cap, o, &full);
         }
         if (st != ROT_OK && cap->wlr_mgr != NULL) {
-            st = capture_output_wlr(cap, o, mask_cursor, &full);
+            st = capture_output_wlr(cap, o, &full);
         }
         if (st != ROT_OK) {
             rot_image_free(&canvas);

@@ -13,7 +13,6 @@ rot_config rot_config_default(void) {
         .fps = 15.0,
         .confidence = 0.42f,
         .min_shift = 10U,
-        .mask_cursor = true,
         .overlay_enabled = true,
         .overlay_color_rgba = 0xF6C177FFU,
         .overlay_width = 4U,
@@ -129,7 +128,8 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             return true;
         }
         if (strcmp(key, "mask_cursor") == 0) {
-            if (!parse_bool_val(val, &cfg->mask_cursor)) {
+            bool ignored = true;
+            if (!parse_bool_val(val, &ignored)) {
                 snprintf(err_buf, err_cap, "invalid capture.mask_cursor: %s", val);
                 return false;
             }
