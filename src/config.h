@@ -1,0 +1,31 @@
+#ifndef ROTULUS_CONFIG_H
+#define ROTULUS_CONFIG_H
+
+#include "rotulus/rotulus.h"
+
+typedef enum rot_copy_mode {
+    ROT_COPY_NONE = 0,
+    ROT_COPY_PATH,
+    ROT_COPY_IMAGE,
+} rot_copy_mode;
+
+typedef struct rot_config {
+    double fps;
+    float confidence;
+    uint32_t min_shift;
+    bool mask_cursor;
+    bool overlay_enabled;
+    uint32_t overlay_color_rgba;
+    uint32_t overlay_width;
+    char output_dir[512];
+    rot_image_format format;
+    rot_copy_mode copy;
+    bool notify;
+} rot_config;
+
+rot_config rot_config_default(void);
+bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba);
+rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap);
+void rot_default_config_path(char *buf, size_t cap);
+
+#endif

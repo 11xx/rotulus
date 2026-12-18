@@ -1,0 +1,112 @@
+CC ?= gcc
+CLANG ?= clang
+PREFIX ?= $(HOME)/.local
+CFLAGS_BASE = -std=c11 -O2 -g -Iinclude -Isrc -isystem build/proto -isystem $(PREFIX)/include \
+    -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
+    -Wstrict-prototypes -Wmissing-prototypes -Wmissing-variable-declarations \
+    -Wvla -Wundef -Wcast-qual -Wwrite-strings -Wformat=2 -Wimplicit-fallthrough
+CFLAGS_STRICT = $(CFLAGS_BASE) -Werror
+CFLAGS_PROTO = -std=c11 -O2 -Ibuild/proto $(PKG_WL_CFLAGS)
+PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
+PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
+PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
+PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
+PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --cflags umber-shell-host umber)
+PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig pkg-config --static --libs umber-shell-host umber)
+
+PROTO_XML_EXT_TOP = /usr/share/wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
+PROTO_XML_EXT_SRC = /usr/share/wayland-protocols/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
+PROTO_XML_EXT_COPY = /usr/share/wayland-protocols/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml
+PROTO_XML_XDG_OUT = /usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml
+PROTO_XML_WLR_SC = proto/wlr-screencopy-unstable-v1.xml
+
+PROTO_HDRS = \
+	build/proto/ext-foreign-toplevel-list-v1-client-protocol.h \
+	build/proto/ext-image-capture-source-v1-client-protocol.h \
+	build/proto/ext-image-copy-capture-v1-client-protocol.h \
+	build/proto/xdg-output-unstable-v1-client-protocol.h \
+	build/proto/wlr-screencopy-unstable-v1-client-protocol.h
+
+PROTO_OBJS = \
+	build/proto/ext-foreign-toplevel-list-v1.o \
+	build/proto/ext-image-capture-source-v1.o \
+	build/proto/ext-image-copy-capture-v1.o \
+	build/proto/xdg-output-unstable-v1.o \
+	build/proto/wlr-screencopy-unstable-v1.o
+
+CORE_SRCS = src/image.c src/strips.c src/align.c
+APP_SRCS = $(CORE_SRCS) src/config.c src/wayland_capture.c src/overlay.c src/main.c
+
+.PHONY: all check core-test sanitized corpus install clean
+
+all: build/rotulus
+
+build/proto:
+	mkdir -p build/proto
+
+build/proto/ext-foreign-toplevel-list-v1-client-protocol.h: $(PROTO_XML_EXT_TOP) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/ext-foreign-toplevel-list-v1.c: $(PROTO_XML_EXT_TOP) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/ext-foreign-toplevel-list-v1.o: build/proto/ext-foreign-toplevel-list-v1.c build/proto/ext-foreign-toplevel-list-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/ext-image-capture-source-v1-client-protocol.h: $(PROTO_XML_EXT_SRC) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/ext-image-capture-source-v1.c: $(PROTO_XML_EXT_SRC) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/ext-image-capture-source-v1.o: build/proto/ext-image-capture-source-v1.c build/proto/ext-image-capture-source-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/ext-image-copy-capture-v1-client-protocol.h: $(PROTO_XML_EXT_COPY) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/ext-image-copy-capture-v1.c: $(PROTO_XML_EXT_COPY) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/ext-image-copy-capture-v1.o: build/proto/ext-image-copy-capture-v1.c build/proto/ext-image-copy-capture-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/xdg-output-unstable-v1-client-protocol.h: $(PROTO_XML_XDG_OUT) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/xdg-output-unstable-v1.c: $(PROTO_XML_XDG_OUT) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/xdg-output-unstable-v1.o: build/proto/xdg-output-unstable-v1.c build/proto/xdg-output-unstable-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/wlr-screencopy-unstable-v1-client-protocol.h: $(PROTO_XML_WLR_SC) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/wlr-screencopy-unstable-v1.c: $(PROTO_XML_WLR_SC) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/wlr-screencopy-unstable-v1.o: build/proto/wlr-screencopy-unstable-v1.c build/proto/wlr-screencopy-unstable-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/rotulus: $(PROTO_HDRS) $(PROTO_OBJS) $(APP_SRCS) include/rotulus/rotulus.h
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(APP_SRCS) $(PROTO_OBJS) \
+		-o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+
+build/test_rotulus: $(CORE_SRCS) src/config.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
+
+build/test_rotulus_asan: $(CORE_SRCS) src/config.c tests/test_rotulus.c include/rotulus/rotulus.h | build/proto
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -fsanitize=address,undefined -fno-omit-frame-pointer \
+		$(PKG_PNG_CFLAGS) $(CORE_SRCS) src/config.c tests/test_rotulus.c -o $@ $(PKG_PNG_LIBS) -lm
+
+build/corpus_runner: $(CORE_SRCS) tests/corpus_runner.c include/rotulus/rotulus.h | build/proto
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(CORE_SRCS) tests/corpus_runner.c -o $@ $(PKG_PNG_LIBS) -lm
+
+core-test: build/test_rotulus
+	./build/test_rotulus
+
+sanitized: build/test_rotulus_asan
+	ASAN_OPTIONS=detect_leaks=1 ./build/test_rotulus_asan
+
+corpus: build/corpus_runner
+	./build/corpus_runner
+
+check: build/rotulus core-test sanitized corpus
+
+install: build/rotulus
+	mkdir -p $(PREFIX)/bin
+	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
+
+clean:
+	rm -rf build

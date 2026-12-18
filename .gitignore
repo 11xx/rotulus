@@ -1,0 +1,7 @@
+build/
+*.o
+*.a
+/rotulus
+test_rotulus
+test_rotulus_asan
+corpus_runner
