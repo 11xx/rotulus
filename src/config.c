@@ -34,9 +34,15 @@ bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba) {
     if (len != 6U && len != 8U) {
         return false;
     }
+    for (size_t i = 0; i < len; ++i) {
+        if (!isxdigit((unsigned char)hex[i])) {
+            return false;
+        }
+    }
+    errno = 0;
     char *end = NULL;
     unsigned long val = strtoul(hex, &end, 16);
-    if (end == NULL || *end != '\0') {
+    if (errno != 0 || end == NULL || *end != '\0') {
         return false;
     }
     if (len == 6U) {
@@ -44,6 +50,20 @@ bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba) {
     } else {
         *out_rgba = (uint32_t)val;
     }
+    return true;
+}
+
+bool rot_parse_overlay_width(const char *s, uint32_t *out_width) {
+    if (s == NULL || out_width == NULL || s[0] == '\0' || !isdigit((unsigned char)s[0])) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > 64) {
+        return false;
+    }
+    *out_width = (uint32_t)v;
     return true;
 }
 
@@ -154,13 +174,10 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             return true;
         }
         if (strcmp(key, "width") == 0) {
-            char *end = NULL;
-            long v = strtol(val, &end, 10);
-            if (end == val || *end != '\0' || v < 1 || v > 64) {
+            if (!rot_parse_overlay_width(val, &cfg->overlay_width)) {
                 snprintf(err_buf, err_cap, "invalid overlay.width: %s", val);
                 return false;
             }
-            cfg->overlay_width = (uint32_t)v;
             return true;
         }
         snprintf(err_buf, err_cap, "unknown overlay key: %s", key);
@@ -207,6 +224,22 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     return false;
 }
 
+static void strip_comment(char *line) {
+    char quote = '\0';
+    for (char *p = line; *p != '\0'; ++p) {
+        if (quote != '\0') {
+            if (*p == quote) {
+                quote = '\0';
+            }
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '#') {
+            *p = '\0';
+            return;
+        }
+    }
+}
+
 rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap) {
     if (out == NULL) {
         return ROT_ERR_INVALID_ARG;
@@ -233,10 +266,7 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
     char section[64] = "";
     char line[1024];
     while (fgets(line, sizeof line, fp) != NULL) {
-        char *comment = strchr(line, '#');
-        if (comment != NULL) {
-            *comment = '\0';
-        }
+        strip_comment(line);
         char *trimmed = trim_ws(line);
         if (trimmed[0] == '\0') {
             continue;

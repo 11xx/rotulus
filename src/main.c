@@ -266,6 +266,8 @@ typedef struct cli_opts {
     bool notify;
     bool overlay_set;
     bool overlay;
+    const char *overlay_color_str;
+    const char *overlay_width_str;
     bool fps_set;
     double fps;
 } cli_opts;
@@ -509,7 +511,11 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
 
     rot_overlay *ov = NULL;
     if (use_overlay) {
-        (void)rot_overlay_open(out_name, local_rect, cfg->overlay_width, cfg->overlay_color_rgba, 0xEB6F92FFU, &ov);
+        rot_status ov_st =
+            rot_overlay_open(out_name, local_rect, cfg->overlay_width, cfg->overlay_color_rgba, 0xEB6F92FFU, &ov);
+        if (ov_st != ROT_OK) {
+            fprintf(stderr, "rotulus: warning: overlay disabled (%s)\n", rot_status_name(ov_st));
+        }
     }
     if (opts->ready_file != NULL) {
         touch_atomic(opts->ready_file);
@@ -636,6 +642,9 @@ static void print_usage(void) {
          "  --ready-file FILE      create FILE when initial frame is captured\n"
          "  --foreground           run scroll synchronously (SIGUSR1 finish, SIGTERM cancel)\n"
          "  --duration SEC         capture scroll for fixed duration\n"
+         "  --overlay / --no-overlay  enable or disable the capture border overlay\n"
+         "  --overlay-color HEX    border color (#RRGGBB or #RRGGBBAA)\n"
+         "  --overlay-width PX     border width in pixels (1..64)\n"
          "  --json                 print rotulus/capture-1 JSON to stdout");
 }
 
@@ -697,9 +706,20 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-overlay") == 0) {
             opts.overlay_set = true;
             opts.overlay = false;
+        } else if (strcmp(a, "--overlay-color") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "rotulus: --overlay-color requires a hex color\n");
+                return 2;
+            }
+            opts.overlay_color_str = argv[++i];
+        } else if (strcmp(a, "--overlay-width") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "rotulus: --overlay-width requires an integer width\n");
+                return 2;
+            }
+            opts.overlay_width_str = argv[++i];
         } else if ((strcmp(a, "--copy") == 0 || strcmp(a, "--storage") == 0 || strcmp(a, "--memory-limit-mib") == 0 ||
-                    strcmp(a, "--polarity") == 0 || strcmp(a, "--confidence") == 0 || strcmp(a, "--min-shift") == 0 ||
-                    strcmp(a, "--overlay-color") == 0 || strcmp(a, "--overlay-width") == 0) &&
+                    strcmp(a, "--polarity") == 0 || strcmp(a, "--confidence") == 0 || strcmp(a, "--min-shift") == 0) &&
                    i + 1 < argc) {
             ++i;
         }
@@ -718,6 +738,14 @@ int main(int argc, char **argv) {
     char err_buf[256] = "";
     if (rot_config_load(opts.config_path, &cfg, err_buf, sizeof err_buf) != ROT_OK) {
         fprintf(stderr, "rotulus: %s\n", err_buf[0] != '\0' ? err_buf : "config error");
+        return 2;
+    }
+    if (opts.overlay_color_str != NULL && !rot_parse_hex_rgba(opts.overlay_color_str, &cfg.overlay_color_rgba)) {
+        fprintf(stderr, "rotulus: invalid --overlay-color: %s\n", opts.overlay_color_str);
+        return 2;
+    }
+    if (opts.overlay_width_str != NULL && !rot_parse_overlay_width(opts.overlay_width_str, &cfg.overlay_width)) {
+        fprintf(stderr, "rotulus: invalid --overlay-width: %s (expected 1..64)\n", opts.overlay_width_str);
         return 2;
     }
 

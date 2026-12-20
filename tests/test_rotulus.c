@@ -1,5 +1,6 @@
 #include "config.h"
 #include "cursor.h"
+#include "overlay_geom.h"
 #include "rotulus/rotulus.h"
 
 #include <assert.h>
@@ -377,12 +378,87 @@ static void test_cursor_alignment_and_assembly_avoidance(void) {
     rot_image_free(&page);
 }
 
+static void test_overlay_config_and_geometry(void) {
+    uint32_t rgba = 0U;
+    assert(rot_parse_hex_rgba("#F6C177", &rgba) && rgba == 0xF6C177FFU);
+    assert(rot_parse_hex_rgba("31748F", &rgba) && rgba == 0x31748FFFU);
+    assert(rot_parse_hex_rgba("#EB6F9280", &rgba) && rgba == 0xEB6F9280U);
+    assert(rot_parse_hex_rgba("00FF00AA", &rgba) && rgba == 0x00FF00AAU);
+    rgba = 0x12345678U;
+    assert(!rot_parse_hex_rgba(NULL, &rgba) && rgba == 0x12345678U);
+    assert(!rot_parse_hex_rgba("", &rgba));
+    assert(!rot_parse_hex_rgba("#12345", &rgba));
+    assert(!rot_parse_hex_rgba("#1234567", &rgba));
+    assert(!rot_parse_hex_rgba("#GGGGGG", &rgba));
+    assert(!rot_parse_hex_rgba("0x123456", &rgba));
+    assert(!rot_parse_hex_rgba("+123456", &rgba));
+    assert(!rot_parse_hex_rgba(" 12345", &rgba));
+    assert(!rot_parse_hex_rgba("123456", NULL));
+
+    uint32_t width = 0U;
+    assert(rot_parse_overlay_width("1", &width) && width == 1U);
+    assert(rot_parse_overlay_width("4", &width) && width == 4U);
+    assert(rot_parse_overlay_width("64", &width) && width == 64U);
+    width = 9U;
+    assert(!rot_parse_overlay_width(NULL, &width) && width == 9U);
+    assert(!rot_parse_overlay_width("", &width));
+    assert(!rot_parse_overlay_width("0", &width));
+    assert(!rot_parse_overlay_width("-3", &width));
+    assert(!rot_parse_overlay_width("65", &width));
+    assert(!rot_parse_overlay_width("4px", &width));
+    assert(!rot_parse_overlay_width(" 4", &width));
+    assert(!rot_parse_overlay_width("+4", &width));
+    assert(!rot_parse_overlay_width("4", NULL));
+
+    const char *cfg_tmp = "/tmp/rotulus-test-overlay-config.toml";
+    FILE *fp = fopen(cfg_tmp, "w");
+    assert(fp != NULL);
+    fputs("[overlay]\nenabled = true\ncolor = \"#31748F80\" # accent\nwidth = 6\n", fp);
+    fclose(fp);
+    rot_config cfg = {0};
+    char err_buf[128] = "";
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK);
+    assert(cfg.overlay_enabled && cfg.overlay_color_rgba == 0x31748F80U && cfg.overlay_width == 6U);
+    remove(cfg_tmp);
+
+    /* Interior region: 4 strips surround region with a 1px outward gap and no corner overlap. */
+    rot_overlay_rect rects[ROT_OVERLAY_STRIP_COUNT];
+    rot_rect interior = {.x = 100, .y = 200, .width = 300, .height = 400};
+    assert(rot_overlay_compute_rects(interior, 4U, rects));
+    assert(rects[0].x == 95 && rects[0].y == 195 && rects[0].width == 310 && rects[0].height == 4);
+    assert(rects[1].x == 95 && rects[1].y == 601 && rects[1].width == 310 && rects[1].height == 4);
+    assert(rects[2].x == 95 && rects[2].y == 199 && rects[2].width == 4 && rects[2].height == 402);
+    assert(rects[3].x == 401 && rects[3].y == 199 && rects[3].width == 4 && rects[3].height == 402);
+
+    /* Origin and near-zero coordinates keep negative offsets intact for Wayland subsurface clipping. */
+    rot_rect origin = {.x = 0, .y = 0, .width = 100, .height = 80};
+    assert(rot_overlay_compute_rects(origin, 4U, rects));
+    assert(rects[0].x == -5 && rects[0].y == -5 && rects[0].width == 110 && rects[0].height == 4);
+    assert(rects[1].x == -5 && rects[1].y == 81 && rects[1].width == 110 && rects[1].height == 4);
+    assert(rects[2].x == -5 && rects[2].y == -1 && rects[2].width == 4 && rects[2].height == 82);
+    assert(rects[3].x == 101 && rects[3].y == -1 && rects[3].width == 4 && rects[3].height == 82);
+
+    rot_rect near_zero = {.x = 1, .y = 2, .width = 50, .height = 60};
+    assert(rot_overlay_compute_rects(near_zero, 5U, rects));
+    assert(rects[0].x == -5 && rects[0].y == -4 && rects[0].width == 62 && rects[0].height == 5);
+    assert(rects[2].x == -5 && rects[2].y == 1 && rects[2].width == 5 && rects[2].height == 62);
+    assert(rects[3].x == 52 && rects[3].y == 1 && rects[3].width == 5 && rects[3].height == 62);
+
+    /* Invalid and overflowing geometries are rejected cleanly. */
+    assert(!rot_overlay_compute_rects(origin, 0U, rects));
+    assert(!rot_overlay_compute_rects((rot_rect){.x = 0, .y = 0, .width = 0U, .height = 10U}, 4U, rects));
+    assert(!rot_overlay_compute_rects((rot_rect){.x = INT32_MIN, .y = 0, .width = 10U, .height = 10U}, 4U, rects));
+    assert(!rot_overlay_compute_rects((rot_rect){.x = INT32_MAX, .y = 0, .width = 10U, .height = 10U}, 4U, rects));
+    assert(!rot_overlay_compute_rects(origin, 4U, NULL));
+}
+
 int main(void) {
     test_strips_blank_dividers_and_overlap();
     test_align_light_dark_and_tracker_gaps();
     test_pixel_conversion_and_png_roundtrip();
     test_cursor_band_clamping_and_watcher();
     test_cursor_alignment_and_assembly_avoidance();
+    test_overlay_config_and_geometry();
     puts("test_rotulus: OK");
     return 0;
 }

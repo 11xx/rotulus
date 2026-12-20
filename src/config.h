@@ -24,6 +24,7 @@ typedef struct rot_config {
 
 rot_config rot_config_default(void);
 bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba);
+bool rot_parse_overlay_width(const char *s, uint32_t *out_width);
 rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap);
 void rot_default_config_path(char *buf, size_t cap);
 

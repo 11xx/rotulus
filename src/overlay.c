@@ -1,71 +1,46 @@
 #include "overlay.h"
+#include "overlay_geom.h"
 
 #include <stdlib.h>
 
 #include <umber-shell/layer.h>
 
-enum {
-    STRIP_COUNT = 4,
-    OUTWARD_GAP_PX = 1,
-};
-
 struct rot_overlay {
     ush_layer *layer;
     ush_layer_surface *surface;
-    ush_layer_strip *strips[STRIP_COUNT];
-    ush_layer_strip_spec specs[STRIP_COUNT];
+    ush_layer_strip *strips[ROT_OVERLAY_STRIP_COUNT];
+    ush_layer_strip_spec specs[ROT_OVERLAY_STRIP_COUNT];
     uint32_t locked_rgba;
     uint32_t lost_rgba;
     bool locked;
 };
 
-static void compute_border_specs(rot_rect region, uint32_t bw, uint32_t rgba, ush_layer_strip_spec out[STRIP_COUNT]) {
-    /* Place all 4 strips outside the capture region with a 1px gap so fractional
-       scaling never bleeds border pixels into captured frames. */
-    int32_t pad = (int32_t)bw + OUTWARD_GAP_PX;
-    int32_t x0 = region.x - pad;
-    int32_t y0 = region.y - pad;
-    int32_t full_w = (int32_t)region.width + 2 * pad;
-    int32_t side_y = region.y - OUTWARD_GAP_PX;
-    int32_t side_h = (int32_t)region.height + 2 * OUTWARD_GAP_PX;
-
-    out[0] = (ush_layer_strip_spec){
-        .x = x0,
-        .y = y0,
-        .width = full_w,
-        .height = (int32_t)bw,
-        .rgba = rgba,
-        .visible = true,
-    };
-    out[1] = (ush_layer_strip_spec){
-        .x = x0,
-        .y = region.y + (int32_t)region.height + OUTWARD_GAP_PX,
-        .width = full_w,
-        .height = (int32_t)bw,
-        .rgba = rgba,
-        .visible = true,
-    };
-    out[2] = (ush_layer_strip_spec){
-        .x = x0,
-        .y = side_y,
-        .width = (int32_t)bw,
-        .height = side_h,
-        .rgba = rgba,
-        .visible = true,
-    };
-    out[3] = (ush_layer_strip_spec){
-        .x = region.x + (int32_t)region.width + OUTWARD_GAP_PX,
-        .y = side_y,
-        .width = (int32_t)bw,
-        .height = side_h,
-        .rgba = rgba,
-        .visible = true,
-    };
+static bool compute_border_specs(rot_rect region, uint32_t bw, uint32_t rgba,
+                                 ush_layer_strip_spec out[ROT_OVERLAY_STRIP_COUNT]) {
+    rot_overlay_rect rects[ROT_OVERLAY_STRIP_COUNT];
+    if (!rot_overlay_compute_rects(region, bw, rects)) {
+        return false;
+    }
+    for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
+        out[i] = (ush_layer_strip_spec){
+            .x = rects[i].x,
+            .y = rects[i].y,
+            .width = rects[i].width,
+            .height = rects[i].height,
+            .rgba = rgba,
+            .visible = true,
+        };
+    }
+    return true;
 }
 
 rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint32_t border_width, uint32_t locked_rgba,
                             uint32_t lost_rgba, rot_overlay **out) {
     if (out == NULL || border_width == 0U || local_region.width == 0U || local_region.height == 0U) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    ush_layer_strip_spec initial_specs[ROT_OVERLAY_STRIP_COUNT];
+    if (!compute_border_specs(local_region, border_width, locked_rgba, initial_specs)) {
         return ROT_ERR_INVALID_ARG;
     }
     rot_overlay *ov = calloc(1, sizeof *ov);
@@ -75,6 +50,9 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
     ov->locked_rgba = locked_rgba;
     ov->lost_rgba = lost_rgba;
     ov->locked = true;
+    for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
+        ov->specs[i] = initial_specs[i];
+    }
 
     if (ush_layer_open(NULL, &ov->layer) != USH_OK || ush_layer_roundtrip(ov->layer) != USH_OK) {
         rot_overlay_close(ov);
@@ -96,20 +74,33 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
     cfg.keyboard = USH_LAYER_KEYBOARD_NONE;
     cfg.input_mode = USH_LAYER_INPUT_NONE;
 
-    if (ush_layer_surface_open(ov->layer, &cfg, &ov->surface) != USH_OK || ush_layer_roundtrip(ov->layer) != USH_OK) {
+    ush_status st = ush_layer_surface_open(ov->layer, &cfg, &ov->surface);
+    /* Fall back only when a single output exists so multi-monitor overlays never land on the wrong display. */
+    if (st == USH_ERR_UNAVAILABLE && cfg.output_name != NULL && ush_layer_output_count(ov->layer) == 1U) {
+        cfg.output_name = NULL;
+        st = ush_layer_surface_open(ov->layer, &cfg, &ov->surface);
+    }
+    if (st != USH_OK || ush_layer_roundtrip(ov->layer) != USH_OK) {
         rot_overlay_close(ov);
         return ROT_ERR_WAYLAND;
     }
+    if (!ush_layer_surface_is_configured(ov->surface)) {
+        if (ush_layer_roundtrip(ov->layer) != USH_OK || !ush_layer_surface_is_configured(ov->surface)) {
+            rot_overlay_close(ov);
+            return ROT_ERR_WAYLAND;
+        }
+    }
 
-    compute_border_specs(local_region, border_width, locked_rgba, ov->specs);
-    for (size_t i = 0; i < STRIP_COUNT; ++i) {
+    for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
         if (ush_layer_strip_open(ov->surface, &ov->specs[i], &ov->strips[i]) != USH_OK) {
             rot_overlay_close(ov);
             return ROT_ERR_WAYLAND;
         }
     }
-    ush_layer_surface_commit(ov->surface);
-    ush_layer_flush(ov->layer);
+    if (ush_layer_surface_commit(ov->surface) != USH_OK || ush_layer_flush(ov->layer) == USH_ERR_IO) {
+        rot_overlay_close(ov);
+        return ROT_ERR_WAYLAND;
+    }
 
     *out = ov;
     return ROT_OK;
@@ -121,7 +112,7 @@ void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
     }
     ov->locked = locked;
     uint32_t rgba = locked ? ov->locked_rgba : ov->lost_rgba;
-    for (size_t i = 0; i < STRIP_COUNT; ++i) {
+    for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
         ov->specs[i].rgba = rgba;
         ush_layer_strip_update(ov->strips[i], &ov->specs[i]);
     }
@@ -141,7 +132,7 @@ void rot_overlay_close(rot_overlay *ov) {
     if (ov == NULL) {
         return;
     }
-    for (size_t i = 0; i < STRIP_COUNT; ++i) {
+    for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
         ush_layer_strip_close(ov->strips[i]);
     }
     ush_layer_surface_close(ov->surface);
