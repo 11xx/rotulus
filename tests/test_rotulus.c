@@ -1,13 +1,23 @@
+#define _GNU_SOURCE
+
 #include "config.h"
 #include "cursor.h"
 #include "overlay_geom.h"
 #include "rotulus/rotulus.h"
+#include "session.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 static rot_image make_synthetic_page(uint32_t w, uint32_t h, bool dark_mode, bool add_dividers) {
     rot_image img = {0};
@@ -452,6 +462,548 @@ static void test_overlay_config_and_geometry(void) {
     assert(!rot_overlay_compute_rects(origin, 4U, NULL));
 }
 
+static volatile sig_atomic_t g_test_last_sig = 0;
+
+static void test_on_signal(int sig) {
+    g_test_last_sig = sig;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec req = {
+        .tv_sec = ms / 1000L,
+        .tv_nsec = (ms % 1000L) * 1000000L,
+    };
+    nanosleep(&req, NULL);
+}
+
+static void write_text_file(const char *path, const char *content) {
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    assert(fputs(content, fp) >= 0);
+    assert(fclose(fp) == 0);
+}
+
+static bool file_exists(const char *path) {
+    struct stat st = {0};
+    return stat(path, &st) == 0;
+}
+
+static void read_fd_into_buf(int fd, char *buf, size_t cap) {
+    if (cap == 0U) {
+        return;
+    }
+    size_t total = 0U;
+    while (total + 1U < cap) {
+        ssize_t n = read(fd, buf + total, cap - 1U - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    buf[total] = '\0';
+}
+
+typedef struct fake_session_child {
+    pid_t pid;
+    int sig_fd;
+} fake_session_child;
+
+static fake_session_child spawn_fake_session_child(const char *rot_dir, bool claim_json, const char *phase,
+                                                   const char *geometry) {
+    int ready_pipe[2] = {-1, -1};
+    int sig_pipe[2] = {-1, -1};
+    assert(pipe(ready_pipe) == 0);
+    assert(pipe(sig_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(ready_pipe[0]);
+        close(sig_pipe[0]);
+        g_test_last_sig = 0;
+        struct sigaction sa = {0};
+        sa.sa_handler = test_on_signal;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+
+        rot_session_handle h = {0};
+        if (claim_json) {
+            assert(rot_session_claim_at(rot_dir, phase, geometry, &h, NULL) == ROT_SESSION_OK);
+        }
+        char ok = '1';
+        assert(write(ready_pipe[1], &ok, 1U) == 1);
+        close(ready_pipe[1]);
+
+        while (g_test_last_sig == 0) {
+            pause();
+        }
+        int received = (int)g_test_last_sig;
+        assert(write(sig_pipe[1], &received, sizeof received) == (ssize_t)sizeof received);
+        close(sig_pipe[1]);
+        if (claim_json) {
+            rot_session_release(&h);
+        }
+        _exit(0);
+    }
+
+    close(ready_pipe[1]);
+    close(sig_pipe[1]);
+    char ok = 0;
+    assert(read(ready_pipe[0], &ok, 1U) == 1 && ok == '1');
+    close(ready_pipe[0]);
+    return (fake_session_child){.pid = pid, .sig_fd = sig_pipe[0]};
+}
+
+static int reap_fake_session_child(fake_session_child *child) {
+    int received = 0;
+    ssize_t n = read(child->sig_fd, &received, sizeof received);
+    close(child->sig_fd);
+    child->sig_fd = -1;
+    assert(n == (ssize_t)sizeof received);
+    int status = 0;
+    while (waitpid(child->pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return received;
+}
+
+static int run_rotulus_cli(const char *xdg_dir, const char *path_override, const char *const argv[], char *out_buf,
+                           size_t out_cap, char *err_buf, size_t err_cap) {
+    char out_tmpl[] = "/tmp/rotulus-cli-out-XXXXXX";
+    char err_tmpl[] = "/tmp/rotulus-cli-err-XXXXXX";
+    int out_fd = mkstemp(out_tmpl);
+    int err_fd = mkstemp(err_tmpl);
+    assert(out_fd >= 0 && err_fd >= 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char arg_storage[16][256];
+        char *exec_argv[16] = {0};
+        size_t argc = 0U;
+        while (argv[argc] != NULL) {
+            assert(argc + 1U < sizeof exec_argv / sizeof *exec_argv);
+            int n = snprintf(arg_storage[argc], sizeof arg_storage[argc], "%s", argv[argc]);
+            assert(n >= 0 && (size_t)n < sizeof arg_storage[argc]);
+            exec_argv[argc] = arg_storage[argc];
+            argc += 1U;
+        }
+        exec_argv[argc] = NULL;
+
+        assert(setenv("XDG_RUNTIME_DIR", xdg_dir, 1) == 0);
+        unsetenv("WAYLAND_DISPLAY");
+        unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        if (path_override != NULL) {
+            assert(setenv("PATH", path_override, 1) == 0);
+        }
+        assert(dup2(out_fd, STDOUT_FILENO) >= 0);
+        assert(dup2(err_fd, STDERR_FILENO) >= 0);
+        close(out_fd);
+        close(err_fd);
+        execv("./build/rotulus", exec_argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+
+    lseek(out_fd, 0, SEEK_SET);
+    lseek(err_fd, 0, SEEK_SET);
+    read_fd_into_buf(out_fd, out_buf, out_cap);
+    read_fd_into_buf(err_fd, err_buf, err_cap);
+    close(out_fd);
+    close(err_fd);
+    unlink(out_tmpl);
+    unlink(err_tmpl);
+    assert(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void cleanup_session_dir(const char *rot_dir) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s/session.json", rot_dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/session.pid", rot_dir);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/session.lock", rot_dir);
+    unlink(path);
+    rmdir(rot_dir);
+}
+
+static void test_session_json_and_lifecycle(void) {
+    rot_session_info src = {
+        .pid = 4242,
+        .phase = "capturing",
+        .geometry = "100,200 800x600",
+        .has_geometry = true,
+        .started_at_ms = 1797804430000LL,
+    };
+    char buf[512];
+    FILE *fp = fmemopen(buf, sizeof buf, "w");
+    assert(fp != NULL);
+    rot_session_write_json(fp, &src);
+    assert(fclose(fp) == 0);
+
+    rot_session_info parsed = {0};
+    assert(rot_session_parse_json(buf, strlen(buf), &parsed));
+    assert(parsed.pid == 4242);
+    assert(strcmp(parsed.phase, "capturing") == 0);
+    assert(parsed.has_geometry && strcmp(parsed.geometry, "100,200 800x600") == 0);
+    assert(parsed.started_at_ms == 1797804430000LL);
+
+    src.has_geometry = false;
+    src.geometry[0] = '\0';
+    snprintf(src.phase, sizeof src.phase, "selecting");
+    fp = fmemopen(buf, sizeof buf, "w");
+    assert(fp != NULL);
+    rot_session_write_json(fp, &src);
+    assert(fclose(fp) == 0);
+    assert(strstr(buf, "\"geometry\": null") != NULL);
+    assert(rot_session_parse_json(buf, strlen(buf), &parsed));
+    assert(strcmp(parsed.phase, "selecting") == 0 && !parsed.has_geometry && parsed.geometry[0] == '\0');
+
+    src.has_geometry = true;
+    snprintf(src.geometry, sizeof src.geometry, "a\"b\\c");
+    fp = fmemopen(buf, sizeof buf, "w");
+    assert(fp != NULL);
+    rot_session_write_json(fp, &src);
+    assert(fclose(fp) == 0);
+    assert(rot_session_parse_json(buf, strlen(buf), &parsed));
+    assert(parsed.has_geometry && strcmp(parsed.geometry, "a\"b\\c") == 0);
+
+    rot_session_info sentinel = {.pid = 77, .phase = "keep", .geometry = "1,2 3x4", .has_geometry = true};
+    parsed = sentinel;
+    const char *bad_payloads[] = {
+        "{}",
+        "{\"schema\": \"wrong\", \"pid\": 1, \"phase\": \"capturing\"}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": 0, \"phase\": \"capturing\"}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": -5, \"phase\": \"capturing\"}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": 5}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": 5, \"phase\": \"capturing\", \"started_at\": 1.5}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": 5, \"phase\": \"capturing\", \"extra\": 1}",
+        "{\"schema\": \"rotulus/session-1\", \"pid\": 5, \"phase\": \"capturing\"} trailing",
+    };
+    for (size_t i = 0U; i < sizeof bad_payloads / sizeof *bad_payloads; ++i) {
+        assert(!rot_session_parse_json(bad_payloads[i], strlen(bad_payloads[i]), &parsed));
+        assert(parsed.pid == sentinel.pid && strcmp(parsed.phase, sentinel.phase) == 0);
+    }
+
+    char xdg_tmpl[] = "/tmp/rotulus-sess-life-XXXXXX";
+    assert(mkdtemp(xdg_tmpl) != NULL);
+    char rot_dir[512];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", xdg_tmpl);
+    char json_path[640];
+    char pid_path[640];
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    snprintf(pid_path, sizeof pid_path, "%s/session.pid", rot_dir);
+
+    /* Reading a nonexistent runtime dir returns NONE without creating it. */
+    rot_session_info info = {0};
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(rot_dir));
+
+    rot_session_handle h = {0};
+    assert(rot_session_claim_at(rot_dir, "selecting", NULL, &h, NULL) == ROT_SESSION_OK);
+    assert(file_exists(json_path) && file_exists(pid_path));
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
+    assert(info.pid == getpid());
+    assert(strcmp(info.phase, "selecting") == 0);
+    assert(!info.has_geometry);
+    assert(info.started_at_ms > 0);
+    int64_t initial_started = info.started_at_ms;
+
+    assert(rot_session_update(&h, "capturing", "10,20 300x400") == ROT_SESSION_OK);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
+    assert(strcmp(info.phase, "capturing") == 0);
+    assert(info.has_geometry && strcmp(info.geometry, "10,20 300x400") == 0);
+    assert(info.started_at_ms == initial_started);
+
+    assert(rot_session_update(&h, "assembling", "10,20 300x400") == ROT_SESSION_OK);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
+    assert(strcmp(info.phase, "assembling") == 0);
+    assert(info.started_at_ms == initial_started);
+
+    rot_session_release(&h);
+    rot_session_release(&h);
+    assert(!file_exists(json_path) && !file_exists(pid_path));
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+
+    cleanup_session_dir(rot_dir);
+    rmdir(xdg_tmpl);
+}
+
+static void test_session_conflict_stale_and_ownership(void) {
+    char xdg_tmpl[] = "/tmp/rotulus-sess-conf-XXXXXX";
+    assert(mkdtemp(xdg_tmpl) != NULL);
+    char rot_dir[512];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", xdg_tmpl);
+    char json_path[640];
+    char pid_path[640];
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    snprintf(pid_path, sizeof pid_path, "%s/session.pid", rot_dir);
+
+    fake_session_child child = spawn_fake_session_child(rot_dir, true, "capturing", "5,10 200x300");
+
+    rot_session_handle h = {0};
+    pid_t conflict = 0;
+    assert(rot_session_claim_at(rot_dir, "starting", "0,0 50x50", &h, &conflict) == ROT_SESSION_CONFLICT);
+    assert(conflict == child.pid);
+
+    /* Releasing or updating with a different owner PID must leave the active session intact. */
+    rot_session_handle forged = {.owner_pid = getpid(), .started_at_ms = 1, .active = true};
+    snprintf(forged.dir, sizeof forged.dir, "%s", rot_dir);
+    assert(rot_session_update(&forged, "assembling", "0,0 1x1") == ROT_SESSION_CONFLICT);
+    rot_session_release(&forged);
+    assert(file_exists(json_path) && file_exists(pid_path));
+    rot_session_info info = {0};
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK && info.pid == child.pid);
+
+    /* Ownership check applies independently to session.json and session.pid. */
+    char my_pid_buf[32];
+    snprintf(my_pid_buf, sizeof my_pid_buf, "%ld\n", (long)getpid());
+    write_text_file(pid_path, my_pid_buf);
+    forged.active = true;
+    rot_session_release(&forged);
+    assert(file_exists(json_path));
+    assert(!file_exists(pid_path));
+
+    assert(kill(child.pid, SIGTERM) == 0);
+    assert(reap_fake_session_child(&child) == SIGTERM);
+    pid_t dead_pid = child.pid;
+
+    /* Dead PID files are cleaned up and reclaimed cleanly. */
+    char stale_buf[256];
+    snprintf(stale_buf, sizeof stale_buf,
+             "{\"schema\": \"rotulus/session-1\", \"pid\": %ld, \"phase\": \"capturing\", "
+             "\"geometry\": null, \"started_at\": 100}\n",
+             (long)dead_pid);
+    write_text_file(json_path, stale_buf);
+    snprintf(stale_buf, sizeof stale_buf, "%ld\n", (long)dead_pid);
+    write_text_file(pid_path, stale_buf);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(json_path) && !file_exists(pid_path));
+
+    snprintf(stale_buf, sizeof stale_buf,
+             "{\"schema\": \"rotulus/session-1\", \"pid\": %ld, \"phase\": \"selecting\", "
+             "\"geometry\": null, \"started_at\": 100}\n",
+             (long)dead_pid);
+    write_text_file(json_path, stale_buf);
+    assert(rot_session_claim_at(rot_dir, "starting", "1,2 30x40", &h, &conflict) == ROT_SESSION_OK);
+    assert(conflict == 0);
+    rot_session_release(&h);
+
+    /* Zombie PID is treated as stale and reclaimed before waitpid. */
+    pid_t zpid = fork();
+    assert(zpid >= 0);
+    if (zpid == 0) {
+        _exit(0);
+    }
+    char zstat_path[64];
+    snprintf(zstat_path, sizeof zstat_path, "/proc/%ld/stat", (long)zpid);
+    for (int i = 0; i < 100 && rot_session_pid_alive(zpid); ++i) {
+        sleep_ms(10);
+    }
+    assert(!rot_session_pid_alive(zpid));
+    snprintf(stale_buf, sizeof stale_buf,
+             "{\"schema\": \"rotulus/session-1\", \"pid\": %ld, \"phase\": \"capturing\", "
+             "\"geometry\": null, \"started_at\": 100}\n",
+             (long)zpid);
+    write_text_file(json_path, stale_buf);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(json_path));
+    int zstatus = 0;
+    while (waitpid(zpid, &zstatus, 0) < 0 && errno == EINTR) {
+    }
+
+    /* Legacy session.pid-only fallback and stale session.json alongside live session.pid. */
+    fake_session_child legacy = spawn_fake_session_child(rot_dir, false, "capturing", NULL);
+    snprintf(stale_buf, sizeof stale_buf, "%ld\n", (long)legacy.pid);
+    write_text_file(pid_path, stale_buf);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
+    assert(info.pid == legacy.pid && strcmp(info.phase, "capturing") == 0 && !info.has_geometry &&
+           info.started_at_ms > 0);
+    assert(rot_session_claim_at(rot_dir, "starting", "1,2 3x4", &h, &conflict) == ROT_SESSION_CONFLICT);
+    assert(conflict == legacy.pid);
+
+    snprintf(stale_buf, sizeof stale_buf,
+             "{\"schema\": \"rotulus/session-1\", \"pid\": %ld, \"phase\": \"capturing\", "
+             "\"geometry\": null, \"started_at\": 100}\n",
+             (long)dead_pid);
+    write_text_file(json_path, stale_buf);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK && info.pid == legacy.pid);
+    assert(!file_exists(json_path));
+
+    assert(kill(legacy.pid, SIGTERM) == 0);
+    assert(reap_fake_session_child(&legacy) == SIGTERM);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(pid_path));
+
+    /* Corrupt session.json without session.pid is removed cleanly. */
+    write_text_file(json_path, "{not valid json");
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(json_path));
+
+    cleanup_session_dir(rot_dir);
+    rmdir(xdg_tmpl);
+}
+
+static void test_session_cli_commands(void) {
+    assert(access("./build/rotulus", X_OK) == 0);
+
+    char xdg_tmpl[] = "/tmp/rotulus-sess-cli-XXXXXX";
+    assert(mkdtemp(xdg_tmpl) != NULL);
+    char rot_dir[512];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", xdg_tmpl);
+    char json_path[640];
+    char pid_path[640];
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    snprintf(pid_path, sizeof pid_path, "%s/session.pid", rot_dir);
+
+    char out_buf[1024];
+    char err_buf[1024];
+
+    /* Idle status, finish, cancel exit 1 without creating runtime dir. */
+    const char *status_argv[] = {"rotulus", "status", NULL};
+    const char *finish_argv[] = {"rotulus", "finish", NULL};
+    const char *cancel_argv[] = {"rotulus", "cancel", NULL};
+    const char *toggle_argv[] = {"rotulus", "scroll", NULL};
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 1);
+    assert(strcmp(out_buf, "no active scroll capture\n") == 0);
+    assert(!file_exists(rot_dir));
+    assert(run_rotulus_cli(xdg_tmpl, NULL, finish_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 1);
+    assert(strcmp(out_buf, "no active scroll capture\n") == 0);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, cancel_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 1);
+    assert(strcmp(out_buf, "no active scroll capture\n") == 0);
+
+    /* Detached --no-session is rejected with exit 2. */
+    const char *bad_no_sess[] = {"rotulus", "scroll", "--no-session", NULL};
+    assert(run_rotulus_cli(xdg_tmpl, NULL, bad_no_sess, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+
+    /* Active foreground session: status, conflict exit 3, --no-session bypass, toggle scroll finishes it. */
+    fake_session_child fg1 = spawn_fake_session_child(rot_dir, true, "capturing", "100,200 800x600");
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    rot_session_info parsed = {0};
+    assert(rot_session_parse_json(out_buf, strlen(out_buf), &parsed));
+    assert(parsed.pid == fg1.pid && strcmp(parsed.phase, "capturing") == 0 && parsed.has_geometry &&
+           strcmp(parsed.geometry, "100,200 800x600") == 0 && parsed.started_at_ms > 0);
+
+    char expected_conflict[128];
+    snprintf(expected_conflict, sizeof expected_conflict, "rotulus: scroll capture already active (pid %ld)\n",
+             (long)fg1.pid);
+    const char *fg_conflict[] = {"rotulus", "scroll", "--foreground", "--geometry", "0,0 100x100", NULL};
+    assert(run_rotulus_cli(xdg_tmpl, NULL, fg_conflict, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 3);
+    assert(strcmp(err_buf, expected_conflict) == 0);
+
+    const char *dur_conflict[] = {"rotulus", "scroll", "--duration", "0.1", "--geometry", "0,0 100x100", NULL};
+    assert(run_rotulus_cli(xdg_tmpl, NULL, dur_conflict, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 3);
+    assert(strcmp(err_buf, expected_conflict) == 0);
+
+    const char *no_sess_fg[] = {"rotulus", "scroll", "--foreground", "--no-session", "--geometry", "0,0 100x100", NULL};
+    assert(run_rotulus_cli(xdg_tmpl, NULL, no_sess_fg, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+
+    assert(run_rotulus_cli(xdg_tmpl, NULL, toggle_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(reap_fake_session_child(&fg1) == SIGUSR1);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 1);
+
+    /* Explicit rotulus finish sends SIGUSR1 to a live foreground session. */
+    fake_session_child fg2 = spawn_fake_session_child(rot_dir, true, "capturing", "50,60 400x300");
+    assert(run_rotulus_cli(xdg_tmpl, NULL, finish_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(reap_fake_session_child(&fg2) == SIGUSR1);
+
+    /* Selecting phase reports null geometry and rotulus cancel sends SIGTERM. */
+    fake_session_child fg3 = spawn_fake_session_child(rot_dir, true, "selecting", NULL);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(strstr(out_buf, "\"geometry\": null") != NULL);
+    assert(rot_session_parse_json(out_buf, strlen(out_buf), &parsed));
+    assert(parsed.pid == fg3.pid && strcmp(parsed.phase, "selecting") == 0 && !parsed.has_geometry);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, cancel_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(reap_fake_session_child(&fg3) == SIGTERM);
+
+    /* Stale session.json is cleaned up by rotulus status. */
+    char stale_buf[256];
+    snprintf(stale_buf, sizeof stale_buf,
+             "{\"schema\": \"rotulus/session-1\", \"pid\": %ld, \"phase\": \"capturing\", "
+             "\"geometry\": null, \"started_at\": 100}\n",
+             (long)fg3.pid);
+    write_text_file(json_path, stale_buf);
+    snprintf(stale_buf, sizeof stale_buf, "%ld\n", (long)fg3.pid);
+    write_text_file(pid_path, stale_buf);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 1);
+    assert(!file_exists(json_path) && !file_exists(pid_path));
+
+    /* Legacy session.pid-only session is visible to rotulus status and finished by rotulus finish. */
+    fake_session_child legacy_cli = spawn_fake_session_child(rot_dir, false, "capturing", NULL);
+    snprintf(stale_buf, sizeof stale_buf, "%ld\n", (long)legacy_cli.pid);
+    write_text_file(pid_path, stale_buf);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(rot_session_parse_json(out_buf, strlen(out_buf), &parsed));
+    assert(parsed.pid == legacy_cli.pid && strcmp(parsed.phase, "capturing") == 0 && !parsed.has_geometry);
+    assert(run_rotulus_cli(xdg_tmpl, NULL, finish_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(reap_fake_session_child(&legacy_cli) == SIGUSR1);
+    unlink(pid_path);
+
+    /* Detached scroll claims session before parent exits, visible immediately to status and cancelled cleanly. */
+    char bin_dir[512];
+    char slurp_path[640];
+    char slurp_pid_path[640];
+    snprintf(bin_dir, sizeof bin_dir, "%s/bin", xdg_tmpl);
+    snprintf(slurp_path, sizeof slurp_path, "%s/slurp", bin_dir);
+    snprintf(slurp_pid_path, sizeof slurp_pid_path, "%s/slurp.pid", xdg_tmpl);
+    assert(mkdir(bin_dir, 0700) == 0);
+    char slurp_script[1024];
+    snprintf(slurp_script, sizeof slurp_script, "#!/bin/sh\necho $$ > '%s'\nexec sleep 30\n", slurp_pid_path);
+    write_text_file(slurp_path, slurp_script);
+    assert(chmod(slurp_path, 0755) == 0);
+
+    const char *orig_path = getenv("PATH");
+    char custom_path[4096];
+    snprintf(custom_path, sizeof custom_path, "%s:%s", bin_dir, orig_path != NULL ? orig_path : "/usr/bin:/bin");
+    assert(run_rotulus_cli(xdg_tmpl, custom_path, toggle_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(run_rotulus_cli(xdg_tmpl, custom_path, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(rot_session_parse_json(out_buf, strlen(out_buf), &parsed));
+    assert(strcmp(parsed.phase, "selecting") == 0 && !parsed.has_geometry);
+    /* Let fake slurp record its pid before cancelling so we can assert it exits cleanly too. */
+    for (int i = 0; i < 100 && !file_exists(slurp_pid_path); ++i) {
+        sleep_ms(10);
+    }
+    assert(run_rotulus_cli(xdg_tmpl, custom_path, cancel_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    int idle_rc = 0;
+    for (int i = 0; i < 200; ++i) {
+        idle_rc = run_rotulus_cli(xdg_tmpl, custom_path, status_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf);
+        if (idle_rc == 1) {
+            break;
+        }
+        sleep_ms(10);
+    }
+    assert(idle_rc == 1);
+    if (file_exists(slurp_pid_path)) {
+        FILE *sfp = fopen(slurp_pid_path, "r");
+        assert(sfp != NULL);
+        long spid = 0;
+        assert(fscanf(sfp, "%ld", &spid) == 1 && spid > 0);
+        fclose(sfp);
+        for (int i = 0; i < 100 && rot_session_pid_alive((pid_t)spid); ++i) {
+            sleep_ms(10);
+        }
+        assert(!rot_session_pid_alive((pid_t)spid));
+        unlink(slurp_pid_path);
+    }
+
+    unlink(slurp_path);
+    rmdir(bin_dir);
+    cleanup_session_dir(rot_dir);
+    rmdir(xdg_tmpl);
+}
+
 int main(void) {
     test_strips_blank_dividers_and_overlap();
     test_align_light_dark_and_tracker_gaps();
@@ -459,6 +1011,9 @@ int main(void) {
     test_cursor_band_clamping_and_watcher();
     test_cursor_alignment_and_assembly_avoidance();
     test_overlay_config_and_geometry();
+    test_session_json_and_lifecycle();
+    test_session_conflict_stale_and_ownership();
+    test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;
 }

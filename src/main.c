@@ -4,6 +4,7 @@
 #include "cursor.h"
 #include "overlay.h"
 #include "rotulus/rotulus.h"
+#include "session.h"
 #include "wayland_capture.h"
 
 #include <errno.h>
@@ -77,19 +78,68 @@ static bool parse_geometry(const char *s, rot_rect *out) {
 }
 
 static bool resolve_geometry_slurp(char *buf, size_t cap, rot_rect *out) {
-    FILE *pipe = popen("slurp -f '%x,%y %wx%h'", "r");
-    if (pipe == NULL) {
+    if (buf == NULL || cap < 2U || out == NULL) {
         return false;
     }
-    bool ok = fgets(buf, (int)cap, pipe) != NULL;
-    int rc = pclose(pipe);
-    if (!ok || rc != 0) {
+    int pipe_fds[2] = {-1, -1};
+    if (pipe(pipe_fds) != 0) {
         return false;
     }
-    size_t len = strlen(buf);
-    while (len > 0U && (buf[len - 1U] == '\n' || buf[len - 1U] == '\r')) {
-        buf[len - 1U] = '\0';
-        len -= 1U;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pipe_fds[0]);
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        close(pipe_fds[1]);
+        execlp("slurp", "slurp", "-f", "%x,%y %wx%h", (char *)NULL);
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    size_t total = 0U;
+    bool overflow = false;
+    bool interrupted = false;
+    for (;;) {
+        if (g_cancel_requested || g_finish_requested) {
+            interrupted = true;
+            break;
+        }
+        if (total + 1U >= cap) {
+            overflow = true;
+            break;
+        }
+        ssize_t n = read(pipe_fds[0], buf + total, cap - 1U - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(pipe_fds[0]);
+    if (interrupted || overflow) {
+        (void)kill(pid, SIGTERM);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (interrupted || overflow || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[total] = '\0';
+    while (total > 0U && (buf[total - 1U] == '\n' || buf[total - 1U] == '\r')) {
+        buf[total - 1U] = '\0';
+        total -= 1U;
     }
     return parse_geometry(buf, out);
 }
@@ -115,22 +165,6 @@ static void ensure_parent_dir(const char *path) {
         *slash = '\0';
         mkdir_p(copy);
     }
-}
-
-static void runtime_dir_path(char *buf, size_t cap) {
-    const char *xdg = getenv("XDG_RUNTIME_DIR");
-    if (xdg != NULL && xdg[0] != '\0') {
-        snprintf(buf, cap, "%s/rotulus", xdg);
-    } else {
-        snprintf(buf, cap, "/tmp/rotulus-%u", (unsigned)getuid());
-    }
-    mkdir_p(buf);
-}
-
-static void session_file_path(char *buf, size_t cap) {
-    char root[3840];
-    runtime_dir_path(root, sizeof root);
-    snprintf(buf, cap, "%s/session.pid", root);
 }
 
 static bool touch_atomic(const char *path) {
@@ -261,6 +295,7 @@ typedef struct cli_opts {
     double duration;
     bool has_duration;
     bool foreground;
+    bool no_session;
     bool print_json;
     bool notify_set;
     bool notify;
@@ -443,29 +478,63 @@ static int cmd_shot(const cli_opts *opts, const rot_config *cfg) {
     return rc;
 }
 
-static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
+static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg, rot_session_handle *preclaimed) {
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
         snprintf(geom_buf, sizeof geom_buf, "%s", opts->geometry);
         if (!parse_geometry(geom_buf, &rect)) {
             fprintf(stderr, "rotulus: invalid geometry %s\n", geom_buf);
+            rot_session_release(preclaimed);
             return 2;
         }
-    } else if (!resolve_geometry_slurp(geom_buf, sizeof geom_buf, &rect)) {
-        fprintf(stderr, "rotulus: region selection cancelled\n");
-        return 130;
+    }
+
+    install_signal_handlers();
+
+    rot_session_handle local_session = {0};
+    rot_session_handle *session = preclaimed;
+    if (session == NULL && !opts->no_session) {
+        pid_t conflict_pid = 0;
+        const char *init_phase = (opts->geometry == NULL) ? "selecting" : "starting";
+        rot_session_result claim =
+            rot_session_claim_at(NULL, init_phase, opts->geometry, &local_session, &conflict_pid);
+        if (claim == ROT_SESSION_CONFLICT) {
+            fprintf(stderr, "rotulus: scroll capture already active (pid %ld)\n", (long)conflict_pid);
+            return 3;
+        }
+        if (claim != ROT_SESSION_OK) {
+            fprintf(stderr, "rotulus: failed to claim global scroll session\n");
+            return 2;
+        }
+        session = &local_session;
+    }
+
+    int rc = 2;
+    bool ready_armed = false;
+
+    if (opts->geometry == NULL) {
+        if (g_cancel_requested || g_finish_requested || !resolve_geometry_slurp(geom_buf, sizeof geom_buf, &rect)) {
+            fprintf(stderr, "rotulus: region selection cancelled\n");
+            rc = 130;
+            goto cleanup;
+        }
+    }
+    if (g_cancel_requested) {
+        rc = 130;
+        goto cleanup;
     }
 
     if (opts->ready_file != NULL) {
         unlink(opts->ready_file);
+        ready_armed = true;
     }
-    install_signal_handlers();
 
     rot_wl_capture *wl = NULL;
     if (rot_wl_open(&wl) != ROT_OK) {
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
     char out_name[64] = "";
     rot_rect local_rect = {0};
@@ -473,7 +542,8 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
     if (st == ROT_ERR_MIXED_SCALE) {
         rot_wl_close(wl);
         fprintf(stderr, "rotulus: region spans monitors with different scales (unsupported in v1)\n");
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
 
     rot_tracker_config tcfg = rot_tracker_config_default();
@@ -482,7 +552,8 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
     rot_tracker *tr = NULL;
     if (rot_tracker_open(&tcfg, &tr) != ROT_OK) {
         rot_wl_close(wl);
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
 
     bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
@@ -492,6 +563,13 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
     rot_cursor_watcher cursor_watcher = {0};
     rot_cursor_watcher_init(&cursor_watcher);
 
+    if (g_cancel_requested) {
+        rot_tracker_close(tr);
+        rot_wl_close(wl);
+        rc = 130;
+        goto cleanup;
+    }
+
     rot_cursor_pos init_samples[2] = {0};
     init_samples[0] = rot_cursor_watcher_sample(&cursor_watcher);
     rot_image first = {0};
@@ -500,7 +578,8 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
         rot_tracker_close(tr);
         rot_wl_close(wl);
         fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
     init_samples[1] = rot_cursor_watcher_sample(&cursor_watcher);
     uint32_t init_dmg_y0 = 0U;
@@ -516,6 +595,9 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
         if (ov_st != ROT_OK) {
             fprintf(stderr, "rotulus: warning: overlay disabled (%s)\n", rot_status_name(ov_st));
         }
+    }
+    if (session != NULL && rot_session_update(session, "capturing", geom_buf) != ROT_SESSION_OK) {
+        fprintf(stderr, "rotulus: warning: failed to update session phase to capturing\n");
     }
     if (opts->ready_file != NULL) {
         touch_atomic(opts->ready_file);
@@ -550,12 +632,18 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
 
     rot_overlay_close(ov);
     rot_wl_close(wl);
-    if (opts->ready_file != NULL) {
+    if (ready_armed && opts->ready_file != NULL) {
         unlink(opts->ready_file);
+        ready_armed = false;
     }
     if (g_cancel_requested) {
         rot_tracker_close(tr);
-        return 130;
+        rc = 130;
+        goto cleanup;
+    }
+
+    if (session != NULL && rot_session_update(session, "assembling", geom_buf) != ROT_SESSION_OK) {
+        fprintf(stderr, "rotulus: warning: failed to update session phase to assembling\n");
     }
 
     rot_image assembled = {0};
@@ -566,7 +654,8 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
     rot_tracker_close(tr);
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: assembly failed (%s)\n", rot_status_name(st));
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
 
     rot_image_format fmt = cfg->format;
@@ -586,48 +675,42 @@ static int cmd_scroll_foreground(const cli_opts *opts, const rot_config *cfg) {
         default_output_path(cfg, "scrollshot", fmt_name, auto_path, sizeof auto_path);
         out_path = auto_path;
     }
-    int rc = commit_and_describe(opts, &assembled, out_path, fmt, fmt_name, geom_buf, gaps, gap_count, &stats);
+    rc = commit_and_describe(opts, &assembled, out_path, fmt, fmt_name, geom_buf, gaps, gap_count, &stats);
     free(gaps);
     rot_image_free(&assembled);
+
+cleanup:
+    if (ready_armed && opts->ready_file != NULL) {
+        unlink(opts->ready_file);
+    }
+    rot_session_release(session);
     return rc;
 }
 
-static pid_t read_session_pid(void) {
-    char spath[4096];
-    session_file_path(spath, sizeof spath);
-    FILE *fp = fopen(spath, "r");
-    if (fp == NULL) {
-        return 0;
-    }
-    long pid = 0;
-    bool ok = fscanf(fp, "%ld", &pid) == 1 && pid > 0;
-    fclose(fp);
-    if (!ok || kill((pid_t)pid, 0) != 0) {
-        unlink(spath);
-        return 0;
-    }
-    return (pid_t)pid;
-}
-
 static int cmd_signal_session(int sig) {
-    pid_t pid = read_session_pid();
-    if (pid <= 0) {
+    rot_session_result res = rot_session_signal_at(NULL, sig, NULL);
+    if (res == ROT_SESSION_NONE) {
         puts("no active scroll capture");
         return 1;
     }
-    if (kill(pid, sig) != 0) {
+    if (res != ROT_SESSION_OK) {
         return 1;
     }
     return 0;
 }
 
 static int cmd_status(void) {
-    pid_t pid = read_session_pid();
-    if (pid <= 0) {
+    rot_session_info info = {0};
+    rot_session_result res = rot_session_read_at(NULL, &info);
+    if (res == ROT_SESSION_NONE) {
         puts("no active scroll capture");
         return 1;
     }
-    printf("{\"pid\": %ld, \"phase\": \"capturing\"}\n", (long)pid);
+    if (res != ROT_SESSION_OK) {
+        fprintf(stderr, "rotulus: failed to read session state\n");
+        return 2;
+    }
+    rot_session_write_json(stdout, &info);
     return 0;
 }
 
@@ -642,6 +725,7 @@ static void print_usage(void) {
          "  --ready-file FILE      create FILE when initial frame is captured\n"
          "  --foreground           run scroll synchronously (SIGUSR1 finish, SIGTERM cancel)\n"
          "  --duration SEC         capture scroll for fixed duration\n"
+         "  --no-session           skip global session tracking (--foreground or --duration)\n"
          "  --overlay / --no-overlay  enable or disable the capture border overlay\n"
          "  --overlay-color HEX    border color (#RRGGBB or #RRGGBBAA)\n"
          "  --overlay-width PX     border width in pixels (1..64)\n"
@@ -692,6 +776,8 @@ int main(int argc, char **argv) {
             opts.fps_set = true;
         } else if (strcmp(a, "--foreground") == 0) {
             opts.foreground = true;
+        } else if (strcmp(a, "--no-session") == 0) {
+            opts.no_session = true;
         } else if (strcmp(a, "--json") == 0) {
             opts.print_json = true;
         } else if (strcmp(a, "--notify") == 0) {
@@ -766,34 +852,103 @@ int main(int argc, char **argv) {
     }
     if (strcmp(opts.cmd, "scroll") == 0) {
         if (opts.foreground || opts.has_duration) {
-            return cmd_scroll_foreground(&opts, &cfg);
+            return cmd_scroll_foreground(&opts, &cfg, NULL);
         }
         if (opts.ready_file != NULL) {
             fprintf(stderr, "rotulus: --ready-file requires --foreground or --duration\n");
             return 2;
         }
-        pid_t existing = read_session_pid();
-        if (existing > 0) {
-            return kill(existing, SIGUSR1) == 0 ? 0 : 1;
+        if (opts.no_session) {
+            fprintf(stderr, "rotulus: --no-session requires --foreground or --duration\n");
+            return 2;
+        }
+        if (opts.geometry != NULL) {
+            rot_rect check_rect = {0};
+            if (!parse_geometry(opts.geometry, &check_rect)) {
+                fprintf(stderr, "rotulus: invalid geometry %s\n", opts.geometry);
+                return 2;
+            }
+        }
+        rot_session_info existing = {0};
+        rot_session_result rd = rot_session_read_at(NULL, &existing);
+        if (rd == ROT_SESSION_OK) {
+            if (kill(existing.pid, SIGUSR1) == 0) {
+                return 0;
+            }
+            if (errno != ESRCH) {
+                return 1;
+            }
+        } else if (rd != ROT_SESSION_NONE) {
+            fprintf(stderr, "rotulus: failed to inspect global scroll session\n");
+            return 2;
+        }
+        int ready_fds[2] = {-1, -1};
+        if (pipe(ready_fds) != 0) {
+            fprintf(stderr, "rotulus: failed to create startup pipe\n");
+            return 2;
         }
         pid_t child = fork();
         if (child < 0) {
+            close(ready_fds[0]);
+            close(ready_fds[1]);
             return 2;
         }
         if (child == 0) {
+            close(ready_fds[0]);
             setsid();
-            char spath[4096];
-            session_file_path(spath, sizeof spath);
-            FILE *fp = fopen(spath, "w");
-            if (fp != NULL) {
-                fprintf(fp, "%ld\n", (long)getpid());
-                fclose(fp);
+            install_signal_handlers();
+            const char *init_phase = (opts.geometry == NULL) ? "selecting" : "starting";
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                rot_session_handle session = {0};
+                pid_t conflict_pid = 0;
+                rot_session_result claim =
+                    rot_session_claim_at(NULL, init_phase, opts.geometry, &session, &conflict_pid);
+                if (claim == ROT_SESSION_OK) {
+                    char ok_byte = 'O';
+                    (void)write(ready_fds[1], &ok_byte, 1U);
+                    close(ready_fds[1]);
+                    int rc = cmd_scroll_foreground(&opts, &cfg, &session);
+                    _exit(rc);
+                }
+                if (claim == ROT_SESSION_CONFLICT) {
+                    if (kill(conflict_pid, SIGUSR1) == 0) {
+                        char toggle_byte = 'T';
+                        (void)write(ready_fds[1], &toggle_byte, 1U);
+                        close(ready_fds[1]);
+                        _exit(0);
+                    }
+                    if (errno == ESRCH) {
+                        continue;
+                    }
+                    char fail_byte = 'F';
+                    (void)write(ready_fds[1], &fail_byte, 1U);
+                    close(ready_fds[1]);
+                    _exit(1);
+                }
+                break;
             }
-            int rc = cmd_scroll_foreground(&opts, &cfg);
-            unlink(spath);
-            _exit(rc);
+            char err_byte = 'E';
+            (void)write(ready_fds[1], &err_byte, 1U);
+            close(ready_fds[1]);
+            _exit(2);
         }
-        return 0;
+        close(ready_fds[1]);
+        char state = 'E';
+        ssize_t got = -1;
+        do {
+            got = read(ready_fds[0], &state, 1U);
+        } while (got < 0 && errno == EINTR);
+        close(ready_fds[0]);
+        if (got != 1) {
+            return 2;
+        }
+        if (state == 'O' || state == 'T') {
+            return 0;
+        }
+        if (state == 'F') {
+            return 1;
+        }
+        return 2;
     }
     fprintf(stderr, "rotulus: unknown subcommand %s\n", opts.cmd);
     return 2;
