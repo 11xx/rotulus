@@ -135,6 +135,8 @@ rot_status rot_png_write(const char *path, const rot_image *img);
 rot_status rot_png_write_fd(int fd, const rot_image *img);
 rot_status rot_image_write(const char *path, const rot_image *img, rot_image_format fmt);
 bool rot_cjxl_available(void);
+/* The format written to path: fmt when explicit, else the one path names by extension, else JXL when cjxl exists. */
+rot_image_format rot_image_resolve_format(rot_image_format fmt, const char *path);
 
 rot_status rot_cut_strips(const rot_image *img, uint32_t max_height, uint32_t search_window, uint32_t fallback_overlap,
                           rot_strip **out_strips, size_t *out_count);

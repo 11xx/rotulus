@@ -308,22 +308,7 @@ typedef struct cli_opts {
 } cli_opts;
 
 static const char *resolve_fmt_name(rot_image_format fmt, const char *out_path) {
-    if (out_path != NULL) {
-        size_t len = strlen(out_path);
-        if (len > 4U && strcmp(out_path + len - 4U, ".png") == 0) {
-            return "png";
-        }
-        if (len > 4U && strcmp(out_path + len - 4U, ".jxl") == 0) {
-            return "jxl";
-        }
-    }
-    if (fmt == ROT_FMT_PNG) {
-        return "png";
-    }
-    if (fmt == ROT_FMT_JXL) {
-        return "jxl";
-    }
-    return rot_cjxl_available() ? "jxl" : "png";
+    return rot_image_resolve_format(fmt, out_path) == ROT_FMT_JXL ? "jxl" : "png";
 }
 
 static void default_output_path(const rot_config *cfg, const char *kind, const char *ext, char *buf, size_t cap) {

@@ -188,6 +188,14 @@ static void test_align_light_dark_and_tracker_gaps(void) {
 }
 
 static void test_pixel_conversion_and_png_roundtrip(void) {
+    rot_image_format installed = rot_cjxl_available() ? ROT_FMT_JXL : ROT_FMT_PNG;
+    assert(rot_image_resolve_format(ROT_FMT_AUTO, "a.png") == ROT_FMT_PNG);
+    assert(rot_image_resolve_format(ROT_FMT_AUTO, "a.jxl") == ROT_FMT_JXL);
+    assert(rot_image_resolve_format(ROT_FMT_AUTO, "a") == installed);
+    assert(rot_image_resolve_format(ROT_FMT_AUTO, NULL) == installed);
+    assert(rot_image_resolve_format(ROT_FMT_JXL, "a.png") == ROT_FMT_JXL);
+    assert(rot_image_resolve_format(ROT_FMT_JXL, "-") == ROT_FMT_PNG);
+
     uint8_t src[4 * 2 * 2] = {
         /* BGRA (ARGB8888 LE) pixels: row 0 = red, green; row 1 = blue, white */
         0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,

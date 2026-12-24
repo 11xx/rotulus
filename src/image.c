@@ -436,6 +436,28 @@ static rot_status write_jxl(const char *path, const rot_image *img) {
     return ROT_OK;
 }
 
+static bool ends_with(const char *s, const char *suffix) {
+    size_t len = strlen(s);
+    size_t n = strlen(suffix);
+    return len > n && strcmp(s + len - n, suffix) == 0;
+}
+
+rot_image_format rot_image_resolve_format(rot_image_format fmt, const char *path) {
+    if (path != NULL && strcmp(path, "-") == 0) {
+        return ROT_FMT_PNG;
+    }
+    if (fmt != ROT_FMT_AUTO) {
+        return fmt;
+    }
+    if (path != NULL && ends_with(path, ".png")) {
+        return ROT_FMT_PNG;
+    }
+    if (path != NULL && ends_with(path, ".jxl")) {
+        return ROT_FMT_JXL;
+    }
+    return rot_cjxl_available() ? ROT_FMT_JXL : ROT_FMT_PNG;
+}
+
 rot_status rot_image_write(const char *path, const rot_image *img, rot_image_format fmt) {
     if (path == NULL || img == NULL || img->rgba == NULL) {
         return ROT_ERR_INVALID_ARG;
@@ -443,11 +465,7 @@ rot_status rot_image_write(const char *path, const rot_image *img, rot_image_for
     if (strcmp(path, "-") == 0) {
         return rot_png_write_fd(STDOUT_FILENO, img);
     }
-    rot_image_format resolved = fmt;
-    if (resolved == ROT_FMT_AUTO) {
-        resolved = rot_cjxl_available() ? ROT_FMT_JXL : ROT_FMT_PNG;
-    }
-    if (resolved == ROT_FMT_JXL) {
+    if (rot_image_resolve_format(fmt, path) == ROT_FMT_JXL) {
         return write_jxl(path, img);
     }
     return rot_png_write(path, img);
