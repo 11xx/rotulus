@@ -39,6 +39,11 @@ struct rot_tracker {
     uint32_t recovery_dmg_y0;
     uint32_t recovery_dmg_y1;
     bool has_recovery;
+    /* The furthest frame while it is less than min_shift past the last keyframe. */
+    rot_image tail_frame;
+    uint32_t tail_dmg_y0;
+    uint32_t tail_dmg_y1;
+    bool has_tail;
     int32_t doc_y;
     uint32_t max_doc_y;
     int32_t last_velocity;
@@ -622,6 +627,7 @@ void rot_tracker_close(rot_tracker *t) {
     }
     rot_image_free(&t->last_frame);
     rot_image_free(&t->recovery_frame);
+    rot_image_free(&t->tail_frame);
     free(t->row_stable);
     free(t->row_observed);
     for (size_t i = 0; i < t->key_count; ++i) {
@@ -777,6 +783,24 @@ static rot_status set_frame_copy(rot_image *dst, bool *has_flag, const rot_image
     return ROT_OK;
 }
 
+static void drop_tail(rot_tracker *t) {
+    rot_image_free(&t->tail_frame);
+    t->has_tail = false;
+}
+
+/* Keeps the last few rows when a capture or a run of frames ends within min_shift of a keyframe. */
+static rot_status flush_tail(rot_tracker *t) {
+    if (!t->has_tail) {
+        return ROT_OK;
+    }
+    rot_status st = append_keyframe(t, &t->tail_frame, t->max_doc_y, t->tail_dmg_y0, t->tail_dmg_y1, false);
+    if (st == ROT_OK) {
+        t->stats.accepted_frames += 1U;
+        drop_tail(t);
+    }
+    return st;
+}
+
 rot_status rot_tracker_push_masked(rot_tracker *t, const rot_image *frame, uint32_t damaged_y0, uint32_t damaged_y1) {
     if (t == NULL || frame == NULL || frame->rgba == NULL) {
         return ROT_ERR_INVALID_ARG;
@@ -887,6 +911,14 @@ rot_status rot_tracker_push_masked(rot_tracker *t, const rot_image *frame, uint3
                 }
                 t->shift_sum += (double)advance;
                 t->conf_sum += (double)res.confidence;
+                drop_tail(t);
+            } else {
+                st = set_frame_copy(&t->tail_frame, &t->has_tail, frame);
+                if (st != ROT_OK) {
+                    return st;
+                }
+                t->tail_dmg_y0 = dmg_y0;
+                t->tail_dmg_y1 = dmg_y1;
             }
         } else {
             if (t->key_count > 0U && t->keys[t->key_count - 1U].doc_y == (uint32_t)new_y) {
@@ -905,7 +937,10 @@ rot_status rot_tracker_push_masked(rot_tracker *t, const rot_image *frame, uint3
                                       t->recovery_dmg_y1, dmg_y0, dmg_y1, &rec) == ROT_OK &&
             !rec.blank_frame && rec.confidence >= t->cfg.min_confidence && rec.shift_y >= (int32_t)t->cfg.min_shift) {
             uint32_t gap_y = t->max_doc_y + t->frame_h;
-            st = append_gap(t, gap_y, t->lost_streak, "tracking-lost");
+            st = flush_tail(t);
+            if (st == ROT_OK) {
+                st = append_gap(t, gap_y, t->lost_streak, "tracking-lost");
+            }
             if (st == ROT_OK) {
                 st = append_keyframe(t, &t->recovery_frame, gap_y, t->recovery_dmg_y0, t->recovery_dmg_y1, true);
             }
@@ -961,10 +996,14 @@ rot_status rot_tracker_assemble(rot_tracker *t, rot_image *out_image, rot_gap **
     if (t->key_count == 0U) {
         return ROT_ERR_EMPTY;
     }
+    rot_status st = flush_tail(t);
+    if (st != ROT_OK && st != ROT_ERR_OVERFLOW) {
+        return st;
+    }
 
     uint32_t total_h = t->keys[t->key_count - 1U].doc_y + t->frame_h;
     rot_image canvas = {0};
-    rot_status st = rot_image_alloc(t->frame_w, total_h, &canvas);
+    st = rot_image_alloc(t->frame_w, total_h, &canvas);
     if (st != ROT_OK) {
         return st;
     }

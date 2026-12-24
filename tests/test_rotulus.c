@@ -132,6 +132,29 @@ static void test_align_light_dark_and_tracker_gaps(void) {
         rot_image_free(&page);
     }
 
+    /* A last step shorter than min_shift is kept, even when the reader scrolls back afterwards. */
+    for (int back = 0; back < 2; ++back) {
+        rot_image tall = make_synthetic_page(480U, 1200U, false, false);
+        rot_tracker *tail = NULL;
+        assert(rot_tracker_open(NULL, &tail) == ROT_OK);
+        uint32_t ys[] = {0U, 64U, 130U, 135U, 90U};
+        for (size_t i = 0; i < (back == 0 ? 4U : 5U); ++i) {
+            rot_image f = crop_rows(&tall, ys[i], 360U);
+            assert(rot_tracker_push(tail, &f, false) == ROT_OK);
+            rot_image_free(&f);
+        }
+        rot_image whole = {0};
+        rot_gap *none = NULL;
+        size_t none_count = 0;
+        assert(rot_tracker_assemble(tail, &whole, &none, &none_count, NULL) == ROT_OK);
+        assert(none_count == 0U && whole.height == 135U + 360U);
+        assert(memcmp(whole.rgba, tall.rgba, (size_t)whole.stride * whole.height) == 0);
+        free(none);
+        rot_image_free(&whole);
+        rot_tracker_close(tail);
+        rot_image_free(&tall);
+    }
+
     /* Trailing blank + unrelated frames must report an explicit gap. */
     rot_image page = make_synthetic_page(320U, 800U, false, false);
     rot_image blank = {0};
