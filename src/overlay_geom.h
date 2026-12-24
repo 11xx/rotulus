@@ -17,6 +17,11 @@ typedef struct rot_overlay_rect {
     int32_t height;
 } rot_overlay_rect;
 
+/* Colours are 0xRRGGBBAA in rotulus and 0xAABBGGRR in umber-shell strips. */
+static inline uint32_t rot_overlay_strip_rgba(uint32_t rgba) {
+    return (rgba >> 24U) | ((rgba >> 8U) & 0xFF00U) | ((rgba << 8U) & 0xFF0000U) | (rgba << 24U);
+}
+
 static inline bool rot_overlay_fits_i32(int64_t v) {
     return v >= (int64_t)INT32_MIN && v <= (int64_t)INT32_MAX;
 }

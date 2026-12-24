@@ -389,6 +389,8 @@ static void test_cursor_alignment_and_assembly_avoidance(void) {
 }
 
 static void test_overlay_config_and_geometry(void) {
+    assert(rot_overlay_strip_rgba(0xF6C17780U) == 0x8077C1F6U);
+
     uint32_t rgba = 0U;
     assert(rot_parse_hex_rgba("#F6C177", &rgba) && rgba == 0xF6C177FFU);
     assert(rot_parse_hex_rgba("31748F", &rgba) && rgba == 0x31748FFFU);

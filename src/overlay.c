@@ -27,7 +27,7 @@ static bool compute_border_specs(rot_rect region, uint32_t bw, uint32_t rgba,
             .y = rects[i].y,
             .width = rects[i].width,
             .height = rects[i].height,
-            .rgba = rgba,
+            .rgba = rot_overlay_strip_rgba(rgba),
             .visible = true,
         };
     }
@@ -111,7 +111,7 @@ void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
         return;
     }
     ov->locked = locked;
-    uint32_t rgba = locked ? ov->locked_rgba : ov->lost_rgba;
+    uint32_t rgba = rot_overlay_strip_rgba(locked ? ov->locked_rgba : ov->lost_rgba);
     for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
         ov->specs[i].rgba = rgba;
         ush_layer_strip_update(ov->strips[i], &ov->specs[i]);
