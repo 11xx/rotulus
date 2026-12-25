@@ -1134,7 +1134,11 @@ static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, 
             if (st != ROT_OK) {
                 return st;
             }
-            if (page->fixed_cells[(size_t)cy * page->cells_w + cx] != 0U) {
+            size_t idx = (size_t)cy * page->cells_w + cx;
+            if (*io_shielded) {
+                page->refresh_fixed[idx] = page->fixed_cells[idx];
+            }
+            if (page->fixed_cells[idx] != 0U) {
                 row_has_fixed = true;
             } else if (exact) {
                 uint32_t x0 = cx * ROT_FIXED_CELL;

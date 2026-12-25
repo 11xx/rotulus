@@ -127,7 +127,7 @@ static void compute_budgets(rot_page *page, uint32_t width, uint32_t height) {
     size_t plane_sz = (size_t)width * (size_t)height;
     size_t cell_bytes = page->cell_count * (sizeof *page->cells + 2U);
     size_t motion_ceil = plane_sz <= (4U * mib) / 3U ? plane_sz * 3U : 4U * mib;
-    size_t overhead = plane_sz * 4U + cell_bytes + motion_ceil;
+    size_t overhead = plane_sz * 5U + cell_bytes + motion_ceil;
 
     if (page->memory_limit > 0U) {
         size_t target = page->memory_limit;
@@ -1408,7 +1408,7 @@ rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_sou
     refresh_stats(page);
     free_capture_scratch(page);
 
-    /* Shrink resident canvas tiles to one tile row per alive part for export headroom; ignore spill errors on ENOSPC. */
+    /* Shrink resident tiles to one row per alive part for export headroom; ignore spill errors on ENOSPC. */
     const size_t tile_bytes = (size_t)ROT_CANVAS_TILE * (size_t)ROT_CANVAS_TILE * 4U;
     for (size_t i = 0U; i < alive; ++i) {
         rot_part_rec *rec = &page->parts[fids[i]];

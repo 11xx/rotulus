@@ -1248,6 +1248,75 @@ static void test_multiway_join(void) {
     doc_free(&d);
 }
 
+/* Shielding an earlier cell must not leave refresh_fixed stale for a fixed cell promoted later in the same pass. */
+static void test_fused_shield_and_late_fixed_promotion(void) {
+    synth_doc d = make_rich_doc(256, 640, 848, 12);
+    uint8_t *buf = malloc((size_t)256 * 256 * 4U);
+    assert(buf != NULL);
+
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step s = {0};
+
+    static const uint32_t ys[4] = {0U, 80U, 160U, 240U};
+    for (size_t i = 0U; i < 4U; ++i) {
+        for (uint32_t r = 0U; r < 256U; ++r) {
+            memcpy(buf + (size_t)r * 256U * 4U, d.rgba + (size_t)(ys[i] + r) * 256U * 4U, (size_t)256U * 4U);
+        }
+        /* Paint a 32x32 red floating button at [184..216) x [112..144) on every frame. */
+        for (uint32_t y = 112U; y < 144U; ++y) {
+            for (uint32_t x = 184U; x < 216U; ++x) {
+                uint8_t *p = buf + ((size_t)y * 256U + x) * 4U;
+                p[0] = 220U;
+                p[1] = 20U;
+                p[2] = 20U;
+                p[3] = 255U;
+            }
+        }
+        /* Add a 1-frame dark cursor above the button on frame 2 to trigger lazy refresh_fixed copying first. */
+        if (i == 2U) {
+            for (uint32_t y = 32U; y < 44U; ++y) {
+                for (uint32_t x = 40U; x < 52U; ++x) {
+                    uint8_t *p = buf + ((size_t)y * 256U + x) * 4U;
+                    p[0] = 20U;
+                    p[1] = 20U;
+                    p[2] = 20U;
+                    p[3] = 255U;
+                }
+            }
+        }
+        rot_frame f = {.width = 256U, .height = 256U, .stride = 256U * 4U, .pixels = buf, .bgr = false};
+        assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.y == (int32_t)ys[i] &&
+               s.exact);
+    }
+
+    rot_page_stats st = rot_page_statistics(page);
+    assert(st.fixed_cells >= 4U);
+
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    assert(src.width == 256U && src.height == 496U);
+    uint8_t *whole = read_whole_source(&src);
+
+    /* From frame 2's top (y=160) to before frame 3's button (y=352): cursor (192..204) and button (192..224, 272..304)
+     * must all match the clean document with zero leaked overlay pixels. */
+    for (uint32_t y = 160U; y < 352U; ++y) {
+        const uint8_t *gr = whole + (size_t)y * 256U * 4U;
+        const uint8_t *dr = d.rgba + (size_t)y * 256U * 4U;
+        for (uint32_t x = 0U; x < 256U; ++x) {
+            assert(gr[x * 4U + 3U] == 255U);
+            assert(gr[x * 4U + 0U] == dr[x * 4U + 0U]);
+            assert(gr[x * 4U + 1U] == dr[x * 4U + 1U]);
+            assert(gr[x * 4U + 2U] == dr[x * 4U + 2U]);
+        }
+    }
+
+    free(whole);
+    free(buf);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
 int main(void) {
     test_rule1_same();
     test_rule2_ambiguity_and_continuity();
@@ -1269,6 +1338,7 @@ int main(void) {
     test_live_info();
     test_tiny_and_non_mult8_viewports();
     test_multiway_join();
+    test_fused_shield_and_late_fixed_promotion();
     printf("test_page: all tests passed\n");
     return 0;
 }
