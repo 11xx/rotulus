@@ -1,7 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "engine/mark.h"
 
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,29 +39,25 @@ typedef enum mark_mode {
 /* Visual look parameters isolated here so switching to another gallery option is a local edit. */
 typedef struct mark_look {
     uint32_t bg;
-    uint32_t rail;
     uint32_t outer_edge;
-    uint32_t inner_edge;
-    uint32_t sprocket;
-    uint32_t accent;
-    uint32_t head_text;
+    uint32_t ink;
     uint32_t sub_text;
+    uint32_t rule;
+    uint32_t accent;
     uint32_t plate_light;
     uint32_t plate_dark;
 } mark_look;
 
-/* Recommended option (gallery B: Contact-sheet splice). */
+/* Chosen option (gallery C: Folio colophon, warm parchment with double-ink rules). */
 static const mark_look active_look = {
-    .bg = MARK_RGBA(24, 25, 29, 255),
-    .rail = MARK_RGBA(34, 36, 42, 255),
-    .outer_edge = MARK_RGBA(14, 15, 18, 255),
-    .inner_edge = MARK_RGBA(214, 210, 202, 255),
-    .sprocket = MARK_RGBA(144, 140, 134, 255),
-    .accent = MARK_RGBA(201, 150, 66, 255),
-    .head_text = MARK_RGBA(244, 242, 238, 255),
-    .sub_text = MARK_RGBA(180, 178, 174, 255),
-    .plate_light = MARK_RGBA(248, 247, 244, 255),
-    .plate_dark = MARK_RGBA(16, 17, 20, 255),
+    .bg = MARK_RGBA(242, 237, 228, 255),
+    .outer_edge = MARK_RGBA(250, 248, 244, 255),
+    .ink = MARK_RGBA(28, 32, 38, 255),
+    .sub_text = MARK_RGBA(82, 88, 98, 255),
+    .rule = MARK_RGBA(168, 160, 148, 255),
+    .accent = MARK_RGBA(140, 84, 52, 255),
+    .plate_light = MARK_RGBA(255, 255, 255, 255),
+    .plate_dark = MARK_RGBA(28, 32, 38, 255),
 };
 
 typedef struct mark_layout {
@@ -67,7 +66,6 @@ typedef struct mark_layout {
     uint32_t height;
     uint32_t mod_px;
     uint32_t border_px;
-    uint32_t rail_px;
     uint32_t chrome_px;
     uint32_t margin_px;
     bool show_badge;
@@ -79,6 +77,51 @@ typedef struct plate_box {
     uint32_t size;
     uint32_t plate_modules;
 } plate_box;
+
+/* Process-wide font discovery and CPU rasteriser cache, released at exit for leak-free runs. */
+typedef struct text_cache {
+    bool ready;
+    ush_font_set fonts;
+    umber *measure;
+    umber_cpu *cpu;
+} text_cache;
+
+static pthread_mutex_t text_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static text_cache shared_text_cache = {0};
+
+static void text_cache_cleanup(void) {
+    pthread_mutex_lock(&text_cache_mu);
+    umber_cpu_close(shared_text_cache.cpu);
+    umber_close(shared_text_cache.measure);
+    ush_font_set_deinit(&shared_text_cache.fonts);
+    shared_text_cache = (text_cache){0};
+    pthread_mutex_unlock(&text_cache_mu);
+}
+
+static void text_cache_ensure_locked(void) {
+    if (shared_text_cache.ready) {
+        return;
+    }
+    shared_text_cache.ready = true;
+    (void)atexit(text_cache_cleanup);
+
+    ush_font_discover_config fcfg = {0};
+    if (ush_fonts_discover(&fcfg, &shared_text_cache.fonts) != USH_OK || shared_text_cache.fonts.count == 0) {
+        ush_font_set_deinit(&shared_text_cache.fonts);
+        return;
+    }
+
+    char why[128] = "";
+    int count = (int)shared_text_cache.fonts.count;
+    shared_text_cache.measure = umber_open(NULL, shared_text_cache.fonts.faces, count, why, sizeof why);
+    shared_text_cache.cpu = umber_cpu_open(shared_text_cache.fonts.faces, count, why, sizeof why);
+    if (shared_text_cache.measure == NULL || shared_text_cache.cpu == NULL) {
+        umber_cpu_close(shared_text_cache.cpu);
+        umber_close(shared_text_cache.measure);
+        shared_text_cache.cpu = NULL;
+        shared_text_cache.measure = NULL;
+    }
+}
 
 static double clamp_scale(double scale) {
     if (scale < 1.0) {
@@ -92,7 +135,6 @@ static double clamp_scale(double scale) {
 
 static mark_layout layout_from_mod(uint32_t width, uint32_t mod_px) {
     uint32_t border = mod_px / 2U;
-    uint32_t rail = mod_px * 2U;
     bool has_words = width >= MARK_WORDS_MIN_MODULES * mod_px;
     bool wide = width >= MARK_WIDE_MIN_MODULES * mod_px;
     return (mark_layout){
@@ -101,8 +143,7 @@ static mark_layout layout_from_mod(uint32_t width, uint32_t mod_px) {
         .height = MARK_HEIGHT_MODULES * mod_px,
         .mod_px = mod_px,
         .border_px = border,
-        .rail_px = rail,
-        .chrome_px = border * 2U + rail,
+        .chrome_px = border * 5U,
         .margin_px = wide ? mod_px * 8U : mod_px * 6U,
         .show_badge = wide,
     };
@@ -140,10 +181,8 @@ static mark_layout compute_layout(uint32_t width, double scale) {
     }
     uint32_t height = (uint32_t)(h_l & ~1L);
     uint32_t border = pref_mod / 2U;
-    uint32_t rail = pref_mod * 2U;
-    if (border * 4U + rail * 2U + 4U > height) {
+    if (border * 10U + 6U > height) {
         border = 1U;
-        rail = 4U;
     }
     return (mark_layout){
         .mode = MARK_MODE_PATTERN_ONLY,
@@ -151,8 +190,7 @@ static mark_layout compute_layout(uint32_t width, double scale) {
         .height = height,
         .mod_px = 0,
         .border_px = border,
-        .rail_px = rail,
-        .chrome_px = border * 2U + rail,
+        .chrome_px = border * 5U,
         .margin_px = 0,
         .show_badge = false,
     };
@@ -191,47 +229,47 @@ static void fill_span(uint8_t *rgba, size_t stride, uint32_t x0, uint32_t y0, ui
     }
 }
 
-static uint32_t chrome_pixel_color(const mark_layout *lo, uint32_t x, uint32_t local_y) {
-    if (local_y < lo->border_px) {
+static uint32_t chrome_row_color(const mark_layout *lo, uint32_t local_y) {
+    uint32_t b = lo->border_px;
+    if (local_y < b) {
         return active_look.outer_edge;
     }
-    if (local_y < lo->border_px * 2U) {
-        return active_look.inner_edge;
+    if (local_y < b * 3U) {
+        return active_look.ink;
     }
-    uint32_t rail_y = local_y - lo->border_px * 2U;
-    uint32_t step = lo->mod_px > 0 ? lo->mod_px : 2U;
-    uint32_t tick_y0 = lo->rail_px / 4U;
-    uint32_t tick_h = lo->rail_px - tick_y0 * 2U;
-    if (tick_h == 0) {
-        tick_h = 1U;
+    if (local_y < b * 4U) {
+        return active_look.bg;
     }
-    uint32_t period = step * 9U;
-    uint32_t offset = step * 3U;
-    uint32_t tick_w = step * 3U;
-    if (rail_y >= tick_y0 && rail_y < tick_y0 + tick_h && x >= offset && x + offset < lo->width) {
-        uint32_t pos = (x - offset) % period;
-        uint32_t block_end = x - pos + tick_w;
-        if (pos < tick_w && block_end + offset <= lo->width) {
-            return active_look.sprocket;
-        }
-    }
-    return active_look.rail;
+    return active_look.rule;
 }
 
 static void paint_chrome(const mark_layout *lo, uint8_t *rgba, size_t stride) {
     fill_span(rgba, stride, 0, 0, lo->width, lo->height, active_look.bg);
     for (uint32_t y = 0; y < lo->chrome_px; ++y) {
+        uint32_t col = chrome_row_color(lo, y);
         uint8_t *top = rgba + (size_t)y * stride;
         uint8_t *bot = rgba + (size_t)(lo->height - 1U - y) * stride;
         for (uint32_t x = 0; x < lo->width; ++x) {
-            uint32_t col = chrome_pixel_color(lo, x, y);
             write_rgba_px(top + (size_t)x * 4U, col);
             write_rgba_px(bot + (size_t)x * 4U, col);
         }
     }
+
+    uint32_t b = lo->border_px;
+    uint32_t step = lo->mod_px > 0 ? lo->mod_px : 2U;
+    uint32_t tick_offset = step * 8U;
+    uint32_t tick_period = step * 12U;
+    uint32_t tick_h = b * 2U;
+    if (lo->chrome_px + tick_h < lo->height / 2U && lo->width > tick_offset * 2U) {
+        for (uint32_t x = tick_offset; x + tick_offset < lo->width; x += tick_period) {
+            fill_span(rgba, stride, x, lo->chrome_px, b, tick_h, active_look.rule);
+            fill_span(rgba, stride, x, lo->height - lo->chrome_px - tick_h, b, tick_h, active_look.rule);
+        }
+    }
+
     if (lo->mode == MARK_MODE_PATTERN_ONLY) {
         uint32_t mid_y = lo->height / 2U;
-        uint32_t bar_h = lo->border_px * 2U;
+        uint32_t bar_h = b * 2U;
         uint32_t pad = lo->width >= 16U ? 6U : 2U;
         if (bar_h < 2U) {
             bar_h = 2U;
@@ -242,16 +280,40 @@ static void paint_chrome(const mark_layout *lo, uint8_t *rgba, size_t stride) {
 
 static bool verify_chrome(const mark_layout *lo, const uint8_t *rgba, size_t stride) {
     for (uint32_t y = 0; y < lo->chrome_px; ++y) {
+        uint32_t expect = chrome_row_color(lo, y);
         const uint8_t *top = rgba + (size_t)y * stride;
         const uint8_t *bot = rgba + (size_t)(lo->height - 1U - y) * stride;
         for (uint32_t x = 0; x < lo->width; ++x) {
-            uint32_t expect = chrome_pixel_color(lo, x, y);
             if (read_rgba_px(top + (size_t)x * 4U) != expect || read_rgba_px(bot + (size_t)x * 4U) != expect) {
                 return false;
             }
         }
     }
     return true;
+}
+
+static void paint_plate_brackets(const mark_layout *lo, const plate_box *plate, uint8_t *rgba, size_t stride) {
+    uint32_t b = lo->border_px;
+    uint32_t gap = b * 3U;
+    uint32_t len = b * 7U;
+    if (plate->x < gap || plate->y < lo->chrome_px + gap) {
+        return;
+    }
+    if (plate->x + plate->size + gap > lo->width || plate->y + plate->size + gap + lo->chrome_px > lo->height) {
+        return;
+    }
+    uint32_t x0 = plate->x - gap;
+    uint32_t y0 = plate->y - gap;
+    uint32_t x1 = plate->x + plate->size + gap;
+    uint32_t y1 = plate->y + plate->size + gap;
+    fill_span(rgba, stride, x0, y0, len, b, active_look.accent);
+    fill_span(rgba, stride, x0, y0, b, len, active_look.accent);
+    fill_span(rgba, stride, x1 - len, y0, len, b, active_look.accent);
+    fill_span(rgba, stride, x1 - b, y0, b, len, active_look.accent);
+    fill_span(rgba, stride, x0, y1 - b, len, b, active_look.accent);
+    fill_span(rgba, stride, x0, y1 - len, b, len, active_look.accent);
+    fill_span(rgba, stride, x1 - len, y1 - b, len, b, active_look.accent);
+    fill_span(rgba, stride, x1 - b, y1 - len, b, len, active_look.accent);
 }
 
 static void paint_datamatrix(const mark_layout *lo, const rot_dm_symbol *sym, const plate_box *plate, uint8_t *rgba,
@@ -267,6 +329,7 @@ static void paint_datamatrix(const mark_layout *lo, const rot_dm_symbol *sym, co
             }
         }
     }
+    paint_plate_brackets(lo, plate, rgba, stride);
 }
 
 static void pick_words(umber *measure, float text_w, float head_sz, float sub_sz, uint32_t lost, char *line1,
@@ -321,21 +384,30 @@ static void pick_words(umber *measure, float text_w, float head_sz, float sub_sz
 }
 
 static uint32_t build_word_commands(const mark_layout *lo, const rot_mark *mark, umber *measure, uint32_t region_w,
-                                    uint32_t region_h, float text_w, char line1[128], char line2[160], char badge[40],
-                                    umber_command cmds[4]) {
+                                    uint32_t region_h, char line1[128], char line2[160], char badge[48],
+                                    umber_command cmds[5]) {
     float m = (float)lo->mod_px;
+    float b = (float)lo->border_px;
     float head_sz = (lo->show_badge ? 7.5f : 6.75f) * m;
     float sub_sz = (lo->show_badge ? 6.25f : 5.5f) * m;
-    pick_words(measure, text_w - 4.0f * m, head_sz, sub_sz, mark->lost_frames, line1, 128U, line2, 160U);
+    float badge_sz = 5.75f * m;
 
     badge[0] = '\0';
-    float badge_sz = 6.0f * m;
     umber_extent badge_ex = {0};
+    float badge_box_w = 0.0f;
+    bool draw_badge = false;
     if (lo->show_badge && mark->break_count > 0U) {
-        snprintf(badge, 40U, "%u / %u", mark->break_number, mark->break_count);
+        snprintf(badge, 48U, "Break %u of %u", mark->break_number, mark->break_count);
         badge_ex =
             umber_measure(measure, badge, (uint32_t)strlen(badge), badge_sz, 600, USH_FONT_FAMILY_MONO, 0.0f, NULL, 0);
+        badge_box_w = ceilf(badge_ex.width) + 9.0f * m;
+        if ((float)region_w > badge_box_w + 120.0f * m) {
+            draw_badge = true;
+        }
     }
+
+    float text_w = draw_badge ? ((float)region_w - badge_box_w - 10.0f * m) : ((float)region_w - 4.0f * m);
+    pick_words(measure, text_w - 4.0f * m, head_sz, sub_sz, mark->lost_frames, line1, 128U, line2, 160U);
 
     uint32_t n = 0;
     cmds[n++] = (umber_command){
@@ -354,7 +426,7 @@ static uint32_t build_word_commands(const mark_layout *lo, const rot_mark *mark,
             .y = mid - (lo->show_badge ? 9.0f : 8.0f) * m,
             .w = text_w,
             .h = 11.0f * m,
-            .colour = active_look.head_text,
+            .colour = active_look.ink,
             .p = {head_sz, 600.0f, 0.0f, 0.0f},
             .ref = USH_FONT_FAMILY_SANS,
             .length = (uint32_t)strlen(line1),
@@ -375,13 +447,27 @@ static uint32_t build_word_commands(const mark_layout *lo, const rot_mark *mark,
             .text = line2,
         };
     }
-    if (badge[0] != '\0' && badge_ex.width + 8.0f * m < (float)region_w) {
+    if (draw_badge) {
+        float box_h = 12.0f * m;
+        float box_x = (float)region_w - badge_box_w - 4.0f * m;
+        float box_y = mid - box_h * 0.5f;
+        float radius = 1.5f * m;
+        cmds[n++] = (umber_command){
+            .kind = UMBER_BORDER,
+            .x = box_x,
+            .y = box_y,
+            .w = badge_box_w,
+            .h = box_h,
+            .radii = {radius, radius, radius, radius},
+            .colour = active_look.rule,
+            .p = {b, 0.0f, 0.0f, 0.0f},
+        };
         cmds[n++] = (umber_command){
             .kind = UMBER_TEXT,
-            .x = (float)region_w - badge_ex.width - 4.0f * m,
-            .y = mid - 3.5f * m,
+            .x = box_x + 4.5f * m,
+            .y = box_y,
             .w = badge_ex.width + 4.0f * m,
-            .h = 9.0f * m,
+            .h = box_h,
             .colour = active_look.accent,
             .p = {badge_sz, 600.0f, 0.0f, 0.0f},
             .ref = USH_FONT_FAMILY_MONO,
@@ -395,53 +481,42 @@ static uint32_t build_word_commands(const mark_layout *lo, const rot_mark *mark,
 static void paint_words(const mark_layout *lo, const rot_mark *mark, const plate_box *plate, uint8_t *rgba,
                         size_t stride) {
     uint32_t m = lo->mod_px;
-    uint32_t accent_x = plate->x + plate->size + (lo->show_badge ? m * 7U : m * 5U);
-    uint32_t accent_w = m > 2U ? m : 3U;
-    fill_span(rgba, stride, accent_x, plate->y + m * 2U, accent_w, plate->size - m * 4U, active_look.accent);
+    uint32_t b = lo->border_px;
+    uint32_t sep_x = plate->x + plate->size + (lo->show_badge ? m * 8U : m * 5U);
+    fill_span(rgba, stride, sep_x, plate->y + m, b, plate->size - m * 2U, active_look.rule);
 
-    uint32_t text_x = accent_x + accent_w + (lo->show_badge ? m * 6U : m * 4U);
-    uint32_t right_pad = lo->show_badge ? m * 38U : m * 6U;
-    if (text_x + right_pad >= lo->width || lo->width <= text_x + m * 4U) {
+    uint32_t text_x = sep_x + b + (lo->show_badge ? m * 7U : m * 5U);
+    uint32_t region_y = lo->chrome_px + b * 2U;
+    if (text_x + m * 12U >= lo->width || region_y * 2U >= lo->height) {
         return;
     }
 
-    ush_font_discover_config fcfg = {0};
-    ush_font_set fonts = {0};
-    if (ush_fonts_discover(&fcfg, &fonts) != USH_OK || fonts.count == 0) {
-        ush_font_set_deinit(&fonts);
-        return;
-    }
-
-    char why[128] = "";
-    umber *measure = umber_open(NULL, fonts.faces, (int)fonts.count, why, sizeof why);
-    umber_cpu *cpu = umber_cpu_open(fonts.faces, (int)fonts.count, why, sizeof why);
-    if (measure != NULL && cpu != NULL) {
+    pthread_mutex_lock(&text_cache_mu);
+    text_cache_ensure_locked();
+    if (shared_text_cache.measure != NULL && shared_text_cache.cpu != NULL) {
         uint32_t region_w = lo->width - text_x - m * 4U;
-        uint32_t region_h = lo->height - lo->chrome_px * 2U;
+        uint32_t region_h = lo->height - region_y * 2U;
         char line1[128];
         char line2[160];
-        char badge[40];
-        umber_command cmds[4];
-        uint32_t cmd_count = build_word_commands(lo, mark, measure, region_w, region_h,
-                                                 (float)(lo->width - text_x - right_pad), line1, line2, badge, cmds);
+        char badge[48];
+        umber_command cmds[5];
+        uint32_t cmd_count =
+            build_word_commands(lo, mark, shared_text_cache.measure, region_w, region_h, line1, line2, badge, cmds);
         umber_frame frame = {
             .commands = cmds,
             .count = cmd_count,
             .clear = active_look.bg,
         };
         umber_cpu_target target = {
-            .pixels = rgba + (size_t)lo->chrome_px * stride + (size_t)text_x * 4U,
+            .pixels = rgba + (size_t)region_y * stride + (size_t)text_x * 4U,
             .width = (int)region_w,
             .height = (int)region_h,
             .stride = stride,
             .format = UMBER_CPU_FORMAT_RGBA8,
         };
-        (void)umber_cpu_draw_target(cpu, &frame, &target);
+        (void)umber_cpu_draw_target(shared_text_cache.cpu, &frame, &target);
     }
-
-    umber_cpu_close(cpu);
-    umber_close(measure);
-    ush_font_set_deinit(&fonts);
+    pthread_mutex_unlock(&text_cache_mu);
 }
 
 static bool parse_u32_span(const char *s, size_t len, uint32_t *out) {
@@ -681,9 +756,11 @@ static bool try_verify_bar(const uint8_t *bar, size_t stride, uint32_t width, ui
             continue;
         }
         /* Reject wrong border thickness quickly before scanning full rows. */
-        const uint8_t *inner_row = bar + (size_t)lo.border_px * stride;
+        const uint8_t *ink_row = bar + (size_t)lo.border_px * stride;
+        const uint8_t *rule_row = bar + (size_t)(lo.border_px * 4U) * stride;
         const uint8_t *bot_row = bar + (size_t)(lo.height - 1U) * stride;
-        if (read_rgba_px(inner_row) != active_look.inner_edge || read_rgba_px(bot_row) != active_look.outer_edge) {
+        if (read_rgba_px(ink_row) != active_look.ink || read_rgba_px(rule_row) != active_look.rule ||
+            read_rgba_px(bot_row) != active_look.outer_edge) {
             continue;
         }
         if (!verify_chrome(&lo, bar, stride)) {
@@ -710,10 +787,18 @@ static bool try_verify_bar(const uint8_t *bar, size_t stride, uint32_t width, ui
     return false;
 }
 
-static bool row_is_candidate_edge(const uint8_t *row, uint32_t width) {
+static bool row_is_candidate_edge(const uint8_t *row, size_t stride, uint32_t width, uint32_t avail_rows) {
     uint32_t edge = active_look.outer_edge;
     if (read_rgba_px(row) != edge) {
         return false;
+    }
+    /* Fast rejection on solid parchment-coloured pages: ink rule must start at offset 1, 2 or 3. */
+    if (avail_rows > 3U) {
+        uint32_t ink = active_look.ink;
+        if (read_rgba_px(row + stride) != ink && read_rgba_px(row + stride * 2U) != ink &&
+            read_rgba_px(row + stride * 3U) != ink) {
+            return false;
+        }
     }
     if (read_rgba_px(row + (size_t)(width - 1U) * 4U) != edge) {
         return false;
@@ -761,12 +846,12 @@ static rot_status scan_band(const rot_row_source *source, const uint8_t *band, s
             *next_y = source->height;
             return ROT_OK;
         }
+        uint32_t avail = chunk - local;
         const uint8_t *row = band + (size_t)local * stride;
-        if (!row_is_candidate_edge(row, source->width)) {
+        if (!row_is_candidate_edge(row, stride, source->width, avail)) {
             local++;
             continue;
         }
-        uint32_t avail = chunk - local;
         uint32_t remaining = source->height - abs_y;
         uint32_t want = remaining < MARK_MAX_HEIGHT ? remaining : MARK_MAX_HEIGHT;
         if (avail < want) {

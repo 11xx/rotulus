@@ -161,6 +161,37 @@ static void test_datamatrix_integrity(void) {
     }
 }
 
+static double elapsed_ms(struct timespec t0, struct timespec t1) {
+    return ((double)(t1.tv_sec - t0.tv_sec) * 1e3) + ((double)(t1.tv_nsec - t0.tv_nsec) * 1e-6);
+}
+
+static void test_draw_font_cache(void) {
+    const rot_mark mark = {.break_number = 1, .break_count = 2, .lost_frames = 3, .rows_above = 1440};
+    uint32_t w = 900U;
+    uint32_t h = rot_mark_height(w, 1.0);
+    size_t stride = (size_t)w * 4U;
+    uint8_t *first = malloc((size_t)h * stride);
+    uint8_t *second = malloc((size_t)h * stride);
+    assert(first != NULL && second != NULL);
+
+    struct timespec t0, t1, t2;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(rot_mark_draw(&mark, w, 1.0, first, stride) == ROT_OK);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    for (int i = 0; i < 10; ++i) {
+        assert(rot_mark_draw(&mark, w, 1.0, second, stride) == ROT_OK);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+
+    assert(memcmp(first, second, (size_t)h * stride) == 0);
+    double first_ms = elapsed_ms(t0, t1);
+    double avg_next_ms = elapsed_ms(t1, t2) / 10.0;
+    printf("draw latency (900x%u @1.0): 1st=%.2f ms, subsequent avg=%.2f ms\n", h, first_ms, avg_next_ms);
+
+    free(first);
+    free(second);
+}
+
 static void test_scales_and_single_pixel_flip(void) {
     const double scales[] = {1.0, 1.25, 1.5, 2.0, 2.5, 3.0};
     const rot_mark mark = {.break_number = 2, .break_count = 4, .lost_frames = 5, .rows_above = 2880};
@@ -200,9 +231,9 @@ static void test_scales_and_single_pixel_flip(void) {
         assert(found[0].mark.rows_above == mark.rows_above);
         free(found);
 
-        /* Flip one pixel inside the Data Matrix plate (quiet zone and interior): must not report intact. */
+        /* Flip one pixel in the Data Matrix plate (quiet zone and interior): must not report intact. */
         uint32_t mod_px = bar_h / 40U;
-        uint32_t plate_x = mod_px * 8U;
+        uint32_t plate_x = (w >= 200U * mod_px ? 8U : 6U) * mod_px;
         uint32_t plate_y = (bar_h - 30U * mod_px) / 2U;
         const uint32_t probe_offsets[][2] = {
             {0U, 0U}, /* quiet zone corner */
@@ -222,9 +253,18 @@ static void test_scales_and_single_pixel_flip(void) {
             px[0] ^= 0xFFU;
         }
 
-        /* Flip one pixel in the top outer border: must not report intact. */
+        /* Flip one pixel in the outer pale edge and inner dark ink border: neither may report intact. */
         uint8_t *edge_px = img + (size_t)top_pad * stride + (size_t)(w / 3U) * 4U;
         edge_px[1] ^= 0x55U;
+        found = NULL;
+        count = 99U;
+        assert(rot_marks_find(&src, &found, &count) == ROT_OK);
+        assert(count == 0U && found == NULL);
+        edge_px[1] ^= 0x55U;
+
+        uint32_t b = mod_px / 2U;
+        uint8_t *ink_px = img + (size_t)(top_pad + b) * stride + (size_t)(w / 2U) * 4U;
+        ink_px[0] ^= 0x55U;
         found = NULL;
         count = 99U;
         assert(rot_marks_find(&src, &found, &count) == ROT_OK);
@@ -232,7 +272,9 @@ static void test_scales_and_single_pixel_flip(void) {
 
         free(img);
     }
+}
 
+static void test_max_payload_bar(void) {
     /* Extreme UINT32_MAX payload uses 32x32 symbol and still round-trips cleanly. */
     const rot_mark big = {
         .break_number = UINT32_MAX,
@@ -458,7 +500,9 @@ static void test_error_paths(void) {
 int main(void) {
     test_payload_roundtrip();
     test_datamatrix_integrity();
+    test_draw_font_cache();
     test_scales_and_single_pixel_flip();
+    test_max_payload_bar();
     test_two_bars_and_embedded_picture();
     test_width_thresholds_and_determinism();
     test_band_streaming_100mb();
