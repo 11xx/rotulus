@@ -147,8 +147,8 @@ bool rot_session_pid_alive(pid_t pid) {
     if (pid <= 0) {
         return false;
     }
-    if (kill(pid, 0) != 0) {
-        return errno == EPERM;
+    if (kill(pid, 0) != 0 && errno != EPERM) {
+        return false;
     }
     char state = '\0';
     if (read_proc_stat_info(pid, &state, NULL) && (state == 'Z' || state == 'X')) {
@@ -161,8 +161,8 @@ static bool session_info_alive(const rot_session_info *info) {
     if (info->pid <= 0) {
         return false;
     }
-    if (kill(info->pid, 0) != 0) {
-        return errno == EPERM;
+    if (kill(info->pid, 0) != 0 && errno != EPERM) {
+        return false;
     }
     char state = '\0';
     uint64_t ticks = 0U;
