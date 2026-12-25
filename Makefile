@@ -43,12 +43,24 @@ ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engi
 ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 libjxl libjxl_threads)
 ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4 libjxl libjxl_threads)
 
+SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/content_map.c \
+	tests/scenes/content.c tests/scenes/video_pipe.c tests/scenes/scenes_effects.c \
+	tests/scenes/scenes.c tests/scenes/score_png.c tests/scenes/score.c
+SCENES_HDRS := $(wildcard tests/scenes/*.h)
+SCENES_PAGE_SRCS := $(if $(wildcard src/engine/page.c),$(ENGINE_SRCS),tests/scenes/standin_page.c)
+SCENES_LIBS := $(if $(wildcard src/engine/page.c),$(ENGINE_LIBS),$(PKG_PNG_LIBS))
+SCENES_CFLAGS := $(if $(wildcard src/engine/page.c),$(ENGINE_CFLAGS),$(PKG_PNG_CFLAGS))
+
 CORE_SRCS = src/image.c src/strips.c src/align.c
 APP_SRCS = $(CORE_SRCS) src/config.c src/cursor.c src/session.c src/wayland_capture.c src/screen_stream.c src/overlay.c src/main.c
 
 # Every tests/engine/test_NAME.c is one program linked with the whole engine, plain and sanitized.
 build/engine:
 	mkdir -p build/engine
+
+build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(wildcard src/engine/*.h) src/image.c include/rotulus/rotulus.h | build/engine
+	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(wildcard src/engine/*.h) $(wildcard tests/engine/*.h) src/image.c include/rotulus/rotulus.h | build/engine
 	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
@@ -57,7 +69,16 @@ build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(wildcard src/engine/*.h) $(wil
 engine-test: $(ENGINE_TESTS)
 	set -e; for t in $(ENGINE_TESTS); do echo "== $$t"; $$t; $$t.asan; done
 
-.PHONY: engine-test stream-test all check core-test sanitized corpus install clean
+build/scenes:
+	mkdir -p build/scenes
+
+build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(wildcard src/engine/*.h) src/image.c include/rotulus/rotulus.h | build/scenes
+	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+
+scenes: build/scenes/runner
+	./build/scenes/runner
+
+.PHONY: engine-test stream-test scenes all check core-test sanitized corpus install clean
 
 all: build/rotulus
 
