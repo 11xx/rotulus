@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "engine/writer.h"
 #include "engine/writer_internal.h"
@@ -12,52 +13,81 @@
 #include <string.h>
 
 #include <jxl/encode.h>
+#include <jxl/memory_manager.h>
+#include <jxl/thread_parallel_runner.h>
 #include <png.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 enum {
     PNG_BAND_TARGET_BYTES = 1024 * 1024,
     PNG_COMPRESSION_LEVEL = 3,
-    JXL_OUT_MIN_BYTES = 64 * 1024,
-    JXL_OUT_MAX_BYTES = 1024 * 1024,
+    JXL_OUT_BYTES = 64 * 1024,
+    JXL_MM_MMAP_THRESHOLD = 256 * 1024,
+    JXL_MM_HDR_BYTES = 64,
     JXL_LEVEL5_MAX_DIM = 262144,
     JXL_LEVEL5_MAX_PIXELS = 268435456,
 };
 
+typedef struct jxl_alloc_hdr {
+    size_t total;
+    bool is_mmap;
+} jxl_alloc_hdr;
+static_assert(sizeof(jxl_alloc_hdr) <= JXL_MM_HDR_BYTES, "jxl_alloc_hdr fits in 64-byte aligned prefix");
+
 typedef struct jxl_profile {
     uint64_t max_raw_bytes;
+    uint32_t max_width; /* 0 matches any width */
     bool allow_alpha;
     int effort;
     int buffering;
     int output_mode;
     int group_size;
+    uint32_t max_threads; /* further capped to max(1, online_cpus / 2) */
 } jxl_profile;
 
-/* Chosen from measurements against a 60 MiB encoder RSS cap (single frame, patches off, 1 thread). */
+/* Measured against a 60 MiB encoder RSS cap (single frame, patches off, 128x128 groups, mmap >= 256 KiB). */
 static const jxl_profile jxl_profiles[] = {
     {
         .max_raw_bytes = 2ULL * 1024U * 1024U,
+        .max_width = 0U,
         .allow_alpha = true,
         .effort = 7,
         .buffering = 2,
         .output_mode = 1,
         .group_size = 0,
+        .max_threads = 4U,
     },
     {
         .max_raw_bytes = 128ULL * 1024U * 1024U,
+        .max_width = 0U,
         .allow_alpha = false,
         .effort = 5,
         .buffering = 2,
         .output_mode = 1,
         .group_size = 0,
+        .max_threads = 4U,
+    },
+    {
+        .max_raw_bytes = 128ULL * 1024U * 1024U,
+        .max_width = 960U,
+        .allow_alpha = true,
+        .effort = 5,
+        .buffering = 2,
+        .output_mode = 1,
+        .group_size = 0,
+        .max_threads = 1U,
     },
     {
         .max_raw_bytes = UINT64_MAX,
+        .max_width = 0U,
         .allow_alpha = true,
         .effort = 1,
         .buffering = 2,
         .output_mode = 1,
         .group_size = 0,
+        .max_threads = 2U,
     },
 };
 
@@ -83,6 +113,7 @@ typedef struct jxl_chunk_ctx {
     uint8_t *rgba_band;
     uint32_t band_rows;
     rot_status status;
+    pthread_mutex_t mu;
 } jxl_chunk_ctx;
 
 static void png_silent_error(png_structp png, png_const_charp msg) {
@@ -110,27 +141,50 @@ static bool has_suffix_ci(const char *path, const char *suffix) {
     return true;
 }
 
-static rot_status resolve_format(const char *path, rot_image_format requested, rot_image_format *out) {
-    if (strcmp(path, "-") == 0) {
-        if (requested == ROT_FMT_JXL) {
-            return ROT_ERR_UNSUPPORTED;
+static const jxl_profile *select_jxl_profile(const rot_row_source *source) {
+    uint64_t raw_bytes = (uint64_t)source->width * (uint64_t)source->height * 4U;
+    size_t n = sizeof jxl_profiles / sizeof *jxl_profiles;
+    for (size_t i = 0; i < n; ++i) {
+        bool width_ok = (jxl_profiles[i].max_width == 0U || source->width <= jxl_profiles[i].max_width);
+        bool alpha_ok = (!source->has_unseen || jxl_profiles[i].allow_alpha);
+        if (raw_bytes <= jxl_profiles[i].max_raw_bytes && width_ok && alpha_ok) {
+            return &jxl_profiles[i];
         }
-        if (requested != ROT_FMT_AUTO && requested != ROT_FMT_PNG) {
-            return ROT_ERR_INVALID_ARG;
+    }
+    return &jxl_profiles[n - 1U];
+}
+
+rot_image_format rot_picture_format(const char *path, rot_image_format format, const rot_row_source *source) {
+    if (path != NULL && strcmp(path, "-") == 0) {
+        return ROT_FMT_PNG;
+    }
+    if (format == ROT_FMT_PNG || format == ROT_FMT_JXL) {
+        return format;
+    }
+    if (path != NULL) {
+        if (has_suffix_ci(path, ".png")) {
+            return ROT_FMT_PNG;
         }
-        *out = ROT_FMT_PNG;
-        return ROT_OK;
+        if (has_suffix_ci(path, ".jxl")) {
+            return ROT_FMT_JXL;
+        }
     }
-    switch (requested) {
-    case ROT_FMT_PNG:
-    case ROT_FMT_JXL:
-        *out = requested;
-        return ROT_OK;
-    case ROT_FMT_AUTO:
-        *out = has_suffix_ci(path, ".png") ? ROT_FMT_PNG : ROT_FMT_JXL;
-        return ROT_OK;
+    if (source == NULL || source->width == 0U || source->height == 0U) {
+        return ROT_FMT_PNG;
     }
-    return ROT_ERR_INVALID_ARG;
+    return (select_jxl_profile(source)->effort >= 5) ? ROT_FMT_JXL : ROT_FMT_PNG;
+}
+
+static rot_status resolve_format(const char *path, rot_image_format requested, const rot_row_source *source,
+                                 rot_image_format *out) {
+    if (requested != ROT_FMT_AUTO && requested != ROT_FMT_PNG && requested != ROT_FMT_JXL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (strcmp(path, "-") == 0 && requested == ROT_FMT_JXL) {
+        return ROT_ERR_UNSUPPORTED;
+    }
+    *out = rot_picture_format(path, requested, source);
+    return ROT_OK;
 }
 
 static rot_status create_temp_file(const char *final_path, char **out_tmp_path, FILE **out_fp) {
@@ -341,15 +395,63 @@ rot_status rot_writer_png_band(const char *path, const rot_row_source *source, u
     return ROT_OK;
 }
 
-static const jxl_profile *select_jxl_profile(const rot_row_source *source) {
-    uint64_t raw_bytes = (uint64_t)source->width * (uint64_t)source->height * 4U;
-    size_t n = sizeof jxl_profiles / sizeof *jxl_profiles;
-    for (size_t i = 0; i < n; ++i) {
-        if (raw_bytes <= jxl_profiles[i].max_raw_bytes && (!source->has_unseen || jxl_profiles[i].allow_alpha)) {
-            return &jxl_profiles[i];
-        }
+static uint32_t resolve_jxl_threads(uint32_t profile_threads) {
+    if (profile_threads <= 1U) {
+        return 1U;
     }
-    return &jxl_profiles[n - 1U];
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t half = (nproc >= 2L) ? (uint32_t)(nproc / 2L) : 1U;
+    return (profile_threads < half) ? profile_threads : half;
+}
+
+static void *jxl_mm_alloc(void *opaque, size_t size) {
+    (void)opaque;
+    if (size == 0U) {
+        size = 1U;
+    }
+    if (size > SIZE_MAX - JXL_MM_HDR_BYTES) {
+        return NULL;
+    }
+    size_t total = size + JXL_MM_HDR_BYTES;
+    if (size >= JXL_MM_MMAP_THRESHOLD) {
+        void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            return NULL;
+        }
+        jxl_alloc_hdr hdr = {.total = total, .is_mmap = true};
+        memcpy(p, &hdr, sizeof hdr);
+        return (uint8_t *)p + JXL_MM_HDR_BYTES;
+    }
+    void *p = malloc(total);
+    if (p == NULL) {
+        return NULL;
+    }
+    jxl_alloc_hdr hdr = {.total = total, .is_mmap = false};
+    memcpy(p, &hdr, sizeof hdr);
+    return (uint8_t *)p + JXL_MM_HDR_BYTES;
+}
+
+static void jxl_mm_free(void *opaque, void *address) {
+    (void)opaque;
+    if (address == NULL) {
+        return;
+    }
+    uint8_t *base = (uint8_t *)address - JXL_MM_HDR_BYTES;
+    jxl_alloc_hdr hdr = {0};
+    memcpy(&hdr, base, sizeof hdr);
+    if (hdr.is_mmap) {
+        (void)munmap(base, hdr.total);
+    } else {
+        free(base);
+    }
+}
+
+static JxlMemoryManager jxl_memory_manager(void) {
+    return (JxlMemoryManager){
+        .opaque = NULL,
+        .alloc = jxl_mm_alloc,
+        .free = jxl_mm_free,
+    };
 }
 
 static void *jxl_out_get_buffer(void *opaque, size_t *size) {
@@ -358,13 +460,7 @@ static void *jxl_out_get_buffer(void *opaque, size_t *size) {
         *size = 0;
         return NULL;
     }
-    size_t want = *size;
-    if (want < JXL_OUT_MIN_BYTES) {
-        want = JXL_OUT_MIN_BYTES;
-    }
-    if (want > JXL_OUT_MAX_BYTES) {
-        want = JXL_OUT_MAX_BYTES;
-    }
+    size_t want = JXL_OUT_BYTES;
     if (want > o->cap) {
         uint8_t *grown = realloc(o->buf, want);
         if (grown == NULL) {
@@ -412,33 +508,49 @@ static const void *jxl_chunk_get_color(void *opaque, size_t xpos, size_t ypos, s
                                        size_t *row_offset) {
     jxl_chunk_ctx *ctx = opaque;
     const rot_row_source *src = ctx->source;
-    if (ctx->status != ROT_OK) {
-        return NULL;
-    }
     uint32_t ch = src->has_unseen ? 4U : 3U;
     if (xsize > SIZE_MAX / ch) {
-        ctx->status = ROT_ERR_OVERFLOW;
+        pthread_mutex_lock(&ctx->mu);
+        if (ctx->status == ROT_OK) {
+            ctx->status = ROT_ERR_OVERFLOW;
+        }
+        pthread_mutex_unlock(&ctx->mu);
         return NULL;
     }
     size_t dst_stride = xsize * ch;
     if (ysize > 0U && dst_stride > SIZE_MAX / ysize) {
-        ctx->status = ROT_ERR_OVERFLOW;
+        pthread_mutex_lock(&ctx->mu);
+        if (ctx->status == ROT_OK) {
+            ctx->status = ROT_ERR_OVERFLOW;
+        }
+        pthread_mutex_unlock(&ctx->mu);
         return NULL;
     }
-    uint8_t *buf = malloc(dst_stride * ysize);
+    uint8_t *buf = jxl_mm_alloc(NULL, dst_stride * ysize);
     if (buf == NULL) {
-        ctx->status = ROT_ERR_NO_MEMORY;
+        pthread_mutex_lock(&ctx->mu);
+        if (ctx->status == ROT_OK) {
+            ctx->status = ROT_ERR_NO_MEMORY;
+        }
+        pthread_mutex_unlock(&ctx->mu);
         return NULL;
     }
 
     size_t src_stride = (size_t)src->width * 4U;
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->status != ROT_OK) {
+        pthread_mutex_unlock(&ctx->mu);
+        jxl_mm_free(NULL, buf);
+        return NULL;
+    }
     size_t done = 0;
     while (done < ysize) {
         uint32_t n = (ysize - done < ctx->band_rows) ? (uint32_t)(ysize - done) : ctx->band_rows;
         rot_status st = src->read(src->context, (uint32_t)(ypos + done), n, ctx->rgba_band, src_stride);
         if (st != ROT_OK) {
             ctx->status = st;
-            free(buf);
+            pthread_mutex_unlock(&ctx->mu);
+            jxl_mm_free(NULL, buf);
             return NULL;
         }
         for (uint32_t i = 0; i < n; ++i) {
@@ -452,13 +564,14 @@ static const void *jxl_chunk_get_color(void *opaque, size_t xpos, size_t ypos, s
         }
         done += n;
     }
+    pthread_mutex_unlock(&ctx->mu);
     *row_offset = dst_stride;
     return buf;
 }
 
 static void jxl_chunk_release(void *opaque, const void *buf) {
     (void)opaque;
-    free((void *)(uintptr_t)buf);
+    jxl_mm_free(NULL, (void *)(uintptr_t)buf);
 }
 
 static rot_status configure_jxl_encoder(JxlEncoder *enc, const rot_row_source *source, const jxl_profile *prof,
@@ -508,19 +621,45 @@ static rot_status configure_jxl_encoder(JxlEncoder *enc, const rot_row_source *s
 
 static rot_status encode_jxl_to_stream(FILE *fp, const rot_row_source *source) {
     const jxl_profile *prof = select_jxl_profile(source);
+    uint32_t threads = resolve_jxl_threads(prof->max_threads);
     uint32_t band_rows = pick_band_rows(source->width, source->height);
+    if (band_rows > 16U) {
+        band_rows = 16U;
+    }
     uint8_t *rgba_band = malloc((size_t)band_rows * (size_t)source->width * 4U);
     if (rgba_band == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
 
-    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    JxlMemoryManager mm = jxl_memory_manager();
+    JxlEncoder *enc = JxlEncoderCreate(&mm);
     if (enc == NULL) {
         free(rgba_band);
         return ROT_ERR_NO_MEMORY;
     }
 
+    void *runner = NULL;
     jxl_out_ctx out_ctx = {.fp = fp};
+    jxl_chunk_ctx chunk_ctx = {
+        .source = source,
+        .rgba_band = rgba_band,
+        .band_rows = band_rows,
+        .status = ROT_OK,
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+    };
+    rot_status st = ROT_OK;
+    if (threads > 1U) {
+        runner = JxlThreadParallelRunnerCreate(&mm, threads);
+        if (runner == NULL) {
+            st = ROT_ERR_NO_MEMORY;
+            goto cleanup;
+        }
+        if (JxlEncoderSetParallelRunner(enc, JxlThreadParallelRunner, runner) != JXL_ENC_SUCCESS) {
+            st = ROT_ERR_IO;
+            goto cleanup;
+        }
+    }
+
     struct JxlEncoderOutputProcessor proc = {
         .opaque = &out_ctx,
         .get_buffer = jxl_out_get_buffer,
@@ -528,7 +667,6 @@ static rot_status encode_jxl_to_stream(FILE *fp, const rot_row_source *source) {
         .seek = jxl_out_seek,
         .set_finalized_position = jxl_out_set_finalized,
     };
-    rot_status st = ROT_OK;
     JxlEncoderFrameSettings *fs = NULL;
     if (JxlEncoderSetOutputProcessor(enc, proc) != JXL_ENC_SUCCESS) {
         st = ROT_ERR_IO;
@@ -539,12 +677,6 @@ static rot_status encode_jxl_to_stream(FILE *fp, const rot_row_source *source) {
         goto cleanup;
     }
 
-    jxl_chunk_ctx chunk_ctx = {
-        .source = source,
-        .rgba_band = rgba_band,
-        .band_rows = band_rows,
-        .status = ROT_OK,
-    };
     struct JxlChunkedFrameInputSource input = {
         .opaque = &chunk_ctx,
         .get_color_channels_pixel_format = jxl_chunk_pixel_format,
@@ -558,6 +690,10 @@ static rot_status encode_jxl_to_stream(FILE *fp, const rot_row_source *source) {
 
 cleanup:
     JxlEncoderDestroy(enc);
+    if (runner != NULL) {
+        JxlThreadParallelRunnerDestroy(runner);
+    }
+    pthread_mutex_destroy(&chunk_ctx.mu);
     free(out_ctx.buf);
     free(rgba_band);
     return st;
@@ -593,7 +729,7 @@ rot_status rot_picture_write(const char *path, rot_image_format format, const ro
     }
 
     rot_image_format resolved = ROT_FMT_PNG;
-    rot_status st = resolve_format(path, format, &resolved);
+    rot_status st = resolve_format(path, format, source, &resolved);
     if (st != ROT_OK) {
         return st;
     }

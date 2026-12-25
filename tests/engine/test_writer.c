@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <jxl/encode.h>
 #include <png.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -207,6 +208,132 @@ static int inspect_png_color_type(const char *path) {
     png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     return ct;
+}
+
+static void test_format_selection(const char *dir) {
+    rot_row_source small_rgb = {.width = 900U, .height = 291U, .has_unseen = false};
+    rot_row_source small_rgba = {.width = 900U, .height = 291U, .has_unseen = true};
+    rot_row_source med_rgb = {.width = 900U, .height = 20390U, .has_unseen = false};
+    rot_row_source narrow_rgba = {.width = 900U, .height = 4096U, .has_unseen = true};
+    rot_row_source wide_rgba = {.width = 1200U, .height = 1000U, .has_unseen = true};
+    rot_row_source huge_rgb = {.width = 2500U, .height = 31457U, .has_unseen = false};
+
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &small_rgb) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &small_rgba) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &med_rgb) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &narrow_rgba) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide_rgba) == ROT_FMT_PNG);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_rgb) == ROT_FMT_PNG);
+
+    assert(rot_picture_format("page.jxl", ROT_FMT_AUTO, &huge_rgb) == ROT_FMT_JXL);
+    assert(rot_picture_format("page.jxl", ROT_FMT_AUTO, &wide_rgba) == ROT_FMT_JXL);
+    assert(rot_picture_format("page.out", ROT_FMT_JXL, &huge_rgb) == ROT_FMT_JXL);
+    assert(rot_picture_format("page.png", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
+    assert(rot_picture_format("-", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
+
+    /* Extensionless ROT_FMT_AUTO actually writes JXL for small RGB and PNG for wide RGBA > 2 MiB. */
+    gen_source gs_jxl = {.width = 200U, .height = 200U, .has_unseen = false};
+    rot_row_source rs_jxl = {.width = 200U, .height = 200U, .has_unseen = false, .context = &gs_jxl, .read = gen_read};
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/auto_jxl", dir) < (int)sizeof path);
+    assert(rot_picture_write(path, ROT_FMT_AUTO, &rs_jxl) == ROT_OK);
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    uint8_t sig[8] = {0};
+    assert(fread(sig, 1U, 8U, fp) == 8U);
+    fclose(fp);
+    assert(png_sig_cmp(sig, 0U, 8U) != 0);
+
+    gen_source gs_png = {.width = 1200U, .height = 600U, .has_unseen = true};
+    rot_row_source rs_png = {.width = 1200U, .height = 600U, .has_unseen = true, .context = &gs_png, .read = gen_read};
+    assert(snprintf(path, sizeof path, "%s/auto_png", dir) < (int)sizeof path);
+    assert(rot_picture_write(path, ROT_FMT_AUTO, &rs_png) == ROT_OK);
+    assert(inspect_png_color_type(path) == PNG_COLOR_TYPE_RGBA);
+}
+
+static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h) {
+    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    assert(enc != NULL);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = w;
+    info.ysize = h;
+    info.bits_per_sample = 8;
+    info.uses_original_profile = JXL_TRUE;
+    info.num_color_channels = 3;
+    assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
+    JxlColorEncoding ce;
+    JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+    assert(JxlEncoderSetColorEncoding(enc, &ce) == JXL_ENC_SUCCESS);
+
+    JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
+    assert(JxlEncoderSetFrameLossless(fs, JXL_TRUE) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 1) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, 0) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_GROUP_ORDER, 1) == JXL_ENC_SUCCESS);
+
+    uint8_t *rgb = malloc((size_t)w * h * 3U);
+    assert(rgb != NULL);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t off = ((size_t)y * w + x) * 3U;
+            rgb[off + 0U] = (uint8_t)((x + y) & 255U);
+            rgb[off + 1U] = (uint8_t)((y * 3U) & 255U);
+            rgb[off + 2U] = (uint8_t)((x * 5U) & 255U);
+        }
+    }
+    JxlPixelFormat fmt = {.num_channels = 3U, .data_type = JXL_TYPE_UINT8, .endianness = JXL_NATIVE_ENDIAN};
+    assert(JxlEncoderAddImageFrame(fs, &fmt, rgb, (size_t)w * h * 3U) == JXL_ENC_SUCCESS);
+    free(rgb);
+    JxlEncoderCloseInput(enc);
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    uint8_t out[65536];
+    JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+    while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        uint8_t *next = out;
+        size_t avail = sizeof out;
+        st = JxlEncoderProcessOutput(enc, &next, &avail);
+        size_t produced = (size_t)(next - out);
+        if (produced > 0U) {
+            assert(fwrite(out, 1U, produced, fp) == produced);
+        }
+    }
+    assert(st == JXL_ENC_SUCCESS);
+    assert(fclose(fp) == 0);
+    JxlEncoderDestroy(enc);
+}
+
+static void test_spilled_center_first_jxl(const char *dir) {
+    /* 1600x2800 = 17.9 MB raw RGBA (> 16 MiB spill threshold) with center-first group order. */
+    uint32_t w = 1600U;
+    uint32_t h = 2800U;
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/center_spill.jxl", dir) < (int)sizeof path);
+    write_center_first_jxl(path, w, h);
+
+    rot_picture *pic = NULL;
+    rot_row_source src = {0};
+    assert(rot_picture_open(path, &pic, &src) == ROT_OK);
+    assert(src.width == w && src.height == h && !src.has_unseen);
+
+    uint8_t *row = malloc((size_t)w * 4U);
+    assert(row != NULL);
+    const uint32_t probe[] = {0U, 127U, 128U, 1400U, 2799U};
+    for (size_t k = 0; k < sizeof probe / sizeof *probe; ++k) {
+        uint32_t y = probe[k];
+        assert(src.read(src.context, y, 1U, row, (size_t)w * 4U) == ROT_OK);
+        for (uint32_t x = 0; x < w; ++x) {
+            assert(row[(size_t)x * 4U + 0U] == (uint8_t)((x + y) & 255U));
+            assert(row[(size_t)x * 4U + 1U] == (uint8_t)((y * 3U) & 255U));
+            assert(row[(size_t)x * 4U + 2U] == (uint8_t)((x * 5U) & 255U));
+            assert(row[(size_t)x * 4U + 3U] == 255U);
+        }
+    }
+    free(row);
+    rot_picture_close(pic);
+    (void)unlink(path);
 }
 
 static void test_roundtrips_and_edges(const char *dir) {
@@ -746,9 +873,11 @@ int main(void) {
     make_work_dir(dir, sizeof dir);
 
     test_peak_memory(dir);
+    test_format_selection(dir);
     test_roundtrips_and_edges(dir);
     test_failing_source_leaves_no_file(dir);
     test_external_png_variants_and_spill(dir);
+    test_spilled_center_first_jxl(dir);
     test_strips(dir);
     test_malformed_files(dir);
 

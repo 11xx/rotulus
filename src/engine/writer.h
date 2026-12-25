@@ -15,6 +15,9 @@ typedef struct rot_row_source {
     rot_status (*read)(void *context, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride);
 } rot_row_source;
 
+/* The format rot_picture_write chooses for this source; path may be NULL when choosing an extension first. */
+rot_image_format rot_picture_format(const char *path, rot_image_format format, const rot_row_source *source);
+
 /* Writes a lossless picture; path "-" is standard output, PNG only. The file appears complete or not at all. */
 rot_status rot_picture_write(const char *path, rot_image_format format, const rot_row_source *source);
 

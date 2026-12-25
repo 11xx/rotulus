@@ -17,7 +17,7 @@
 enum {
     PICTURE_MEM_LIMIT_BYTES = 16 * 1024 * 1024,
     PICTURE_IO_CHUNK_BYTES = 64 * 1024,
-    PICTURE_WRITE_BUF_BYTES = 256 * 1024,
+    PICTURE_BAND_TARGET_BYTES = 2 * 1024 * 1024,
 };
 
 struct rot_picture {
@@ -31,10 +31,7 @@ struct rot_picture {
 
 typedef struct png_read_ctx {
     rot_picture *pic;
-    uint8_t *row_buf;
-    uint8_t *write_buf;
-    size_t write_used;
-    off_t write_off;
+    uint8_t *band_buf;
     rot_status status;
 } png_read_ctx;
 
@@ -42,6 +39,11 @@ typedef struct jxl_read_ctx {
     rot_picture *pic;
     bool check_alpha;
     bool failed;
+    uint32_t band_rows;
+    uint32_t cur_band;
+    bool has_band;
+    uint8_t *band_buf;
+    uint8_t *band_touched;
 } jxl_read_ctx;
 
 static void png_read_silent_error(png_structp png, png_const_charp msg) {
@@ -195,14 +197,20 @@ static bool row_has_transparent(const uint8_t *rgba, uint32_t width) {
     return false;
 }
 
-static rot_status flush_png_write_buf(png_read_ctx *ctx) {
-    if (ctx->write_used == 0U) {
-        return ROT_OK;
+static uint32_t pick_spill_band_rows(uint32_t width, uint32_t height) {
+    size_t row_stride = (size_t)width * 4U;
+    size_t max_rows = (row_stride >= PICTURE_BAND_TARGET_BYTES) ? 1U : (PICTURE_BAND_TARGET_BYTES / row_stride);
+    uint32_t rows = 1U;
+    if (max_rows >= 256U) {
+        rows = 256U;
+    } else if (max_rows >= 128U) {
+        rows = 128U;
+    } else if (max_rows >= 64U) {
+        rows = 64U;
+    } else if (max_rows > 0U) {
+        rows = (uint32_t)max_rows;
     }
-    rot_status st = pwrite_all(ctx->pic->spill_fd, ctx->write_buf, ctx->write_used, ctx->write_off);
-    ctx->write_off += (off_t)ctx->write_used;
-    ctx->write_used = 0U;
-    return st;
+    return (rows > height) ? height : rows;
 }
 
 static rot_status read_png_to_memory(png_structp png, rot_picture *pic, int passes, bool may_have_alpha) {
@@ -222,44 +230,37 @@ static rot_status read_png_to_memory(png_structp png, rot_picture *pic, int pass
 static rot_status read_png_to_spill(png_structp png, png_read_ctx *ctx, int passes, bool may_have_alpha) {
     rot_picture *pic = ctx->pic;
     size_t row_stride = pic->row_stride;
-    ctx->row_buf = malloc(row_stride);
-    ctx->write_buf = (passes == 1) ? malloc(PICTURE_WRITE_BUF_BYTES) : NULL;
-    if (ctx->row_buf == NULL || (passes == 1 && ctx->write_buf == NULL)) {
+    uint32_t band_rows = pick_spill_band_rows(pic->width, pic->height);
+    ctx->band_buf = malloc((size_t)band_rows * row_stride);
+    if (ctx->band_buf == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
 
     for (int p = 0; p < passes; ++p) {
-        for (uint32_t y = 0; y < pic->height; ++y) {
-            off_t row_off = (off_t)((uint64_t)y * (uint64_t)row_stride);
+        for (uint32_t y0 = 0; y0 < pic->height; y0 += band_rows) {
+            uint32_t rows = (pic->height - y0 < band_rows) ? (pic->height - y0) : band_rows;
+            size_t bytes = (size_t)rows * row_stride;
+            off_t off = (off_t)((uint64_t)y0 * (uint64_t)row_stride);
             if (p > 0) {
-                rot_status st = pread_all(pic->spill_fd, ctx->row_buf, row_stride, row_off);
+                rot_status st = pread_all(pic->spill_fd, ctx->band_buf, bytes, off);
                 if (st != ROT_OK) {
                     return st;
                 }
             }
-            png_read_row(png, ctx->row_buf, NULL);
-            if (p == passes - 1 && may_have_alpha && !pic->has_unseen &&
-                row_has_transparent(ctx->row_buf, pic->width)) {
-                pic->has_unseen = true;
+            for (uint32_t r = 0; r < rows; ++r) {
+                uint8_t *dst = ctx->band_buf + (size_t)r * row_stride;
+                png_read_row(png, dst, NULL);
+                if (p == passes - 1 && may_have_alpha && !pic->has_unseen && row_has_transparent(dst, pic->width)) {
+                    pic->has_unseen = true;
+                }
             }
-            if (passes == 1 && row_stride <= PICTURE_WRITE_BUF_BYTES) {
-                if (ctx->write_used + row_stride > PICTURE_WRITE_BUF_BYTES) {
-                    rot_status st = flush_png_write_buf(ctx);
-                    if (st != ROT_OK) {
-                        return st;
-                    }
-                }
-                memcpy(ctx->write_buf + ctx->write_used, ctx->row_buf, row_stride);
-                ctx->write_used += row_stride;
-            } else {
-                rot_status st = pwrite_all(pic->spill_fd, ctx->row_buf, row_stride, row_off);
-                if (st != ROT_OK) {
-                    return st;
-                }
+            rot_status st = pwrite_all(pic->spill_fd, ctx->band_buf, bytes, off);
+            if (st != ROT_OK) {
+                return st;
             }
         }
     }
-    return flush_png_write_buf(ctx);
+    return ROT_OK;
 }
 
 static rot_status decode_png_body(png_structp png, png_infop info, FILE *fp, png_read_ctx *ctx) {
@@ -332,9 +333,64 @@ static rot_status decode_png_file(FILE *fp, rot_picture *pic) {
     png_read_ctx ctx = {.pic = pic};
     rot_status st = decode_png_body(png, info, fp, &ctx);
     png_destroy_read_struct(&png, &info, NULL);
-    free(ctx.row_buf);
-    free(ctx.write_buf);
+    free(ctx.band_buf);
     return st;
+}
+
+static rot_status jxl_band_init(jxl_read_ctx *ctx) {
+    rot_picture *pic = ctx->pic;
+    ctx->band_rows = pick_spill_band_rows(pic->width, pic->height);
+    uint32_t num_bands = (pic->height + ctx->band_rows - 1U) / ctx->band_rows;
+    ctx->band_buf = malloc((size_t)ctx->band_rows * pic->row_stride);
+    ctx->band_touched = calloc((size_t)(num_bands + 7U) / 8U, 1U);
+    if (ctx->band_buf == NULL || ctx->band_touched == NULL) {
+        free(ctx->band_buf);
+        free(ctx->band_touched);
+        ctx->band_buf = NULL;
+        ctx->band_touched = NULL;
+        return ROT_ERR_NO_MEMORY;
+    }
+    return ROT_OK;
+}
+
+static rot_status jxl_band_flush(jxl_read_ctx *ctx) {
+    if (!ctx->has_band) {
+        return ROT_OK;
+    }
+    rot_picture *pic = ctx->pic;
+    uint32_t y0 = ctx->cur_band * ctx->band_rows;
+    uint32_t rows = (pic->height - y0 < ctx->band_rows) ? (pic->height - y0) : ctx->band_rows;
+    off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
+    rot_status st = pwrite_all(pic->spill_fd, ctx->band_buf, (size_t)rows * pic->row_stride, off);
+    ctx->band_touched[ctx->cur_band >> 3U] |= (uint8_t)(1U << (ctx->cur_band & 7U));
+    ctx->has_band = false;
+    return st;
+}
+
+static rot_status jxl_band_select(jxl_read_ctx *ctx, uint32_t band) {
+    if (ctx->has_band && ctx->cur_band == band) {
+        return ROT_OK;
+    }
+    rot_status st = jxl_band_flush(ctx);
+    if (st != ROT_OK) {
+        return st;
+    }
+    rot_picture *pic = ctx->pic;
+    uint32_t y0 = band * ctx->band_rows;
+    uint32_t rows = (pic->height - y0 < ctx->band_rows) ? (pic->height - y0) : ctx->band_rows;
+    size_t bytes = (size_t)rows * pic->row_stride;
+    if ((ctx->band_touched[band >> 3U] & (1U << (band & 7U))) != 0U) {
+        off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
+        st = pread_all(pic->spill_fd, ctx->band_buf, bytes, off);
+        if (st != ROT_OK) {
+            return st;
+        }
+    } else {
+        memset(ctx->band_buf, 0, bytes);
+    }
+    ctx->cur_band = band;
+    ctx->has_band = true;
+    return ROT_OK;
 }
 
 static void jxl_image_out_cb(void *opaque, size_t x, size_t y, size_t num_pixels, const void *pixels) {
@@ -351,12 +407,15 @@ static void jxl_image_out_cb(void *opaque, size_t x, size_t y, size_t num_pixels
     }
     if (pic->pixels != NULL) {
         memcpy(pic->pixels + y * pic->row_stride + x * 4U, src, bytes);
-    } else {
-        off_t off = (off_t)((uint64_t)y * (uint64_t)pic->row_stride + (uint64_t)x * 4U);
-        if (pwrite_all(pic->spill_fd, src, bytes, off) != ROT_OK) {
-            ctx->failed = true;
-        }
+        return;
     }
+    uint32_t band = (uint32_t)y / ctx->band_rows;
+    if (jxl_band_select(ctx, band) != ROT_OK) {
+        ctx->failed = true;
+        return;
+    }
+    size_t rel_y = y - (size_t)band * ctx->band_rows;
+    memcpy(ctx->band_buf + rel_y * pic->row_stride + x * 4U, src, bytes);
 }
 
 static rot_status feed_jxl_input(JxlDecoder *dec, FILE *fp, uint8_t *inbuf, size_t *avail, bool *eof) {
@@ -426,6 +485,9 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
             }
             ctx.check_alpha = info.alpha_bits > 0U;
             st = picture_alloc_storage(pic, info.xsize, info.ysize);
+            if (st == ROT_OK && pic->pixels == NULL) {
+                st = jxl_band_init(&ctx);
+            }
             if (st != ROT_OK) {
                 break;
             }
@@ -436,7 +498,7 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
             }
         } else if (dst == JXL_DEC_FULL_IMAGE) {
             got_image = true;
-            st = ctx.failed ? ROT_ERR_IO : ROT_OK;
+            st = (ctx.failed || jxl_band_flush(&ctx) != ROT_OK) ? ROT_ERR_IO : ROT_OK;
             break;
         } else if (dst == JXL_DEC_SUCCESS) {
             st = (got_image && !ctx.failed) ? ROT_OK : ROT_ERR_IO;
@@ -448,6 +510,8 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
     }
 
 done:
+    free(ctx.band_buf);
+    free(ctx.band_touched);
     JxlDecoderDestroy(dec);
     free(inbuf);
     return st;
