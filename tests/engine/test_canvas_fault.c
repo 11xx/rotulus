@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,12 +37,15 @@ typedef struct fault_state {
     int pwrite_errno;
     bool pwrite_triggered;
     size_t pwrite_max_chunk;
+    int pwrite_calls;
+    int last_pwrite_fd;
 
     int pread_countdown;
     io_fail_mode pread_mode;
     int pread_errno;
     bool pread_triggered;
     size_t pread_max_chunk;
+    bool pread_corrupt;
 
     int eintr_every;
     int eintr_counter;
@@ -104,6 +108,8 @@ void *__wrap_realloc(void *ptr, size_t size) {
 }
 
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    fault.pwrite_calls += 1;
+    fault.last_pwrite_fd = fd;
     if (fault.eintr_every > 0 && (++fault.eintr_counter % fault.eintr_every) == 0) {
         errno = EINTR;
         return -1;
@@ -134,6 +140,11 @@ ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
 }
 
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
+    if (fault.pread_corrupt) {
+        fault.pread_triggered = true;
+        memset(buf, 0xFF, count);
+        return (ssize_t)count;
+    }
     if (fault.eintr_every > 0 && (++fault.eintr_counter % fault.eintr_every) == 0) {
         errno = EINTR;
         return -1;
@@ -579,15 +590,17 @@ static void test_alloc_faults_distrust_read(const char *root) {
     uint8_t *got = malloc(TILE_BYTES);
     assert(exp != NULL && got != NULL);
 
-    /* Force dirty eviction then pread failure so resident_count drops to 3 and reload allocates. */
+    /* Distrust faults reload allocation; read/read_luma fault lazy read_scratch allocation. */
     int hits = 0;
     for (int op = 0; op < 3; ++op) {
         for (int fail_at = 1; fail_at <= 16; ++fail_at) {
             rot_canvas *c = open_budget4(root);
             paint_tile_row(c, 0, 6, 1, 100, false);
-            arm_pread(1, IO_FAIL_ERRNO, EIO);
-            assert(rot_canvas_read(c, (rot_box){0, 0, 256, 256}, got, ROT_CANVAS_TILE * 4U) == ROT_ERR_IO);
-            fault_reset();
+            if (op == 0) {
+                arm_pread(1, IO_FAIL_ERRNO, EIO);
+                assert(rot_canvas_distrust(c, (rot_box){0, 0, 256, 256}) == ROT_ERR_IO);
+                fault_reset();
+            }
 
             arm_alloc(fail_at);
             rot_status st = ROT_OK;
@@ -615,7 +628,7 @@ static void test_alloc_faults_distrust_read(const char *root) {
             rot_canvas_close(c);
         }
     }
-    assert(hits >= 6);
+    assert(hits >= 3);
     free(exp);
     free(got);
 }
@@ -679,7 +692,7 @@ static void run_pwrite_fault_op(const char *root, int op, io_fail_mode mode, int
         } else if (op == 4) {
             st = rot_canvas_distrust(c, (rot_box){0, 0, 512, 256});
         } else {
-            st = rot_canvas_read(c, (rot_box){0, 0, 256, 256}, got, ROT_CANVAS_TILE * 4U);
+            st = rot_canvas_set_memory_budget(c, 0);
         }
         bool triggered = fault.pwrite_triggered;
         fault_reset();
@@ -709,7 +722,7 @@ static void run_pwrite_fault_op(const char *root, int op, io_fail_mode mode, int
         } else if (op == 4) {
             assert(rot_canvas_distrust(c, (rot_box){0, 0, 512, 256}) == ROT_OK);
         } else {
-            assert(rot_canvas_read(c, (rot_box){0, 0, 256, 256}, got, ROT_CANVAS_TILE * 4U) == ROT_OK);
+            assert(rot_canvas_set_memory_budget(c, 0) == ROT_OK);
         }
         rot_canvas_close(src);
         rot_canvas_close(c);
@@ -863,12 +876,26 @@ static void test_rlimit_fsize(const char *root) {
         assert(st == ROT_ERR_IO);
         assert(painted >= 5 && painted < 12);
 
-        /* Lift limit and verify every tile painted before EFBIG reads back pixel-for-pixel. */
-        assert(setrlimit(RLIMIT_FSIZE, &orig) == 0);
+        /* Keep RLIMIT_FSIZE active: reading ALL painted tiles (spilled + dirty) must succeed with zero pwrites. */
+        uint8_t *luma = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+        uint8_t *qual = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+        assert(luma != NULL && qual != NULL);
+        fault_reset();
         for (int32_t tx = 0; tx < painted; ++tx) {
             verify_tile_exact(c, tx, 11, true, pix, got);
+            rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+            assert(rot_canvas_read_luma(c, bx, luma, qual, ROT_CANVAS_TILE) == ROT_OK);
+            for (size_t i = 0; i < (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE; ++i) {
+                uint8_t exp_y = (uint8_t)((77U * pix[i * 4 + 0] + 150U * pix[i * 4 + 1] + 29U * pix[i * 4 + 2]) >> 8);
+                assert(luma[i] == exp_y && qual[i] == 180U);
+            }
         }
-        /* Continue painting after limit is restored. */
+        assert(fault.pwrite_calls == 0);
+        free(qual);
+        free(luma);
+
+        /* Lift limit and continue painting after recovery. */
+        assert(setrlimit(RLIMIT_FSIZE, &orig) == 0);
         for (int32_t tx = painted; tx < 10; ++tx) {
             fill_tile_gen(pix, tx, 11, true);
             assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
@@ -888,6 +915,99 @@ static void test_rlimit_fsize(const char *root) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_zero_pwrite_read_under_enospc(const char *root) {
+    rot_canvas *c = open_budget4(root);
+    paint_tile_row(c, 0, 8, 1, 120, false);
+
+    uint8_t *exp = malloc(TILE_BYTES);
+    uint8_t *got = malloc(TILE_BYTES);
+    uint8_t *luma = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    uint8_t *qual = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    assert(exp != NULL && got != NULL && luma != NULL && qual != NULL);
+
+    /* Arm pwrite to fail on the very first call; reads of spilled + resident tiles must never pwrite. */
+    arm_pwrite(1, IO_FAIL_ERRNO, ENOSPC);
+    for (int32_t tx = 0; tx < 8; ++tx) {
+        verify_tile_exact(c, tx, 1, false, exp, got);
+        rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+        assert(rot_canvas_read_luma(c, bx, luma, qual, ROT_CANVAS_TILE) == ROT_OK);
+        assert(qual[0] == 120U);
+    }
+    assert(fault.pwrite_calls == 0 && !fault.pwrite_triggered);
+    fault_reset();
+
+    free(qual);
+    free(luma);
+    free(got);
+    free(exp);
+    rot_canvas_close(c);
+}
+
+static void test_corrupt_lz4_payload(const char *root) {
+    rot_canvas *c = open_budget4(root);
+    paint_tile_row(c, 0, 6, 1, 100, false);
+
+    uint8_t *exp = malloc(TILE_BYTES);
+    uint8_t *got = malloc(TILE_BYTES);
+    uint8_t *luma = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    assert(exp != NULL && got != NULL && luma != NULL);
+    rot_box b0 = {0, 0, ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+
+    /* Corrupt LZ4 payload on read-bypass path (read + read_luma). */
+    fault_reset();
+    fault.pread_corrupt = true;
+    assert(rot_canvas_read(c, b0, got, ROT_CANVAS_TILE * 4U) == ROT_ERR_IO);
+    assert(fault.pread_triggered);
+    fault.pread_triggered = false;
+    assert(rot_canvas_read_luma(c, b0, luma, NULL, ROT_CANVAS_TILE) == ROT_ERR_IO);
+    assert(fault.pread_triggered);
+
+    /* Corrupt LZ4 payload on residency load path (distrust). */
+    fault.pread_triggered = false;
+    assert(rot_canvas_distrust(c, b0) == ROT_ERR_IO);
+    assert(fault.pread_triggered);
+    fault_reset();
+
+    /* After corruption clears, all 6 tiles read back exact without stale read_scratch. */
+    for (int32_t tx = 0; tx < 6; ++tx) {
+        verify_tile_exact(c, tx, 1, false, exp, got);
+    }
+
+    free(luma);
+    free(got);
+    free(exp);
+    rot_canvas_close(c);
+}
+
+static void test_append_ftruncate_rollback(const char *root) {
+    rot_canvas *c = open_budget4(root);
+    paint_tile_row(c, 0, 5, 1, 100, true);
+    uint64_t spill_before = rot_canvas_statistics(c).spilled_bytes;
+    assert(spill_before > 0);
+
+    uint8_t *pix = malloc(TILE_BYTES);
+    uint8_t q[ROT_CANVAS_TILE];
+    assert(pix != NULL);
+    memset(q, 100, sizeof q);
+    rot_view_quality vq = {.row = q, .column = q};
+    fill_tile_gen(pix, 5, 1, true);
+    rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, pix, false};
+
+    arm_pwrite(1, IO_FAIL_SHORT_THEN_ERRNO, ENOSPC);
+    assert(rot_canvas_paint(c, &fr, 5 * ROT_CANVAS_TILE, 0, &vq) == ROT_ERR_IO);
+    int fd = fault.last_pwrite_fd;
+    assert(fault.pwrite_triggered && fd >= 0);
+    fault_reset();
+
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
+    assert((uint64_t)st.st_size == spill_before);
+    assert(rot_canvas_statistics(c).spilled_bytes == spill_before);
+
+    free(pix);
+    rot_canvas_close(c);
+}
+
 int main(void) {
     char root[512];
     make_test_root(root, sizeof root);
@@ -902,6 +1022,9 @@ int main(void) {
     test_pwrite_faults_all_ops(root);
     test_pread_faults_all_ops(root);
     test_rlimit_fsize(root);
+    test_zero_pwrite_read_under_enospc(root);
+    test_corrupt_lz4_payload(root);
+    test_append_ftruncate_rollback(root);
 
     rmdir(root);
     printf("test_canvas_fault: all fault-injection tests passed\n");

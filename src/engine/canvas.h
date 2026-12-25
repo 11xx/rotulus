@@ -24,8 +24,8 @@ typedef struct rot_canvas_config {
 
 /* How good each part of a view is as a source. A pixel's quality is min(row[y], column[x]). */
 typedef struct rot_view_quality {
-    const uint8_t *row; /* view height entries, 2..255 */
-    const uint8_t *column; /* view width entries, 2..255 */
+    const uint8_t *row; /* view height entries, 0 skips, 1 fixed, 2..255 clean sighting */
+    const uint8_t *column; /* view width entries, 0 skips, 1 fixed, 2..255 clean sighting */
     const uint8_t *fixed; /* NULL, or one byte per 8 by 8 cell, row by row; nonzero cells count as quality 1 */
 } rot_view_quality;
 
@@ -37,6 +37,8 @@ typedef struct rot_canvas_stats {
 
 rot_status rot_canvas_open(const rot_canvas_config *cfg, rot_canvas **out);
 void rot_canvas_close(rot_canvas *canvas);
+/* Adjusts the resident tile budget in place; 0 spills and frees all resident tiles. */
+rot_status rot_canvas_set_memory_budget(rot_canvas *canvas, size_t memory_bytes);
 
 /* The smallest box holding every seen pixel; false while nothing was painted. */
 bool rot_canvas_bounds(const rot_canvas *canvas, rot_box *out);
@@ -45,7 +47,7 @@ rot_canvas_stats rot_canvas_statistics(const rot_canvas *canvas);
 /* Writes the view's top left pixel at x, y. A pixel is replaced only by a strictly better sighting. */
 rot_status rot_canvas_paint(rot_canvas *canvas, const rot_frame *view, int32_t x, int32_t y,
                             const rot_view_quality *quality);
-/* Averages a view placed between pixels (Catmull-Rom) into what is there, weighted by quality. */
+/* Averages a view placed between pixels (Catmull-Rom) with channel-3 sentinels 0/1/2..255. */
 rot_status rot_canvas_blend(rot_canvas *canvas, const rot_frame *view, double x, double y,
                             const rot_view_quality *quality);
 /* Lowers every seen pixel in the box to quality 1, so any later sighting replaces it. */

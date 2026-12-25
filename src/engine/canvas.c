@@ -1,8 +1,13 @@
 #define _GNU_SOURCE
+#if !defined(__LP64__) && !defined(_FILE_OFFSET_BITS)
+#define _FILE_OFFSET_BITS 64
+#endif
 
 #include "engine/canvas.h"
 
+#include <assert.h>
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -14,11 +19,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static_assert(sizeof(off_t) >= 8, "64-bit off_t required");
+static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24, "IEEE-754 binary32 float required");
+
 enum {
     TILE_PIXELS = ROT_CANVAS_TILE * ROT_CANVAS_TILE,
     TILE_BYTES = TILE_PIXELS * 4,
+    TILE_ALLOC_BYTES = TILE_BYTES + ROT_CANVAS_TILE,
     DEFAULT_MEMORY_BYTES = 24 * 1024 * 1024,
     MIN_RESIDENT_TILES = 4,
+    CLEAN_VICTIM_SCAN_LIMIT = 16,
     INITIAL_HASH_CAP = 64,
     INITIAL_TILE_CAP = 32,
     FREE_SLOT_SPLIT_MIN = 4096,
@@ -26,7 +36,21 @@ enum {
 
 #define TILE_NONE UINT32_MAX
 
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#ifndef ROT_HAVE_X86_AVX2
+#if defined(__x86_64__) && defined(__GLIBC__) && defined(__has_attribute)
+#if __has_attribute(target_clones)
+#define ROT_HAVE_X86_AVX2 1
+#else
+#define ROT_HAVE_X86_AVX2 0
+#endif
+#elif defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
+#define ROT_HAVE_X86_AVX2 1
+#else
+#define ROT_HAVE_X86_AVX2 0
+#endif
+#endif
+
+#if ROT_HAVE_X86_AVX2
 #define ROT_AVX2_CLONES __attribute__((target_clones("avx2", "default")))
 #else
 #define ROT_AVX2_CLONES
@@ -34,7 +58,7 @@ enum {
 
 typedef struct spill_slot {
     uint64_t offset;
-    uint32_t cap;
+    uint64_t cap;
 } spill_slot;
 
 typedef struct canvas_tile {
@@ -48,18 +72,11 @@ typedef struct canvas_tile {
     uint32_t lru_prev;
     uint32_t lru_next;
     uint8_t tile_min_q;
+    uint8_t tile_max_q;
     bool dirty;
     bool has_spill;
     bool row_min_valid;
 } canvas_tile;
-
-static inline uint8_t *tile_row_min_q(canvas_tile *t) {
-    return t->row_min;
-}
-
-static inline const uint8_t *tile_row_min_q_const(const canvas_tile *t) {
-    return t->row_min;
-}
 
 struct rot_canvas {
     size_t max_resident;
@@ -84,6 +101,11 @@ struct rot_canvas {
 
     uint8_t *compress_buf;
     size_t compress_cap;
+
+    uint8_t *read_scratch;
+    int32_t read_scratch_tx;
+    int32_t read_scratch_ty;
+    bool read_scratch_valid;
 
     bool has_bounds;
     rot_box bounds;
@@ -156,6 +178,20 @@ static char *dup_string(const char *s) {
     return copy;
 }
 
+static rot_status ensure_dir_exists(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode) ? ROT_OK : ROT_ERR_IO;
+    }
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+        return ROT_ERR_IO;
+    }
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return ROT_ERR_IO;
+    }
+    return ROT_OK;
+}
+
 static rot_status mkdir_parents(const char *path) {
     size_t len = strlen(path);
     if (len == 0) {
@@ -172,29 +208,17 @@ static rot_status mkdir_parents(const char *path) {
             continue;
         }
         buf[i] = '\0';
-        if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+        rot_status st = ensure_dir_exists(buf);
+        if (st != ROT_OK) {
             free(buf);
-            return ROT_ERR_IO;
-        }
-        struct stat st;
-        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            free(buf);
-            return ROT_ERR_IO;
+            return st;
         }
         buf[i] = '/';
     }
 
-    if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
-        free(buf);
-        return ROT_ERR_IO;
-    }
-    struct stat st;
-    if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        free(buf);
-        return ROT_ERR_IO;
-    }
+    rot_status st = ensure_dir_exists(buf);
     free(buf);
-    return ROT_OK;
+    return st;
 }
 
 static rot_status resolve_spill_dir(const rot_canvas *c, char **out) {
@@ -209,8 +233,8 @@ static rot_status resolve_spill_dir(const rot_canvas *c, char **out) {
 
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *suffix = "/rotulus";
-    const char *base = xdg;
-    if (base == NULL || base[0] == '\0') {
+    const char *base = (xdg != NULL && xdg[0] == '/') ? xdg : NULL;
+    if (base == NULL) {
         base = getenv("HOME");
         suffix = "/.cache/rotulus";
     }
@@ -251,7 +275,7 @@ static rot_status spill_open_file(rot_canvas *c) {
     int fd = -1;
 #ifdef O_TMPFILE
     fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0 && errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOSYS) {
+    if (fd < 0 && errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOSYS && errno != EPERM) {
         free(dir);
         return ROT_ERR_IO;
     }
@@ -260,6 +284,10 @@ static rot_status spill_open_file(rot_canvas *c) {
         const char *tmpl_suffix = "/rotulus-canvas-XXXXXX";
         size_t dlen = strlen(dir);
         size_t tlen = strlen(tmpl_suffix);
+        if (dlen > SIZE_MAX - tlen - 1U) {
+            free(dir);
+            return ROT_ERR_OVERFLOW;
+        }
         char *tmpl = malloc(dlen + tlen + 1U);
         if (tmpl == NULL) {
             free(dir);
@@ -287,8 +315,18 @@ static rot_status spill_open_file(rot_canvas *c) {
     return ROT_OK;
 }
 
+static void ftruncate_retry(int fd, uint64_t size) {
+    if (fd < 0 || size > (uint64_t)INT64_MAX) {
+        return;
+    }
+    int rc;
+    do {
+        rc = ftruncate(fd, (off_t)size);
+    } while (rc < 0 && errno == EINTR);
+}
+
 static rot_status pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t offset) {
-    if (offset > (uint64_t)INT64_MAX) {
+    if (offset > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - offset) {
         return ROT_ERR_OVERFLOW;
     }
     size_t written = 0;
@@ -309,7 +347,7 @@ static rot_status pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t of
 }
 
 static rot_status pread_all(int fd, uint8_t *buf, size_t len, uint64_t offset) {
-    if (offset > (uint64_t)INT64_MAX) {
+    if (offset > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - offset) {
         return ROT_ERR_OVERFLOW;
     }
     size_t got = 0;
@@ -346,6 +384,25 @@ static rot_status ensure_compress_buf(rot_canvas *c) {
     return ROT_OK;
 }
 
+static rot_status ensure_read_scratch(rot_canvas *c) {
+    if (c->read_scratch != NULL) {
+        return ROT_OK;
+    }
+    uint8_t *buf = malloc(TILE_BYTES);
+    if (buf == NULL) {
+        return ROT_ERR_NO_MEMORY;
+    }
+    c->read_scratch = buf;
+    c->read_scratch_valid = false;
+    return ROT_OK;
+}
+
+static inline void read_scratch_invalidate_tile(rot_canvas *c, int32_t tx, int32_t ty) {
+    if (c->read_scratch_valid && c->read_scratch_tx == tx && c->read_scratch_ty == ty) {
+        c->read_scratch_valid = false;
+    }
+}
+
 static rot_status spill_free_reserve(rot_canvas *c, size_t needed) {
     if (needed <= c->free_cap) {
         return ROT_OK;
@@ -371,18 +428,80 @@ static rot_status spill_free_reserve(rot_canvas *c, size_t needed) {
 
 static size_t spill_free_find(const rot_canvas *c, uint32_t needed) {
     size_t best = SIZE_MAX;
-    uint32_t best_cap = UINT32_MAX;
+    uint64_t best_cap = UINT64_MAX;
     for (size_t i = 0; i < c->free_count; ++i) {
-        uint32_t cap = c->free_slots[i].cap;
-        if (cap >= needed && cap < best_cap) {
+        uint64_t cap = c->free_slots[i].cap;
+        if (cap >= (uint64_t)needed && cap < best_cap) {
             best = i;
             best_cap = cap;
-            if (best_cap == needed) {
+            if (best_cap == (uint64_t)needed) {
                 break;
             }
         }
     }
     return best;
+}
+
+static void spill_free_remove(rot_canvas *c, size_t idx) {
+    size_t tail = c->free_count - 1U - idx;
+    if (tail > 0) {
+        memmove(c->free_slots + idx, c->free_slots + idx + 1U, tail * sizeof *c->free_slots);
+    }
+    c->free_count -= 1U;
+}
+
+static void spill_free_trim_tail(rot_canvas *c) {
+    bool trimmed = false;
+    while (c->free_count > 0) {
+        spill_slot *last = &c->free_slots[c->free_count - 1U];
+        if (last->offset + last->cap != c->spill_file_size) {
+            break;
+        }
+        c->spill_file_size = last->offset;
+        c->free_count -= 1U;
+        trimmed = true;
+    }
+    if (trimmed) {
+        ftruncate_retry(c->spill_fd, c->spill_file_size);
+    }
+}
+
+static void spill_free_insert(rot_canvas *c, uint64_t offset, uint64_t cap) {
+    size_t lo = 0;
+    size_t hi = c->free_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        if (c->free_slots[mid].offset < offset) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+
+    bool merged_prev = lo > 0 && c->free_slots[lo - 1U].offset + c->free_slots[lo - 1U].cap == offset;
+    bool merged_next = lo < c->free_count && offset + cap == c->free_slots[lo].offset;
+
+    if (merged_prev && merged_next) {
+        c->free_slots[lo - 1U].cap += cap + c->free_slots[lo].cap;
+        spill_free_remove(c, lo);
+    } else if (merged_prev) {
+        c->free_slots[lo - 1U].cap += cap;
+    } else if (merged_next) {
+        c->free_slots[lo].offset = offset;
+        c->free_slots[lo].cap += cap;
+    } else {
+        assert(c->free_count < c->free_cap);
+        size_t tail = c->free_count - lo;
+        if (tail > 0) {
+            memmove(c->free_slots + lo + 1U, c->free_slots + lo, tail * sizeof *c->free_slots);
+        }
+        c->free_slots[lo] = (spill_slot){
+            .offset = offset,
+            .cap = cap,
+        };
+        c->free_count += 1U;
+    }
+    spill_free_trim_tail(c);
 }
 
 static void lru_unlink(rot_canvas *c, uint32_t idx) {
@@ -421,6 +540,18 @@ static void lru_touch(rot_canvas *c, uint32_t idx) {
     lru_push_front(c, idx);
 }
 
+static uint32_t find_clean_victim(const rot_canvas *c) {
+    uint32_t idx = c->lru_tail;
+    for (size_t scanned = 0; idx != TILE_NONE && scanned < CLEAN_VICTIM_SCAN_LIMIT; ++scanned) {
+        const canvas_tile *t = &c->tiles[idx];
+        if (!t->dirty && t->has_spill) {
+            return idx;
+        }
+        idx = t->lru_prev;
+    }
+    return TILE_NONE;
+}
+
 static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
     if (!t->dirty && t->has_spill) {
         return ROT_OK;
@@ -448,6 +579,7 @@ static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
         }
         t->spill_len = needed;
         t->dirty = false;
+        read_scratch_invalidate_tile(c, t->tx, t->ty);
         return ROT_OK;
     }
 
@@ -461,14 +593,15 @@ static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
 
     size_t best = spill_free_find(c, needed);
     uint64_t new_off = best != SIZE_MAX ? c->free_slots[best].offset : c->spill_file_size;
-    uint32_t new_cap = best != SIZE_MAX ? c->free_slots[best].cap : needed;
-    bool split = best != SIZE_MAX && (new_cap - needed >= FREE_SLOT_SPLIT_MIN);
-    if (split) {
-        new_cap = needed;
-    }
+    uint64_t slot_cap = best != SIZE_MAX ? c->free_slots[best].cap : (uint64_t)needed;
+    bool split = best != SIZE_MAX && (slot_cap - (uint64_t)needed >= (uint64_t)FREE_SLOT_SPLIT_MIN);
+    uint32_t new_cap = split ? needed : (uint32_t)slot_cap;
 
     st = pwrite_all(c->spill_fd, c->compress_buf, needed, new_off);
     if (st != ROT_OK) {
+        if (best == SIZE_MAX) {
+            ftruncate_retry(c->spill_fd, c->spill_file_size);
+        }
         return st;
     }
 
@@ -477,49 +610,72 @@ static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
             c->free_slots[best].offset += needed;
             c->free_slots[best].cap -= needed;
         } else {
-            c->free_slots[best] = c->free_slots[--c->free_count];
+            spill_free_remove(c, best);
         }
     } else {
         c->spill_file_size = new_off + (uint64_t)new_cap;
     }
 
-    if (t->has_spill) {
-        c->free_slots[c->free_count++] = (spill_slot){
-            .offset = t->spill_offset,
-            .cap = t->spill_cap,
-        };
-    }
+    uint64_t old_off = t->spill_offset;
+    uint32_t old_cap = t->spill_cap;
+    bool had_spill = t->has_spill;
 
     t->spill_offset = new_off;
     t->spill_len = needed;
     t->spill_cap = new_cap;
     t->has_spill = true;
     t->dirty = false;
+    read_scratch_invalidate_tile(c, t->tx, t->ty);
+
+    if (had_spill) {
+        spill_free_insert(c, old_off, (uint64_t)old_cap);
+    }
+    return ROT_OK;
+}
+
+static rot_status evict_excess_tiles(rot_canvas *c, size_t target_max) {
+    while (c->resident_count > target_max) {
+        uint32_t victim_idx = find_clean_victim(c);
+        if (victim_idx == TILE_NONE) {
+            victim_idx = c->lru_tail;
+        }
+        assert(victim_idx != TILE_NONE);
+        canvas_tile *victim = &c->tiles[victim_idx];
+        rot_status st = tile_spill_write(c, victim);
+        if (st != ROT_OK) {
+            return st;
+        }
+        read_scratch_invalidate_tile(c, victim->tx, victim->ty);
+        lru_unlink(c, victim_idx);
+        c->resident_count -= 1U;
+        free(victim->pixels);
+        victim->pixels = NULL;
+        victim->row_min = NULL;
+    }
     return ROT_OK;
 }
 
 static rot_status acquire_pixel_buffer(rot_canvas *c, uint8_t **out_buf, uint8_t **out_row_min) {
-    if (c->resident_count < c->max_resident) {
-        uint8_t *buf = malloc(TILE_BYTES);
+    if (c->resident_count < c->max_resident || (c->max_resident == 0 && c->resident_count == 0)) {
+        uint8_t *buf = malloc(TILE_ALLOC_BYTES);
         if (buf == NULL) {
             return ROT_ERR_NO_MEMORY;
         }
-        uint8_t *rmq = malloc(ROT_CANVAS_TILE);
-        if (rmq == NULL) {
-            free(buf);
-            return ROT_ERR_NO_MEMORY;
-        }
         *out_buf = buf;
-        *out_row_min = rmq;
+        *out_row_min = buf + TILE_BYTES;
         return ROT_OK;
     }
-    uint32_t victim_idx = c->lru_tail;
+    uint32_t victim_idx = find_clean_victim(c);
+    if (victim_idx == TILE_NONE) {
+        victim_idx = c->lru_tail;
+    }
     assert(victim_idx != TILE_NONE);
     canvas_tile *victim = &c->tiles[victim_idx];
     rot_status st = tile_spill_write(c, victim);
     if (st != ROT_OK) {
         return st;
     }
+    read_scratch_invalidate_tile(c, victim->tx, victim->ty);
     lru_unlink(c, victim_idx);
     c->resident_count -= 1U;
     uint8_t *buf = victim->pixels;
@@ -623,7 +779,7 @@ static void ensure_row_min_q(canvas_tile *t) {
     if (t->row_min_valid) {
         return;
     }
-    uint8_t *rmq = tile_row_min_q(t);
+    uint8_t *rmq = t->row_min;
     if (t->tile_min_q == 255) {
         memset(rmq, 255, ROT_CANVAS_TILE);
         t->row_min_valid = true;
@@ -644,8 +800,8 @@ static rot_status tile_ensure_resident(rot_canvas *c, uint32_t idx) {
     assert(t->has_spill);
 
     /* When no dirty victim needs compress_buf, read from spill before evicting or allocating. */
-    bool victim_clean = c->resident_count < c->max_resident ||
-                        (c->lru_tail != TILE_NONE && !c->tiles[c->lru_tail].dirty && c->tiles[c->lru_tail].has_spill);
+    bool victim_clean = c->resident_count < c->max_resident || (c->max_resident == 0 && c->resident_count == 0) ||
+                        find_clean_victim(c) != TILE_NONE;
     uint8_t *buf = NULL;
     uint8_t *rmq = NULL;
     rot_status st = ROT_OK;
@@ -672,7 +828,6 @@ static rot_status tile_ensure_resident(rot_canvas *c, uint32_t idx) {
         }
         if (st != ROT_OK) {
             free(buf);
-            free(rmq);
             return st;
         }
     }
@@ -680,7 +835,6 @@ static rot_status tile_ensure_resident(rot_canvas *c, uint32_t idx) {
     int dec = LZ4_decompress_safe((const char *)c->compress_buf, (char *)buf, (int)t->spill_len, TILE_BYTES);
     if (dec != TILE_BYTES) {
         free(buf);
-        free(rmq);
         return ROT_ERR_IO;
     }
     t->pixels = buf;
@@ -689,10 +843,66 @@ static rot_status tile_ensure_resident(rot_canvas *c, uint32_t idx) {
     t->row_min_valid = false;
     c->resident_count += 1U;
     lru_push_front(c, idx);
+    read_scratch_invalidate_tile(c, t->tx, t->ty);
     return ROT_OK;
 }
 
-static rot_status tile_get_or_create(rot_canvas *c, int32_t tx, int32_t ty, uint32_t *out_idx) {
+static rot_status tile_read_pixels(rot_canvas *c, uint32_t idx, const uint8_t **out_pixels,
+                                   const uint8_t **out_row_min) {
+    canvas_tile *t = &c->tiles[idx];
+    if (t->pixels != NULL) {
+        lru_touch(c, idx);
+        *out_pixels = t->pixels;
+        *out_row_min = t->row_min_valid ? t->row_min : NULL;
+        return ROT_OK;
+    }
+    assert(t->has_spill);
+
+    if (c->read_scratch_valid && c->read_scratch_tx == t->tx && c->read_scratch_ty == t->ty) {
+        *out_pixels = c->read_scratch;
+        *out_row_min = NULL;
+        return ROT_OK;
+    }
+
+    bool can_load_clean =
+        c->max_resident > 0 && (c->resident_count < c->max_resident || find_clean_victim(c) != TILE_NONE);
+    if (can_load_clean) {
+        rot_status st = tile_ensure_resident(c, idx);
+        if (st != ROT_OK) {
+            return st;
+        }
+        t = &c->tiles[idx];
+        *out_pixels = t->pixels;
+        *out_row_min = t->row_min_valid ? t->row_min : NULL;
+        return ROT_OK;
+    }
+
+    rot_status st = ensure_compress_buf(c);
+    if (st == ROT_OK) {
+        st = ensure_read_scratch(c);
+    }
+    if (st == ROT_OK) {
+        st = pread_all(c->spill_fd, c->compress_buf, t->spill_len, t->spill_offset);
+    }
+    if (st != ROT_OK) {
+        return st;
+    }
+
+    c->read_scratch_valid = false;
+    int dec =
+        LZ4_decompress_safe((const char *)c->compress_buf, (char *)c->read_scratch, (int)t->spill_len, TILE_BYTES);
+    if (dec != TILE_BYTES) {
+        return ROT_ERR_IO;
+    }
+    c->read_scratch_tx = t->tx;
+    c->read_scratch_ty = t->ty;
+    c->read_scratch_valid = true;
+    *out_pixels = c->read_scratch;
+    *out_row_min = NULL;
+    return ROT_OK;
+}
+
+static rot_status tile_get_or_create_ex(rot_canvas *c, int32_t tx, int32_t ty, bool zero_init, uint32_t *out_idx) {
     uint32_t idx = tile_lookup(c, tx, ty);
     if (idx != TILE_NONE) {
         rot_status st = tile_ensure_resident(c, idx);
@@ -717,8 +927,10 @@ static rot_status tile_get_or_create(rot_canvas *c, int32_t tx, int32_t ty, uint
     if (st != ROT_OK) {
         return st;
     }
-    memset(buf, 0, TILE_BYTES);
-    memset(rmq, 0, ROT_CANVAS_TILE);
+    if (zero_init) {
+        memset(buf, 0, TILE_BYTES);
+        memset(rmq, 0, ROT_CANVAS_TILE);
+    }
 
     idx = (uint32_t)c->tile_count++;
     c->tiles[idx] = (canvas_tile){
@@ -740,8 +952,13 @@ static rot_status tile_get_or_create(rot_canvas *c, int32_t tx, int32_t ty, uint
     c->hash_buckets[pos] = idx + 1U;
     c->resident_count += 1U;
     lru_push_front(c, idx);
+    read_scratch_invalidate_tile(c, tx, ty);
     *out_idx = idx;
     return ROT_OK;
+}
+
+static rot_status tile_get_or_create(rot_canvas *c, int32_t tx, int32_t ty, uint32_t *out_idx) {
+    return tile_get_or_create_ex(c, tx, ty, true, out_idx);
 }
 
 ROT_AVX2_CLONES static uint8_t scan_bytes_min(const uint8_t *buf, size_t len) {
@@ -789,6 +1006,52 @@ static void apply_fixed_row(uint8_t *dst_q, const uint8_t *fixed_row, size_t vx0
             }
         }
     }
+}
+
+ROT_AVX2_CLONES static void paint_row_blank_rgbx(uint8_t *restrict dst, const uint8_t *restrict src,
+                                                 const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q,
+                                                 uint8_t *out_max_q) {
+    uint8_t min_q = 255;
+    uint8_t max_q = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t sq = src_q[i];
+        uint8_t mask = sq != 0 ? 0xFFU : 0U;
+        dst[i * 4 + 0] = (uint8_t)(src[i * 4 + 0] & mask);
+        dst[i * 4 + 1] = (uint8_t)(src[i * 4 + 1] & mask);
+        dst[i * 4 + 2] = (uint8_t)(src[i * 4 + 2] & mask);
+        dst[i * 4 + 3] = sq;
+        if (sq < min_q) {
+            min_q = sq;
+        }
+        if (sq > max_q) {
+            max_q = sq;
+        }
+    }
+    *out_min_q = min_q;
+    *out_max_q = max_q;
+}
+
+ROT_AVX2_CLONES static void paint_row_blank_bgrx(uint8_t *restrict dst, const uint8_t *restrict src,
+                                                 const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q,
+                                                 uint8_t *out_max_q) {
+    uint8_t min_q = 255;
+    uint8_t max_q = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t sq = src_q[i];
+        uint8_t mask = sq != 0 ? 0xFFU : 0U;
+        dst[i * 4 + 0] = (uint8_t)(src[i * 4 + 2] & mask);
+        dst[i * 4 + 1] = (uint8_t)(src[i * 4 + 1] & mask);
+        dst[i * 4 + 2] = (uint8_t)(src[i * 4 + 0] & mask);
+        dst[i * 4 + 3] = sq;
+        if (sq < min_q) {
+            min_q = sq;
+        }
+        if (sq > max_q) {
+            max_q = sq;
+        }
+    }
+    *out_min_q = min_q;
+    *out_max_q = max_q;
 }
 
 ROT_AVX2_CLONES static bool paint_row_rgbx(uint8_t *restrict dst, const uint8_t *restrict src,
@@ -873,20 +1136,22 @@ ROT_AVX2_CLONES static void read_row_rgba(uint8_t *restrict out, const uint8_t *
 
 ROT_AVX2_CLONES static void read_row_luma_only(uint8_t *restrict luma, const uint8_t *restrict src, size_t len) {
     for (size_t i = 0; i < len; ++i) {
-        uint32_t r = src[i * 4 + 0];
-        uint32_t g = src[i * 4 + 1];
-        uint32_t b = src[i * 4 + 2];
-        luma[i] = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
+        uint16_t r = src[i * 4 + 0];
+        uint16_t g = src[i * 4 + 1];
+        uint16_t b = src[i * 4 + 2];
+        uint16_t sum = (uint16_t)(77U * r + 150U * g + 29U * b);
+        luma[i] = (uint8_t)(sum >> 8);
     }
 }
 
 ROT_AVX2_CLONES static void read_row_luma_qual(uint8_t *restrict luma, uint8_t *restrict qual,
                                                const uint8_t *restrict src, size_t len) {
     for (size_t i = 0; i < len; ++i) {
-        uint32_t r = src[i * 4 + 0];
-        uint32_t g = src[i * 4 + 1];
-        uint32_t b = src[i * 4 + 2];
-        luma[i] = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
+        uint16_t r = src[i * 4 + 0];
+        uint16_t g = src[i * 4 + 1];
+        uint16_t b = src[i * 4 + 2];
+        uint16_t sum = (uint16_t)(77U * r + 150U * g + 29U * b);
+        luma[i] = (uint8_t)(sum >> 8);
         qual[i] = src[i * 4 + 3];
     }
 }
@@ -917,7 +1182,7 @@ static bool tile_can_improve_paint(const canvas_tile *t, const rot_view_quality 
         uint8_t best = row_max < col_max_q ? row_max : col_max_q;
         return best > t->tile_min_q;
     }
-    const uint8_t *rmq = tile_row_min_q_const(t);
+    const uint8_t *rmq = t->row_min;
     for (size_t r = 0; r < rows; ++r) {
         uint8_t rq = quality->row[vy0 + r];
         uint8_t best = rq < col_max_q ? rq : col_max_q;
@@ -965,34 +1230,66 @@ typedef struct paint_tile_span {
     uint8_t col_max_q;
 } paint_tile_span;
 
-static rot_status paint_one_tile(rot_canvas *c, const rot_frame *view, const rot_view_quality *quality,
-                                 const paint_tile_span *sp, size_t cell_cols) {
-    if (sp->col_max_q == 0) {
-        return ROT_OK;
-    }
-    uint32_t idx = tile_lookup(c, sp->tx, sp->ty);
-    if (idx != TILE_NONE &&
-        !tile_can_improve_paint(&c->tiles[idx], quality, sp->vy0, sp->ly0, sp->rows, sp->col_max_q)) {
-        return ROT_OK;
-    }
-    if (idx == TILE_NONE) {
-        if (scan_bytes_max(quality->row + sp->vy0, sp->rows) == 0) {
-            return ROT_OK;
+static bool paint_tile_blank(canvas_tile *t, const rot_frame *view, const rot_view_quality *quality,
+                             const paint_tile_span *sp, size_t cell_cols, size_t *out_min_ry, size_t *out_max_ry) {
+    uint8_t *rmq = t->row_min;
+    uint8_t row_q[ROT_CANVAS_TILE];
+    bool full_row = (sp->lx0 == 0 && sp->cols == ROT_CANVAS_TILE);
+    bool tile_changed = false;
+    uint8_t tile_max = 0;
+    size_t min_ry = sp->rows;
+    size_t max_ry = 0;
+
+    for (size_t r = 0; r < sp->rows; ++r) {
+        size_t vy = sp->vy0 + r;
+        size_t ly = sp->ly0 + r;
+        uint8_t rq = quality->row[vy];
+        if (rq == 0) {
+            if (full_row) {
+                rmq[ly] = 0;
+            }
+            continue;
         }
-        rot_status st = tile_get_or_create(c, sp->tx, sp->ty, &idx);
-        if (st != ROT_OK) {
-            return st;
+        fill_row_quality(row_q, quality->column + sp->vx0, rq, sp->cols);
+        if (quality->fixed != NULL) {
+            const uint8_t *frow = quality->fixed + (vy / ROT_FIXED_CELL) * cell_cols;
+            apply_fixed_row(row_q, frow, sp->vx0, sp->cols);
         }
-    } else {
-        rot_status st = tile_ensure_resident(c, idx);
-        if (st != ROT_OK) {
-            return st;
+
+        uint8_t *dst_row = t->pixels + (ly * ROT_CANVAS_TILE + sp->lx0) * 4U;
+        const uint8_t *src_row = view->pixels + vy * view->stride + sp->vx0 * 4U;
+        uint8_t span_min = 255;
+        uint8_t span_max = 0;
+        if (view->bgr) {
+            paint_row_blank_bgrx(dst_row, src_row, row_q, sp->cols, &span_min, &span_max);
+        } else {
+            paint_row_blank_rgbx(dst_row, src_row, row_q, sp->cols, &span_min, &span_max);
         }
+        if (span_max == 0) {
+            continue;
+        }
+        tile_changed = true;
+        if (span_max > tile_max) {
+            tile_max = span_max;
+        }
+        rmq[ly] = full_row ? span_min : 0U;
+        if (r < min_ry) {
+            min_ry = r;
+        }
+        max_ry = r + 1U;
     }
 
-    canvas_tile *t = &c->tiles[idx];
-    ensure_row_min_q(t);
-    uint8_t *rmq = tile_row_min_q(t);
+    if (tile_changed) {
+        t->tile_max_q = tile_max;
+    }
+    *out_min_ry = min_ry;
+    *out_max_ry = max_ry;
+    return tile_changed;
+}
+
+static bool paint_tile_existing(canvas_tile *t, const rot_frame *view, const rot_view_quality *quality,
+                                const paint_tile_span *sp, size_t cell_cols, size_t *out_min_ry, size_t *out_max_ry) {
+    uint8_t *rmq = t->row_min;
     uint8_t row_q[ROT_CANVAS_TILE];
     bool tile_changed = false;
     bool full_row = (sp->lx0 == 0 && sp->cols == ROT_CANVAS_TILE);
@@ -1022,6 +1319,9 @@ static rot_status paint_one_tile(rot_canvas *c, const rot_frame *view, const rot
             continue;
         }
         tile_changed = true;
+        if (best > t->tile_max_q) {
+            t->tile_max_q = best;
+        }
         rmq[ly] = full_row ? span_min : scan_row_min_q(t->pixels + ly * ROT_CANVAS_TILE * 4U);
         if (r < min_ry) {
             min_ry = r;
@@ -1029,14 +1329,58 @@ static rot_status paint_one_tile(rot_canvas *c, const rot_frame *view, const rot
         max_ry = r + 1U;
     }
 
+    *out_min_ry = min_ry;
+    *out_max_ry = max_ry;
+    return tile_changed;
+}
+
+static rot_status paint_one_tile(rot_canvas *c, const rot_frame *view, const rot_view_quality *quality,
+                                 const paint_tile_span *sp, size_t cell_cols) {
+    if (sp->col_max_q == 0) {
+        return ROT_OK;
+    }
+    uint32_t idx = tile_lookup(c, sp->tx, sp->ty);
+    if (idx != TILE_NONE &&
+        !tile_can_improve_paint(&c->tiles[idx], quality, sp->vy0, sp->ly0, sp->rows, sp->col_max_q)) {
+        return ROT_OK;
+    }
+    if (idx == TILE_NONE) {
+        if (scan_bytes_max(quality->row + sp->vy0, sp->rows) == 0) {
+            return ROT_OK;
+        }
+        bool full_tile = (sp->lx0 == 0 && sp->ly0 == 0 && sp->cols == ROT_CANVAS_TILE && sp->rows == ROT_CANVAS_TILE);
+        bool full_clean = full_tile && scan_bytes_min(quality->column + sp->vx0, sp->cols) > 0 &&
+                          scan_bytes_min(quality->row + sp->vy0, sp->rows) > 0;
+        rot_status st = tile_get_or_create_ex(c, sp->tx, sp->ty, !full_clean, &idx);
+        if (st != ROT_OK) {
+            return st;
+        }
+    } else {
+        rot_status st = tile_ensure_resident(c, idx);
+        if (st != ROT_OK) {
+            return st;
+        }
+    }
+
+    canvas_tile *t = &c->tiles[idx];
+    ensure_row_min_q(t);
+    size_t min_ry = sp->rows;
+    size_t max_ry = 0;
+    bool tile_changed = t->tile_max_q == 0 ? paint_tile_blank(t, view, quality, sp, cell_cols, &min_ry, &max_ry)
+                                           : paint_tile_existing(t, view, quality, sp, cell_cols, &min_ry, &max_ry);
+
     if (tile_changed) {
         t->dirty = true;
-        t->tile_min_q = scan_bytes_min(rmq, ROT_CANVAS_TILE);
+        t->tile_min_q = scan_bytes_min(t->row_min, ROT_CANVAS_TILE);
+        read_scratch_invalidate_tile(c, sp->tx, sp->ty);
         size_t min_rx = 0;
         size_t max_rx = 0;
         find_nonzero_span(quality->column + sp->vx0, sp->cols, &min_rx, &max_rx);
         bounds_include(c, sp->cx0 + (int32_t)min_rx, sp->cy0 + (int32_t)min_ry, sp->cx0 + (int32_t)max_rx,
                        sp->cy0 + (int32_t)max_ry);
+    }
+    if (c->max_resident == 0) {
+        return evict_excess_tiles(c, 0);
     }
     return ROT_OK;
 }
@@ -1050,25 +1394,6 @@ static inline void catmull_rom_weights(double t, float w[4]) {
     w[3] = (float)(0.5 * (-t2 + t3));
 }
 
-/* Round-half-to-even avoids directional drift across repeated blends. */
-static inline uint8_t round_u8_even(float v) {
-    if (v <= 0.0f) {
-        return 0;
-    }
-    if (v >= 255.0f) {
-        return 255;
-    }
-    uint32_t lo = (uint32_t)v;
-    float frac = v - (float)lo;
-    if (frac > 0.5f) {
-        return (uint8_t)(lo + 1U);
-    }
-    if (frac < 0.5f) {
-        return (uint8_t)lo;
-    }
-    return (uint8_t)(lo + (lo & 1U));
-}
-
 static inline float clamp_channel(float v) {
     if (v < 0.0f) {
         return 0.0f;
@@ -1077,6 +1402,13 @@ static inline float clamp_channel(float v) {
         return 255.0f;
     }
     return v;
+}
+
+/* Branchless IEEE-754 round-half-to-even in [0, 255] via the 2^23 magic bias. */
+static inline uint8_t round_u8_fast(float v) {
+    float clamped = clamp_channel(v);
+    float rounded = (clamped + 8388608.0f) - 8388608.0f;
+    return (uint8_t)(int)rounded;
 }
 
 typedef struct blend_params {
@@ -1091,7 +1423,7 @@ typedef struct blend_params {
 
 ROT_AVX2_CLONES static bool blend_row_pixels(uint8_t *restrict dst, const uint8_t *const src_rows[4], size_t ix0,
                                              size_t len, const uint8_t *restrict row_q, const float wx[4],
-                                             const float wy[4], bool bgr, uint8_t *out_min_q) {
+                                             const float wy[4], bool bgr, uint8_t *out_min_q, uint8_t *out_max_q) {
     float vr[ROT_CANVAS_TILE + 3];
     float vg[ROT_CANVAS_TILE + 3];
     float vb[ROT_CANVAS_TILE + 3];
@@ -1109,52 +1441,61 @@ ROT_AVX2_CLONES static bool blend_row_pixels(uint8_t *restrict dst, const uint8_
                 wy[2] * (float)src_rows[2][o + bi] + wy[3] * (float)src_rows[3][o + bi];
     }
 
-    bool wrote = false;
+    uint8_t any_wrote = 0;
     uint8_t min_q = 255;
+    uint8_t max_q = 0;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t sq = row_q[i];
-        if (sq == 0) {
-            uint8_t dq = dst[i * 4 + 3];
-            if (dq < min_q) {
-                min_q = dq;
-            }
-            continue;
-        }
         float sr = clamp_channel(wx[0] * vr[i] + wx[1] * vr[i + 1] + wx[2] * vr[i + 2] + wx[3] * vr[i + 3]);
         float sg = clamp_channel(wx[0] * vg[i] + wx[1] * vg[i + 1] + wx[2] * vg[i + 2] + wx[3] * vg[i + 3]);
         float sb = clamp_channel(wx[0] * vb[i] + wx[1] * vb[i + 1] + wx[2] * vb[i + 2] + wx[3] * vb[i + 3]);
 
-        uint32_t dw = (uint32_t)((sq + 15U) >> 4);
+        uint8_t sq = row_q[i];
         uint8_t w = dst[i * 4 + 3];
-        uint8_t nw;
-        if (w == 0) {
-            dst[i * 4 + 0] = round_u8_even(sr);
-            dst[i * 4 + 1] = round_u8_even(sg);
-            dst[i * 4 + 2] = round_u8_even(sb);
-            nw = (uint8_t)dw;
-        } else {
-            uint32_t sum_w = (uint32_t)w + dw;
-            float wf = (float)w;
-            float dwf = (float)dw;
-            float tot = (float)sum_w;
-            dst[i * 4 + 0] = round_u8_even(((float)dst[i * 4 + 0] * wf + sr * dwf) / tot);
-            dst[i * 4 + 1] = round_u8_even(((float)dst[i * 4 + 1] * wf + sg * dwf) / tot);
-            dst[i * 4 + 2] = round_u8_even(((float)dst[i * 4 + 2] * wf + sb * dwf) / tot);
-            nw = sum_w > 255U ? 255U : (uint8_t)sum_w;
+        bool write_fixed = (sq == 1U) && (w == 0U);
+        bool write_clean = (sq >= 2U);
+        bool do_write = write_fixed || write_clean;
+
+        uint32_t raw_dw = (uint32_t)((sq + 15U) >> 4);
+        uint32_t dw = write_clean ? (raw_dw < 2U ? 2U : raw_dw) : 1U;
+        uint32_t eff_w = (w >= 2U && write_clean) ? (uint32_t)w : 0U;
+        uint32_t sum_w = eff_w + dw;
+        float wf = (float)eff_w;
+        float dwf = eff_w == 0U ? 1.0f : (float)dw;
+        float inv = eff_w == 0U ? 1.0f : (1.0f / (float)sum_w);
+
+        uint8_t nr = round_u8_fast(((float)dst[i * 4 + 0] * wf + sr * dwf) * inv);
+        uint8_t ng = round_u8_fast(((float)dst[i * 4 + 1] * wf + sg * dwf) * inv);
+        uint8_t nb = round_u8_fast(((float)dst[i * 4 + 2] * wf + sb * dwf) * inv);
+        uint8_t nw = sum_w > 255U ? 255U : (uint8_t)sum_w;
+        uint8_t fq = do_write ? nw : w;
+
+        dst[i * 4 + 0] = do_write ? nr : dst[i * 4 + 0];
+        dst[i * 4 + 1] = do_write ? ng : dst[i * 4 + 1];
+        dst[i * 4 + 2] = do_write ? nb : dst[i * 4 + 2];
+        dst[i * 4 + 3] = fq;
+        if (fq < min_q) {
+            min_q = fq;
         }
-        dst[i * 4 + 3] = nw;
-        if (nw < min_q) {
-            min_q = nw;
+        if (fq > max_q) {
+            max_q = fq;
         }
-        wrote = true;
+        any_wrote |= (uint8_t)do_write;
     }
     *out_min_q = min_q;
-    return wrote;
+    *out_max_q = max_q;
+    return any_wrote != 0;
 }
 
 static rot_status blend_one_tile(rot_canvas *c, const rot_frame *view, const rot_view_quality *quality,
                                  const blend_params *bp, int32_t tx, int32_t ty, int64_t ox0, int64_t oy0, size_t cols,
                                  size_t rows) {
+    size_t ix0 = (size_t)(ox0 - bp->x_ceil);
+    size_t iy0 = (size_t)(oy0 - bp->y_ceil);
+    if (scan_bytes_max(quality->column + ix0 + bp->q_dx, cols) == 0 ||
+        scan_bytes_max(quality->row + iy0 + bp->q_dy, rows) == 0) {
+        return ROT_OK;
+    }
+
     uint32_t idx = TILE_NONE;
     rot_status st = tile_get_or_create(c, tx, ty, &idx);
     if (st != ROT_OK) {
@@ -1162,11 +1503,9 @@ static rot_status blend_one_tile(rot_canvas *c, const rot_frame *view, const rot
     }
     canvas_tile *t = &c->tiles[idx];
     ensure_row_min_q(t);
-    uint8_t *rmq = tile_row_min_q(t);
+    uint8_t *rmq = t->row_min;
     size_t lx0 = (size_t)(ox0 - (int64_t)tx * ROT_CANVAS_TILE);
     size_t ly0 = (size_t)(oy0 - (int64_t)ty * ROT_CANVAS_TILE);
-    size_t ix0 = (size_t)(ox0 - bp->x_ceil);
-    size_t iy0 = (size_t)(oy0 - bp->y_ceil);
     bool full_row = (lx0 == 0 && cols == ROT_CANVAS_TILE);
     uint8_t row_q[ROT_CANVAS_TILE];
     bool tile_changed = false;
@@ -1192,8 +1531,12 @@ static rot_status blend_one_tile(rot_canvas *c, const rot_frame *view, const rot
         };
         uint8_t *dst_row = t->pixels + (ly * ROT_CANVAS_TILE + lx0) * 4U;
         uint8_t span_min = 255;
-        if (blend_row_pixels(dst_row, src_rows, ix0, cols, row_q, bp->wx, bp->wy, view->bgr, &span_min)) {
+        uint8_t span_max = 0;
+        if (blend_row_pixels(dst_row, src_rows, ix0, cols, row_q, bp->wx, bp->wy, view->bgr, &span_min, &span_max)) {
             tile_changed = true;
+            if (span_max > t->tile_max_q) {
+                t->tile_max_q = span_max;
+            }
             rmq[ly] = full_row ? span_min : scan_row_min_q(t->pixels + ly * ROT_CANVAS_TILE * 4U);
             if (r < min_ry) {
                 min_ry = r;
@@ -1205,21 +1548,26 @@ static rot_status blend_one_tile(rot_canvas *c, const rot_frame *view, const rot
     if (tile_changed) {
         t->dirty = true;
         t->tile_min_q = scan_bytes_min(rmq, ROT_CANVAS_TILE);
+        read_scratch_invalidate_tile(c, tx, ty);
         size_t min_rx = 0;
         size_t max_rx = 0;
         find_nonzero_span(quality->column + ix0 + bp->q_dx, cols, &min_rx, &max_rx);
         bounds_include(c, (int32_t)(ox0 + (int64_t)min_rx), (int32_t)(oy0 + (int64_t)min_ry),
                        (int32_t)(ox0 + (int64_t)max_rx), (int32_t)(oy0 + (int64_t)max_ry));
     }
+    if (c->max_resident == 0) {
+        return evict_excess_tiles(c, 0);
+    }
     return ROT_OK;
 }
 
-static bool subrect_has_seen(const canvas_tile *st, size_t slx0, size_t sly0, size_t cols, size_t rows) {
-    if (st->tile_min_q > 0) {
+static bool subrect_has_seen(const uint8_t *src_pixels, uint8_t src_min_q, size_t slx0, size_t sly0, size_t cols,
+                             size_t rows) {
+    if (src_min_q > 0) {
         return true;
     }
     for (size_t r = 0; r < rows; ++r) {
-        const uint8_t *row = st->pixels + ((sly0 + r) * ROT_CANVAS_TILE + slx0) * 4U;
+        const uint8_t *row = src_pixels + ((sly0 + r) * ROT_CANVAS_TILE + slx0) * 4U;
         for (size_t i = 0; i < cols; ++i) {
             if (row[i * 4 + 3] != 0) {
                 return true;
@@ -1229,9 +1577,10 @@ static bool subrect_has_seen(const canvas_tile *st, size_t slx0, size_t sly0, si
     return false;
 }
 
-static rot_status merge_tile_overlap(rot_canvas *dst, const canvas_tile *st, int32_t dtx, int32_t dty, int64_t ox0,
-                                     int64_t oy0, size_t slx0, size_t sly0, size_t cols, size_t rows) {
-    if (!subrect_has_seen(st, slx0, sly0, cols, rows)) {
+static rot_status merge_tile_overlap(rot_canvas *dst, const uint8_t *src_pixels, uint8_t src_min_q, int32_t dtx,
+                                     int32_t dty, int64_t ox0, int64_t oy0, size_t slx0, size_t sly0, size_t cols,
+                                     size_t rows) {
+    if (!subrect_has_seen(src_pixels, src_min_q, slx0, sly0, cols, rows)) {
         return ROT_OK;
     }
     uint32_t didx = TILE_NONE;
@@ -1250,7 +1599,7 @@ static rot_status merge_tile_overlap(rot_canvas *dst, const canvas_tile *st, int
     size_t max_y = 0;
 
     for (size_t r = 0; r < rows; ++r) {
-        const uint8_t *srow = st->pixels + ((sly0 + r) * ROT_CANVAS_TILE + slx0) * 4U;
+        const uint8_t *srow = src_pixels + ((sly0 + r) * ROT_CANVAS_TILE + slx0) * 4U;
         uint8_t *drow = dt->pixels + ((dly0 + r) * ROT_CANVAS_TILE + dlx0) * 4U;
         bool row_changed = false;
         for (size_t i = 0; i < cols; ++i) {
@@ -1272,22 +1621,29 @@ static rot_status merge_tile_overlap(rot_canvas *dst, const canvas_tile *st, int
             }
             if (sq > drow[i * 4 + 3]) {
                 memcpy(drow + i * 4, srow + i * 4, 4U);
+                if (sq > dt->tile_max_q) {
+                    dt->tile_max_q = sq;
+                }
                 row_changed = true;
             }
         }
         if (row_changed) {
             tile_changed = true;
-            tile_row_min_q(dt)[dly0 + r] = scan_row_min_q(dt->pixels + (dly0 + r) * ROT_CANVAS_TILE * 4U);
+            dt->row_min[dly0 + r] = scan_row_min_q(dt->pixels + (dly0 + r) * ROT_CANVAS_TILE * 4U);
         }
     }
 
     if (tile_changed) {
         dt->dirty = true;
-        dt->tile_min_q = scan_bytes_min(tile_row_min_q(dt), ROT_CANVAS_TILE);
+        dt->tile_min_q = scan_bytes_min(dt->row_min, ROT_CANVAS_TILE);
+        read_scratch_invalidate_tile(dst, dtx, dty);
     }
     if (min_x < max_x && min_y < max_y) {
         bounds_include(dst, (int32_t)(ox0 + (int64_t)min_x), (int32_t)(oy0 + (int64_t)min_y),
                        (int32_t)(ox0 + (int64_t)max_x), (int32_t)(oy0 + (int64_t)max_y));
+    }
+    if (dst->max_resident == 0) {
+        return evict_excess_tiles(dst, 0);
     }
     return ROT_OK;
 }
@@ -1333,17 +1689,44 @@ void rot_canvas_close(rot_canvas *canvas) {
     }
     for (size_t i = 0; i < canvas->tile_count; ++i) {
         free(canvas->tiles[i].pixels);
-        free(canvas->tiles[i].row_min);
     }
     free(canvas->tiles);
     free(canvas->hash_buckets);
     free(canvas->free_slots);
     free(canvas->compress_buf);
+    free(canvas->read_scratch);
     free(canvas->spill_dir);
     if (canvas->spill_fd >= 0) {
         close(canvas->spill_fd);
     }
     free(canvas);
+}
+
+rot_status rot_canvas_set_memory_budget(rot_canvas *canvas, size_t memory_bytes) {
+    if (canvas == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    size_t target_max = 0;
+    if (memory_bytes > 0) {
+        target_max = memory_bytes / (size_t)TILE_BYTES;
+        if (target_max == 0) {
+            target_max = 1U;
+        }
+    }
+    rot_status st = evict_excess_tiles(canvas, target_max);
+    if (st != ROT_OK) {
+        return st;
+    }
+    canvas->max_resident = target_max;
+    if (target_max == 0) {
+        free(canvas->read_scratch);
+        canvas->read_scratch = NULL;
+        canvas->read_scratch_valid = false;
+        free(canvas->compress_buf);
+        canvas->compress_buf = NULL;
+        canvas->compress_cap = 0;
+    }
+    return ROT_OK;
 }
 
 bool rot_canvas_bounds(const rot_canvas *canvas, rot_box *out) {
@@ -1360,9 +1743,17 @@ rot_canvas_stats rot_canvas_statistics(const rot_canvas *canvas) {
     if (canvas == NULL) {
         return (rot_canvas_stats){0};
     }
+    size_t mem = canvas->resident_count * (size_t)TILE_ALLOC_BYTES;
+    mem += canvas->tile_cap * sizeof *canvas->tiles;
+    mem += canvas->hash_cap * sizeof *canvas->hash_buckets;
+    mem += canvas->free_cap * sizeof *canvas->free_slots;
+    mem += canvas->compress_cap;
+    if (canvas->read_scratch != NULL) {
+        mem += (size_t)TILE_BYTES;
+    }
     return (rot_canvas_stats){
         .tiles = canvas->tile_count,
-        .memory_bytes = canvas->resident_count * (size_t)TILE_BYTES,
+        .memory_bytes = mem,
         .spilled_bytes = canvas->spill_file_size,
     };
 }
@@ -1492,63 +1883,94 @@ rot_status rot_canvas_blend(rot_canvas *canvas, const rot_frame *view, double x,
     return ROT_OK;
 }
 
+static rot_status distrust_one_tile(rot_canvas *canvas, uint32_t idx, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    rot_status st = tile_ensure_resident(canvas, idx);
+    if (st != ROT_OK) {
+        return st;
+    }
+    canvas_tile *t = &canvas->tiles[idx];
+    ensure_row_min_q(t);
+    int64_t tile_x0 = (int64_t)t->tx * ROT_CANVAS_TILE;
+    int64_t tile_y0 = (int64_t)t->ty * ROT_CANVAS_TILE;
+    size_t lx0 = (size_t)(max_i64(x0, tile_x0) - tile_x0);
+    size_t lx1 = (size_t)(min_i64(x1, tile_x0 + ROT_CANVAS_TILE) - tile_x0);
+    size_t ly0 = (size_t)(max_i64(y0, tile_y0) - tile_y0);
+    size_t ly1 = (size_t)(min_i64(y1, tile_y0 + ROT_CANVAS_TILE) - tile_y0);
+    bool tile_changed = false;
+
+    for (size_t ly = ly0; ly < ly1; ++ly) {
+        uint8_t *row = t->pixels + (ly * ROT_CANVAS_TILE + lx0) * 4U;
+        bool lowered = false;
+        for (size_t i = 0; i < lx1 - lx0; ++i) {
+            if (row[i * 4 + 3] > 1U) {
+                row[i * 4 + 3] = 1U;
+                lowered = true;
+            }
+        }
+        if (lowered) {
+            tile_changed = true;
+            if (t->row_min[ly] > 1U) {
+                t->row_min[ly] = 1U;
+            }
+        }
+    }
+    if (tile_changed) {
+        t->dirty = true;
+        t->tile_min_q = scan_bytes_min(t->row_min, ROT_CANVAS_TILE);
+        read_scratch_invalidate_tile(canvas, t->tx, t->ty);
+    }
+    if (canvas->max_resident == 0) {
+        return evict_excess_tiles(canvas, 0);
+    }
+    return ROT_OK;
+}
+
 rot_status rot_canvas_distrust(rot_canvas *canvas, rot_box box) {
     if (canvas == NULL || box.x1 < box.x0 || box.y1 < box.y0) {
         return ROT_ERR_INVALID_ARG;
     }
-    if (box.x1 == box.x0 || box.y1 == box.y0) {
+    if (box.x1 == box.x0 || box.y1 == box.y0 || !canvas->has_bounds) {
         return ROT_OK;
     }
 
-    int64_t x0 = box.x0;
-    int64_t y0 = box.y0;
-    int64_t x1 = box.x1;
-    int64_t y1 = box.y1;
+    int64_t x0 = max_i64(box.x0, canvas->bounds.x0);
+    int64_t y0 = max_i64(box.y0, canvas->bounds.y0);
+    int64_t x1 = min_i64(box.x1, canvas->bounds.x1);
+    int64_t y1 = min_i64(box.y1, canvas->bounds.y1);
+    if (x0 >= x1 || y0 >= y1) {
+        return ROT_OK;
+    }
+
     int32_t tx0 = floor_div_tile(x0);
     int32_t tx1 = floor_div_tile(x1 - 1);
     int32_t ty0 = floor_div_tile(y0);
     int32_t ty1 = floor_div_tile(y1 - 1);
+    uint64_t grid_w = (uint64_t)((int64_t)tx1 - (int64_t)tx0 + 1);
+    uint64_t grid_h = (uint64_t)((int64_t)ty1 - (int64_t)ty0 + 1);
+
+    if (grid_w > canvas->tile_count || grid_h > canvas->tile_count || grid_w * grid_h > canvas->tile_count) {
+        for (size_t i = 0; i < canvas->tile_count; ++i) {
+            const canvas_tile *t = &canvas->tiles[i];
+            if (t->tx < tx0 || t->tx > tx1 || t->ty < ty0 || t->ty > ty1) {
+                continue;
+            }
+            rot_status st = distrust_one_tile(canvas, (uint32_t)i, x0, y0, x1, y1);
+            if (st != ROT_OK) {
+                return st;
+            }
+        }
+        return ROT_OK;
+    }
 
     for (int32_t ty = ty0; ty <= ty1; ++ty) {
-        int64_t tile_y0 = (int64_t)ty * ROT_CANVAS_TILE;
-        size_t ly0 = (size_t)(max_i64(y0, tile_y0) - tile_y0);
-        size_t ly1 = (size_t)(min_i64(y1, tile_y0 + ROT_CANVAS_TILE) - tile_y0);
         for (int32_t tx = tx0; tx <= tx1; ++tx) {
             uint32_t idx = tile_lookup(canvas, tx, ty);
             if (idx == TILE_NONE) {
                 continue;
             }
-            rot_status st = tile_ensure_resident(canvas, idx);
+            rot_status st = distrust_one_tile(canvas, idx, x0, y0, x1, y1);
             if (st != ROT_OK) {
                 return st;
-            }
-            canvas_tile *t = &canvas->tiles[idx];
-            ensure_row_min_q(t);
-            int64_t tile_x0 = (int64_t)tx * ROT_CANVAS_TILE;
-            size_t lx0 = (size_t)(max_i64(x0, tile_x0) - tile_x0);
-            size_t lx1 = (size_t)(min_i64(x1, tile_x0 + ROT_CANVAS_TILE) - tile_x0);
-            bool tile_changed = false;
-
-            for (size_t ly = ly0; ly < ly1; ++ly) {
-                uint8_t *row = t->pixels + (ly * ROT_CANVAS_TILE + lx0) * 4U;
-                bool lowered = false;
-                for (size_t i = 0; i < lx1 - lx0; ++i) {
-                    if (row[i * 4 + 3] > 1U) {
-                        row[i * 4 + 3] = 1U;
-                        lowered = true;
-                    }
-                }
-                if (lowered) {
-                    tile_changed = true;
-                    uint8_t *rmq = tile_row_min_q(t);
-                    if (rmq[ly] > 1U) {
-                        rmq[ly] = 1U;
-                    }
-                }
-            }
-            if (tile_changed) {
-                t->dirty = true;
-                t->tile_min_q = scan_bytes_min(tile_row_min_q(t), ROT_CANVAS_TILE);
             }
         }
     }
@@ -1568,10 +1990,13 @@ rot_status rot_canvas_merge(rot_canvas *dst, rot_canvas *src, int32_t dx, int32_
     }
 
     for (size_t si = 0; si < src->tile_count; ++si) {
-        rot_status status = tile_ensure_resident(src, (uint32_t)si);
+        const uint8_t *src_pixels = NULL;
+        const uint8_t *src_rmq = NULL;
+        rot_status status = tile_read_pixels(src, (uint32_t)si, &src_pixels, &src_rmq);
         if (status != ROT_OK) {
             return status;
         }
+        (void)src_rmq;
         const canvas_tile *st = &src->tiles[si];
         int64_t sx0 = (int64_t)st->tx * ROT_CANVAS_TILE + dx;
         int64_t sy0 = (int64_t)st->ty * ROT_CANVAS_TILE + dy;
@@ -1590,8 +2015,8 @@ rot_status rot_canvas_merge(rot_canvas *dst, rot_canvas *src, int32_t dx, int32_
                 int64_t dt_x0 = (int64_t)dtx * ROT_CANVAS_TILE;
                 int64_t ox0 = max_i64(sx0, dt_x0);
                 int64_t ox1 = min_i64(sx1, dt_x0 + ROT_CANVAS_TILE);
-                status = merge_tile_overlap(dst, st, dtx, dty, ox0, oy0, (size_t)(ox0 - sx0), (size_t)(oy0 - sy0),
-                                            (size_t)(ox1 - ox0), (size_t)(oy1 - oy0));
+                status = merge_tile_overlap(dst, src_pixels, st->tile_min_q, dtx, dty, ox0, oy0, (size_t)(ox0 - sx0),
+                                            (size_t)(oy0 - sy0), (size_t)(ox1 - ox0), (size_t)(oy1 - oy0));
                 if (status != ROT_OK) {
                     return status;
                 }
@@ -1645,16 +2070,17 @@ rot_status rot_canvas_read(rot_canvas *canvas, rot_box box, uint8_t *rgba, size_
                 }
                 continue;
             }
-            rot_status st = tile_ensure_resident(canvas, idx);
+            const uint8_t *pixels = NULL;
+            const uint8_t *rmq = NULL;
+            rot_status st = tile_read_pixels(canvas, idx, &pixels, &rmq);
             if (st != ROT_OK) {
                 return st;
             }
-            const canvas_tile *t = &canvas->tiles[idx];
-            const uint8_t *rmq = t->row_min_valid ? tile_row_min_q_const(t) : NULL;
+            uint8_t tile_min_q = canvas->tiles[idx].tile_min_q;
             for (size_t r = 0; r < rows; ++r) {
-                const uint8_t *src = t->pixels + ((ly0 + r) * ROT_CANVAS_TILE + lx0) * 4U;
+                const uint8_t *src = pixels + ((ly0 + r) * ROT_CANVAS_TILE + lx0) * 4U;
                 uint8_t *dst = rgba + (dy0 + r) * stride + dx0 * 4U;
-                uint8_t rmin = t->tile_min_q > 0 ? t->tile_min_q : (rmq != NULL ? rmq[ly0 + r] : 0U);
+                uint8_t rmin = tile_min_q > 0 ? tile_min_q : (rmq != NULL ? rmq[ly0 + r] : 0U);
                 read_row_rgba(dst, src, cols, rmin);
             }
         }
@@ -1709,13 +2135,15 @@ rot_status rot_canvas_read_luma(rot_canvas *canvas, rot_box box, uint8_t *luma, 
                 }
                 continue;
             }
-            rot_status st = tile_ensure_resident(canvas, idx);
+            const uint8_t *pixels = NULL;
+            const uint8_t *rmq = NULL;
+            rot_status st = tile_read_pixels(canvas, idx, &pixels, &rmq);
             if (st != ROT_OK) {
                 return st;
             }
-            const canvas_tile *t = &canvas->tiles[idx];
+            (void)rmq;
             for (size_t r = 0; r < rows; ++r) {
-                const uint8_t *src = t->pixels + ((ly0 + r) * ROT_CANVAS_TILE + lx0) * 4U;
+                const uint8_t *src = pixels + ((ly0 + r) * ROT_CANVAS_TILE + lx0) * 4U;
                 uint8_t *dl = luma + (dy0 + r) * stride + dx0;
                 if (quality != NULL) {
                     read_row_luma_qual(dl, quality + (dy0 + r) * stride + dx0, src, cols);

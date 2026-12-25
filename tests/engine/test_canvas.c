@@ -151,7 +151,7 @@ static void test_peak_rss_200mp(const char *spill_dir) {
     assert((uint64_t)(bounds.x1 - bounds.x0) * (uint64_t)(bounds.y1 - bounds.y0) > 200000000ULL);
 
     rot_canvas_stats st = rot_canvas_statistics(c);
-    assert(st.memory_bytes <= budget);
+    assert(st.memory_bytes >= budget && st.memory_bytes <= budget + 2U * 1024U * 1024U);
     assert(st.tiles == 8U * (((uint32_t)bounds.y1 + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE));
     assert(st.spilled_bytes > 0);
 
@@ -317,7 +317,7 @@ static void test_budget_4_tiles_2000_tiles(const char *spill_dir) {
 
     rot_canvas_stats st = rot_canvas_statistics(c);
     assert(st.tiles == (size_t)(tiles_x * tiles_y));
-    assert(st.memory_bytes == 4U * TILE_BYTES);
+    assert(st.memory_bytes > 4U * TILE_BYTES && st.memory_bytes <= 4U * TILE_BYTES + 1024U * 1024U);
     assert(st.spilled_bytes > 0);
 
     uint8_t *out = malloc(TILE_BYTES);
@@ -821,7 +821,7 @@ static void test_unwritable_spill_dir(const char *root_dir) {
         assert(rot_canvas_paint(c, &fr, 4 * ROT_CANVAS_TILE, 0, &vq) == ROT_ERR_IO);
 
         rot_canvas_stats st = rot_canvas_statistics(c);
-        assert(st.tiles == 4 && st.memory_bytes == 4U * TILE_BYTES && st.spilled_bytes == 0);
+        assert(st.tiles == 4 && st.memory_bytes > 4U * TILE_BYTES && st.spilled_bytes == 0);
         for (int32_t t = 0; t < 4; ++t) {
             rot_box bx = {t * ROT_CANVAS_TILE, 0, (t + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
             assert(rot_canvas_read(c, bx, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
@@ -855,12 +855,20 @@ static void test_spill_slot_reuse(const char *root_dir) {
         fill_pattern_frame(tile_pix, ROT_CANVAS_TILE, ROT_CANVAS_TILE, t * 17, 0, false);
         assert(rot_canvas_paint(c, &fr, t * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
     }
+    /* Read-bypass must read all 12 tiles without spilling the 4 dirty resident tiles. */
+    uint64_t spill_after_paint = rot_canvas_statistics(c).spilled_bytes;
+    assert(spill_after_paint > 0);
     for (int32_t t = 0; t < 12; ++t) {
         rot_box bx = {t * ROT_CANVAS_TILE, 0, (t + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
         assert(rot_canvas_read(c, bx, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
     }
+    assert(rot_canvas_statistics(c).spilled_bytes == spill_after_paint);
+
+    /* Flush all 12 tiles to spill so every tile has a slot before testing in-place reuse. */
+    assert(rot_canvas_set_memory_budget(c, 0) == ROT_OK);
+    assert(rot_canvas_set_memory_budget(c, 4U * TILE_BYTES) == ROT_OK);
     uint64_t steady_spill = rot_canvas_statistics(c).spilled_bytes;
-    assert(steady_spill > 0);
+    assert(steady_spill > spill_after_paint);
 
     /* Smaller rewrites reuse existing slots without extending the spill file. */
     for (int round = 0; round < 5; ++round) {
@@ -916,6 +924,407 @@ static void test_invalid_args(const char *spill_dir) {
 
     rot_canvas_close(c);
     rot_canvas_close(NULL);
+}
+
+static void test_set_memory_budget(const char *spill_dir) {
+    assert(rot_canvas_set_memory_budget(NULL, 0) == ROT_ERR_INVALID_ARG);
+
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    uint8_t *tile_pix = malloc(TILE_BYTES);
+    uint8_t *read_buf = malloc(TILE_BYTES);
+    uint8_t *luma = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    uint8_t *qual = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    uint8_t q[ROT_CANVAS_TILE];
+    assert(tile_pix != NULL && read_buf != NULL && luma != NULL && qual != NULL);
+    memset(q, 180, sizeof q);
+    rot_view_quality vq = {q, q, NULL};
+    rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, tile_pix, false};
+
+    for (int32_t tx = 0; tx < 10; ++tx) {
+        fill_pattern_frame(tile_pix, ROT_CANVAS_TILE, ROT_CANVAS_TILE, tx * 256, 0, false);
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    rot_canvas_stats warm_st = rot_canvas_statistics(c);
+    assert(warm_st.tiles == 10 && warm_st.memory_bytes > 4U * TILE_BYTES);
+
+    /* Shrinking to 0 spills all resident tiles and releases pixel, scratch, and compress buffers. */
+    assert(rot_canvas_set_memory_budget(c, 0) == ROT_OK);
+    rot_canvas_stats cold_st = rot_canvas_statistics(c);
+    assert(cold_st.tiles == 10 && cold_st.memory_bytes > 0 && cold_st.memory_bytes < TILE_BYTES);
+
+    for (int32_t tx = 0; tx < 10; ++tx) {
+        rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+        assert(rot_canvas_read(c, bx, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+        assert(rot_canvas_read_luma(c, bx, luma, qual, ROT_CANVAS_TILE) == ROT_OK);
+        fill_pattern_frame(tile_pix, ROT_CANVAS_TILE, ROT_CANVAS_TILE, tx * 256, 0, false);
+        for (size_t i = 0; i < (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE; ++i) {
+            assert(read_buf[i * 4 + 0] == tile_pix[i * 4 + 0]);
+            assert(read_buf[i * 4 + 1] == tile_pix[i * 4 + 1]);
+            assert(read_buf[i * 4 + 2] == tile_pix[i * 4 + 2]);
+            assert(read_buf[i * 4 + 3] == 255);
+            assert(luma[i] == luma_of(tile_pix[i * 4 + 0], tile_pix[i * 4 + 1], tile_pix[i * 4 + 2]));
+            assert(qual[i] == 180);
+        }
+    }
+    rot_canvas_stats read_st = rot_canvas_statistics(c);
+    assert(read_st.memory_bytes > cold_st.memory_bytes + TILE_BYTES);
+    assert(read_st.memory_bytes < 3U * TILE_BYTES);
+
+    /* Merging from a 0-budget source canvas reads cleanly via read_scratch. */
+    rot_canvas *dst = NULL;
+    assert(rot_canvas_open(&cfg, &dst) == ROT_OK);
+    assert(rot_canvas_merge(dst, c, 0, 0) == ROT_OK);
+    assert(rot_canvas_statistics(dst).tiles == 10);
+    rot_canvas_close(dst);
+
+    /* Re-grow budget to 6 tiles, load 6 tiles, then shrink to 1 tile row (1 tile). */
+    assert(rot_canvas_set_memory_budget(c, 6U * TILE_BYTES) == ROT_OK);
+    for (int32_t tx = 0; tx < 6; ++tx) {
+        rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+        assert(rot_canvas_read(c, bx, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+    }
+    assert(rot_canvas_statistics(c).memory_bytes > 6U * TILE_BYTES);
+
+    assert(rot_canvas_set_memory_budget(c, TILE_BYTES) == ROT_OK);
+    rot_canvas_stats one_st = rot_canvas_statistics(c);
+    assert(one_st.memory_bytes > TILE_BYTES && one_st.memory_bytes < 4U * TILE_BYTES);
+    for (int32_t tx = 0; tx < 10; ++tx) {
+        rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+        assert(rot_canvas_read(c, bx, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+        fill_pattern_frame(tile_pix, ROT_CANVAS_TILE, ROT_CANVAS_TILE, tx * 256, 0, false);
+        assert(read_buf[0] == tile_pix[0] && read_buf[1] == tile_pix[1] && read_buf[2] == tile_pix[2]);
+    }
+
+    free(qual);
+    free(luma);
+    free(read_buf);
+    free(tile_pix);
+    rot_canvas_close(c);
+}
+
+static void test_blend_empty_and_edge_weights(const char *spill_dir) {
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    uint8_t pix[64 * 64 * 4];
+    uint8_t qzero[64] = {0};
+    uint8_t qedge[64];
+    uint8_t qhi[64];
+    memset(qhi, 200, sizeof qhi);
+
+    /* All-zero quality view must not allocate any tiles or expand bounds. */
+    fill_solid_rgb(pix, 64U * 64U, 100, 120, 140);
+    rot_frame fr = {64, 64, 64 * 4U, pix, false};
+    rot_view_quality vzero = {qzero, qhi, NULL};
+    assert(rot_canvas_blend(c, &fr, 0.25, 0.25, &vzero) == ROT_OK);
+    assert(rot_canvas_statistics(c).tiles == 0);
+    assert(!rot_canvas_bounds(c, NULL));
+    rot_canvas_close(c);
+
+    /* Outer-edge clean quality (sq = 3..16) must receive weight >= 2 so it is never treated as fixed. */
+    uint8_t qedge_vals[3] = {3, 8, 16};
+    for (size_t k = 0; k < 3; ++k) {
+        rot_canvas *ec = NULL;
+        assert(rot_canvas_open(&cfg, &ec) == ROT_OK);
+        memset(qedge, qedge_vals[k], sizeof qedge);
+        rot_view_quality vedge = {qedge, qedge, NULL};
+        fill_solid_rgb(pix, 64U * 64U, 40, 180, 90);
+        assert(rot_canvas_blend(ec, &fr, 0.25, 0.25, &vedge) == ROT_OK);
+        rot_box eb = {0};
+        assert(rot_canvas_bounds(ec, &eb));
+        uint32_t ew = (uint32_t)(eb.x1 - eb.x0);
+        uint32_t eh = (uint32_t)(eb.y1 - eb.y0);
+        uint8_t luma[64 * 64];
+        uint8_t qual[64 * 64];
+        assert(rot_canvas_read_luma(ec, eb, luma, qual, ew) == ROT_OK);
+        for (size_t i = 0; i < (size_t)ew * eh; ++i) {
+            assert(qual[i] == 2U);
+        }
+        rot_canvas_close(ec);
+    }
+}
+
+static void test_blend_fixed_and_distrust(const char *spill_dir) {
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    uint8_t pix[64 * 64 * 4];
+    uint8_t qedge[64];
+    uint8_t qhi[64];
+    uint8_t fixed_map[8 * 8] = {0};
+    memset(qedge, 8, sizeof qedge);
+    memset(qhi, 200, sizeof qhi);
+    fixed_map[2 * 8 + 2] = 1; /* cell x=[16..24), y=[16..24) */
+    rot_frame fr = {64, 64, 64 * 4U, pix, false};
+
+    /* Fixed overlay (sq = 1) must not bleed into clean pixels (w >= 2). */
+    fill_solid_rgb(pix, 64U * 64U, 10, 220, 20);
+    rot_view_quality vclean = {qhi, qhi, NULL};
+    assert(rot_canvas_blend(c, &fr, 0.0, 0.0, &vclean) == ROT_OK);
+
+    fill_solid_rgb(pix, 64U * 64U, 250, 10, 10);
+    rot_view_quality vfixed = {qhi, qhi, fixed_map};
+    assert(rot_canvas_blend(c, &fr, 0.0, 0.0, &vfixed) == ROT_OK);
+
+    uint8_t rgba[64 * 64 * 4];
+    uint8_t luma[64 * 64];
+    uint8_t qual[64 * 64];
+    assert(rot_canvas_read(c, (rot_box){0, 0, 64, 64}, rgba, 64 * 4) == ROT_OK);
+    assert(rot_canvas_read_luma(c, (rot_box){0, 0, 64, 64}, luma, qual, 64) == ROT_OK);
+    for (uint32_t y = 2; y < 62; ++y) {
+        for (uint32_t x = 2; x < 62; ++x) {
+            const uint8_t *p = rgba + (y * 64 + x) * 4;
+            bool in_fixed = x >= 16 && x < 24 && y >= 16 && y < 24;
+            if (in_fixed) {
+                assert(p[0] == 10 && p[1] == 220 && p[2] == 20 && p[3] == 255);
+                assert(qual[y * 64 + x] == 13);
+            } else {
+                assert(p[0] == 130 && p[1] == 115 && p[2] == 15 && p[3] == 255);
+                assert(qual[y * 64 + x] == 26);
+            }
+        }
+    }
+
+    /* Fixed cell on unseen pixels writes w = 1, and a clean edge sighting replaces it cleanly. */
+    rot_canvas *fc = NULL;
+    assert(rot_canvas_open(&cfg, &fc) == ROT_OK);
+    fill_solid_rgb(pix, 64U * 64U, 250, 10, 10);
+    assert(rot_canvas_blend(fc, &fr, 0.0, 0.0, &vfixed) == ROT_OK);
+    assert(rot_canvas_read_luma(fc, (rot_box){16, 16, 24, 24}, luma, qual, 8) == ROT_OK);
+    for (size_t i = 0; i < 64; ++i) {
+        assert(qual[i] == 1);
+    }
+
+    rot_view_quality vedge = {qedge, qedge, NULL};
+    fill_solid_rgb(pix, 64U * 64U, 20, 40, 240);
+    assert(rot_canvas_blend(fc, &fr, 0.0, 0.0, &vedge) == ROT_OK);
+    assert(rot_canvas_read(fc, (rot_box){16, 16, 24, 24}, rgba, 8 * 4) == ROT_OK);
+    assert(rot_canvas_read_luma(fc, (rot_box){16, 16, 24, 24}, luma, qual, 8) == ROT_OK);
+    for (size_t i = 0; i < 64; ++i) {
+        assert(rgba[i * 4 + 0] == 20 && rgba[i * 4 + 1] == 40 && rgba[i * 4 + 2] == 240);
+        assert(qual[i] == 2);
+    }
+
+    /* Distrusted pixels (w = 1) are replaced completely by a later blend without ghosting. */
+    assert(rot_canvas_distrust(fc, (rot_box){16, 16, 24, 24}) == ROT_OK);
+    fill_solid_rgb(pix, 64U * 64U, 70, 200, 130);
+    assert(rot_canvas_blend(fc, &fr, 0.0, 0.0, &vclean) == ROT_OK);
+    assert(rot_canvas_read(fc, (rot_box){16, 16, 24, 24}, rgba, 8 * 4) == ROT_OK);
+    for (size_t i = 0; i < 64; ++i) {
+        assert(rgba[i * 4 + 0] == 70 && rgba[i * 4 + 1] == 200 && rgba[i * 4 + 2] == 130);
+    }
+
+    rot_canvas_close(fc);
+    rot_canvas_close(c);
+}
+
+static void test_huge_sparse_distrust(const char *spill_dir) {
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    /* Huge box on an empty canvas returns immediately. */
+    double t0 = now_seconds();
+    assert(rot_canvas_distrust(c, (rot_box){-1000000000, -1000000000, 1000000000, 1000000000}) == ROT_OK);
+
+    uint8_t pix[16 * 16 * 4];
+    uint8_t q[16];
+    memset(q, 200, sizeof q);
+    fill_solid_rgb(pix, 16U * 16U, 90, 150, 210);
+    rot_frame fr = {16, 16, 16 * 4U, pix, false};
+    rot_view_quality vq = {q, q, NULL};
+    assert(rot_canvas_paint(c, &fr, -500000000, -500000000, &vq) == ROT_OK);
+    assert(rot_canvas_paint(c, &fr, 500000000, 500000000, &vq) == ROT_OK);
+
+    /* Disjoint huge box and spanning huge box over sparse bounds both return instantaneously. */
+    assert(rot_canvas_distrust(c, (rot_box){600000000, 600000000, 1000000000, 1000000000}) == ROT_OK);
+    assert(rot_canvas_distrust(c, (rot_box){-1000000000, -1000000000, 1000000000, 1000000000}) == ROT_OK);
+    assert(now_seconds() - t0 < 0.5);
+
+    uint8_t luma[16 * 16];
+    uint8_t qual[16 * 16];
+    assert(rot_canvas_read_luma(c, (rot_box){-500000000, -500000000, -500000000 + 16, -500000000 + 16}, luma, qual,
+                                16) == ROT_OK);
+    for (size_t i = 0; i < 256; ++i) {
+        assert(qual[i] == 1);
+    }
+    assert(rot_canvas_read_luma(c, (rot_box){500000000, 500000000, 500000000 + 16, 500000000 + 16}, luma, qual, 16) ==
+           ROT_OK);
+    for (size_t i = 0; i < 256; ++i) {
+        assert(qual[i] == 1);
+    }
+    rot_canvas_close(c);
+}
+
+static void test_read_scratch_invalidation(const char *spill_dir) {
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    uint8_t *tile_pix = malloc(TILE_BYTES);
+    uint8_t *read_buf = malloc(TILE_BYTES);
+    uint8_t *luma = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    uint8_t *qual = malloc(ROT_CANVAS_TILE * ROT_CANVAS_TILE);
+    uint8_t q[ROT_CANVAS_TILE];
+    assert(tile_pix != NULL && read_buf != NULL && luma != NULL && qual != NULL);
+    memset(q, 100, sizeof q);
+    rot_view_quality vq = {q, q, NULL};
+    rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, tile_pix, false};
+    rot_box b0 = {0, 0, ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+
+    /* Paint 6 tiles so tile 0 spills while tiles 2..5 stay dirty resident. */
+    for (int32_t tx = 0; tx < 6; ++tx) {
+        fill_solid_rgb(tile_pix, (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE, (uint8_t)(20 + tx * 10), 40, 60);
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+
+    /* Populate read_scratch with tile 0, then modify via paint and force tile 0 back to spill. */
+    assert(rot_canvas_read(c, b0, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+    assert(read_buf[0] == 20 && read_buf[1] == 40 && read_buf[2] == 60);
+
+    memset(q, 150, sizeof q);
+    fill_solid_rgb(tile_pix, (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE, 200, 10, 10);
+    assert(rot_canvas_paint(c, &fr, 0, 0, &vq) == ROT_OK);
+    for (int32_t tx = 10; tx < 14; ++tx) {
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_read(c, b0, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+    assert(read_buf[0] == 200 && read_buf[1] == 10 && read_buf[2] == 10);
+
+    /* Populate read_scratch with tile 0, then modify via blend and spill again. */
+    fill_solid_rgb(tile_pix, (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE, 10, 210, 10);
+    assert(rot_canvas_blend(c, &fr, 0.0, 0.0, &vq) == ROT_OK);
+    for (int32_t tx = 14; tx < 18; ++tx) {
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_read(c, b0, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+    assert(read_buf[(10 * ROT_CANVAS_TILE + 10) * 4 + 1] > 10);
+
+    /* Populate read_scratch with tile 0, then distrust and spill again. */
+    assert(rot_canvas_distrust(c, b0) == ROT_OK);
+    for (int32_t tx = 18; tx < 22; ++tx) {
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_read_luma(c, b0, luma, qual, ROT_CANVAS_TILE) == ROT_OK);
+    assert(qual[10 * ROT_CANVAS_TILE + 10] == 1);
+
+    /* Populate read_scratch with tile 0, then merge a higher-quality canvas and spill again. */
+    rot_canvas *src = NULL;
+    assert(rot_canvas_open(&cfg, &src) == ROT_OK);
+    memset(q, 240, sizeof q);
+    fill_solid_rgb(tile_pix, (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE, 30, 50, 230);
+    assert(rot_canvas_paint(src, &fr, 0, 0, &vq) == ROT_OK);
+    assert(rot_canvas_merge(c, src, 0, 0) == ROT_OK);
+    for (int32_t tx = 22; tx < 26; ++tx) {
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_read(c, b0, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK);
+    assert(read_buf[0] == 30 && read_buf[1] == 50 && read_buf[2] == 230);
+
+    rot_canvas_close(src);
+    free(qual);
+    free(luma);
+    free(read_buf);
+    free(tile_pix);
+    rot_canvas_close(c);
+}
+
+static void test_memory_accounting_and_clean_lru(const char *spill_dir) {
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = spill_dir};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    assert(rot_canvas_statistics(c).memory_bytes == 0);
+
+    uint8_t *tile_pix = malloc(TILE_BYTES);
+    uint8_t *read_buf = malloc(TILE_BYTES);
+    uint8_t q[ROT_CANVAS_TILE];
+    assert(tile_pix != NULL && read_buf != NULL);
+    memset(q, 100, sizeof q);
+    rot_view_quality vq = {q, q, NULL};
+    rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, tile_pix, false};
+
+    for (int32_t tx = 0; tx < 6; ++tx) {
+        fill_pattern_frame(tile_pix, ROT_CANVAS_TILE, ROT_CANVAS_TILE, tx * 256, 0, false);
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_set_memory_budget(c, 0) == ROT_OK);
+    rot_canvas_stats meta_only = rot_canvas_statistics(c);
+    assert(meta_only.memory_bytes > 0 && meta_only.memory_bytes < TILE_BYTES);
+
+    /* Arrange LRU with dirty tail (0) behind a clean resident tile (1), then paint a new tile. */
+    assert(rot_canvas_set_memory_budget(c, 4U * TILE_BYTES) == ROT_OK);
+    memset(q, 150, sizeof q);
+    fill_xorshift_bytes(tile_pix, TILE_BYTES, 99U);
+    assert(rot_canvas_paint(c, &fr, 0, 0, &vq) == ROT_OK); /* tile 0 dirty at LRU tail */
+    rot_box b1 = {ROT_CANVAS_TILE, 0, 2 * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
+    assert(rot_canvas_read(c, b1, read_buf, ROT_CANVAS_TILE * 4U) == ROT_OK); /* tile 1 clean */
+    assert(rot_canvas_paint(c, &fr, 2 * ROT_CANVAS_TILE, 0, &vq) == ROT_OK); /* tile 2 dirty */
+    assert(rot_canvas_paint(c, &fr, 3 * ROT_CANVAS_TILE, 0, &vq) == ROT_OK); /* tile 3 dirty */
+
+    uint64_t spilled_before = rot_canvas_statistics(c).spilled_bytes;
+    assert(rot_canvas_paint(c, &fr, 6 * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    /* Clean tile 1 must be evicted before dirty LRU tail tile 0, so no new spill write occurs. */
+    assert(rot_canvas_statistics(c).spilled_bytes == spilled_before);
+
+    free(read_buf);
+    free(tile_pix);
+    rot_canvas_close(c);
+}
+
+static void test_relative_xdg_cache_home(const char *root_dir) {
+    const char *old_xdg = getenv("XDG_CACHE_HOME");
+    const char *old_home = getenv("HOME");
+    char *saved_xdg = old_xdg != NULL ? strdup(old_xdg) : NULL;
+    char *saved_home = old_home != NULL ? strdup(old_home) : NULL;
+
+    assert(setenv("XDG_CACHE_HOME", "relative-xdg-cache-should-be-ignored", 1) == 0);
+    assert(setenv("HOME", root_dir, 1) == 0);
+
+    rot_canvas_config cfg = {.memory_bytes = 4U * TILE_BYTES, .spill_dir = NULL};
+    rot_canvas *c = NULL;
+    assert(rot_canvas_open(&cfg, &c) == ROT_OK);
+
+    uint8_t *tile_pix = malloc(TILE_BYTES);
+    uint8_t q[ROT_CANVAS_TILE];
+    assert(tile_pix != NULL);
+    memset(q, 100, sizeof q);
+    rot_view_quality vq = {q, q, NULL};
+    rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, tile_pix, false};
+    fill_solid_rgb(tile_pix, (size_t)ROT_CANVAS_TILE * ROT_CANVAS_TILE, 50, 60, 70);
+    for (int32_t tx = 0; tx < 6; ++tx) {
+        assert(rot_canvas_paint(c, &fr, tx * ROT_CANVAS_TILE, 0, &vq) == ROT_OK);
+    }
+    assert(rot_canvas_statistics(c).spilled_bytes > 0);
+    rot_canvas_close(c);
+    free(tile_pix);
+
+    struct stat st;
+    assert(stat("relative-xdg-cache-should-be-ignored", &st) != 0);
+
+    char cache_rot[600];
+    char cache_dir[600];
+    assert(snprintf(cache_rot, sizeof cache_rot, "%s/.cache/rotulus", root_dir) > 0);
+    assert(snprintf(cache_dir, sizeof cache_dir, "%s/.cache", root_dir) > 0);
+    assert(stat(cache_rot, &st) == 0 && S_ISDIR(st.st_mode));
+    rmdir(cache_rot);
+    rmdir(cache_dir);
+
+    if (saved_xdg != NULL) {
+        assert(setenv("XDG_CACHE_HOME", saved_xdg, 1) == 0);
+        free(saved_xdg);
+    } else {
+        assert(unsetenv("XDG_CACHE_HOME") == 0);
+    }
+    if (saved_home != NULL) {
+        assert(setenv("HOME", saved_home, 1) == 0);
+        free(saved_home);
+    }
 }
 
 static void bench_view_size(const char *spill_dir, uint32_t vw, uint32_t vh) {
@@ -1047,6 +1456,13 @@ int main(int argc, char **argv) {
     test_unwritable_spill_dir(root);
     test_spill_slot_reuse(root);
     test_invalid_args(root);
+    test_set_memory_budget(root);
+    test_blend_empty_and_edge_weights(root);
+    test_blend_fixed_and_distrust(root);
+    test_huge_sparse_distrust(root);
+    test_read_scratch_invalidation(root);
+    test_memory_accounting_and_clean_lru(root);
+    test_relative_xdg_cache_home(root);
 
     rmdir(root);
     printf("test_canvas: all tests passed\n");
