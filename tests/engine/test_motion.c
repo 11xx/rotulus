@@ -884,6 +884,45 @@ static void test_large_sizes_and_timings(void) {
     }
 }
 
+static void test_target_cache_in_place_mutation(void) {
+    uint32_t w = 320;
+    uint32_t h = 360;
+    rot_plane doc = make_text_canvas(w + 64u, h + 200u, 871);
+    rot_plane a = crop_fractional(&doc, 8.0, 20.0, w, h);
+    rot_plane b = crop_fractional(&doc, 12.0, 68.0, w, h);
+    rot_plane b_next = crop_fractional(&doc, 16.0, 124.0, w, h);
+    free(doc.luma);
+
+    uint8_t *mut_mask = calloc((size_t)w * h, 1);
+    assert(mut_mask != NULL);
+    rot_motion_work *work = NULL;
+    assert(rot_motion_open(w, h, &work) == ROT_OK);
+
+    rot_motion_prepare_target(work, &b, mut_mask);
+    rot_motion m1 = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &b, mut_mask, NULL, &m1) == ROT_OK);
+    assert(hypot(m1.x - 4.0, m1.y - 48.0) < 0.25);
+
+    /* Mutating b.luma in place must miss the cached spectrum and return the new shift. */
+    memcpy(b.luma, b_next.luma, (size_t)w * h);
+    rot_motion m2 = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &b, mut_mask, NULL, &m2) == ROT_OK);
+    assert(hypot(m2.x - 8.0, m2.y - 104.0) < 0.25);
+    assert(!work->target_active);
+
+    /* Mutating b_mask in place after prepare must invalidate the empty-mask cache hit. */
+    rot_motion_prepare_target(work, &b, mut_mask);
+    memset(mut_mask, 1, (size_t)w * h);
+    rot_motion m3 = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &b, mut_mask, NULL, &m3) == ROT_ERR_EMPTY);
+
+    free(mut_mask);
+    free(a.luma);
+    free(b.luma);
+    free(b_next.luma);
+    rot_motion_close(work);
+}
+
 int main(void) {
     test_api_boundaries();
     test_shifts_and_compression();
@@ -894,6 +933,7 @@ int main(void) {
     test_refine_and_tiny_grid();
     test_low_texture_flicker_and_aspect_bounds();
     test_target_cache_and_2560_masks();
+    test_target_cache_in_place_mutation();
     test_large_sizes_and_timings();
     printf("test_motion: all assertions passed\n");
     return 0;

@@ -126,10 +126,11 @@ struct rot_motion_work {
     bool target_has_detail;
     bool target_spec_ready;
     bool target_coarse_ready;
-    const rot_plane *target_b;
-    const uint8_t *target_b_luma;
-    const uint8_t *target_b_mask_arg;
-    const uint8_t *target_b_mask_eff;
+    bool target_mask_empty;
+    uint64_t target_luma_h0;
+    uint64_t target_luma_h1;
+    uint64_t target_mask_h0;
+    uint64_t target_mask_h1;
 };
 
 static inline bool rot_motion_block24_mask_clear(const uint8_t *mask, uint32_t stride, uint32_t x, uint32_t y) {

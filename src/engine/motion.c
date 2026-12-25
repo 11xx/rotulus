@@ -11,6 +11,48 @@
 
 static const double ROT_HINT_ACCEPT_THR = 0.55;
 
+static inline uint64_t fp_mix64(uint64_t x) {
+    x ^= x >> 30u;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27u;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31u);
+}
+
+ROT_MOTION_HOT static bool fingerprint_bytes(const uint8_t *buf, size_t len, uint64_t *out_h0, uint64_t *out_h1) {
+    uint64_t a0 = UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)len;
+    uint64_t a1 = UINT64_C(0xd1b54a32d192ed03) ^ ((uint64_t)len << 1u);
+    uint64_t a2 = UINT64_C(0x94d049bb133111eb);
+    uint64_t a3 = UINT64_C(0xbf58476d1ce4e5b9);
+    uint64_t nz = 0u;
+    size_t i = 0;
+    while (i + 32u <= len) {
+        uint64_t v0 = 0;
+        uint64_t v1 = 0;
+        uint64_t v2 = 0;
+        uint64_t v3 = 0;
+        memcpy(&v0, buf + i, sizeof v0);
+        memcpy(&v1, buf + i + 8u, sizeof v1);
+        memcpy(&v2, buf + i + 16u, sizeof v2);
+        memcpy(&v3, buf + i + 24u, sizeof v3);
+        nz |= v0 | v1 | v2 | v3;
+        a0 = (a0 ^ v0) * UINT64_C(0x100000001b3);
+        a1 = (a1 ^ v1) * UINT64_C(0x100000001b3);
+        a2 = (a2 ^ v2) * UINT64_C(0x100000001b3);
+        a3 = (a3 ^ v3) * UINT64_C(0x100000001b3);
+        i += 32u;
+    }
+    while (i < len) {
+        uint64_t v = buf[i];
+        nz |= v;
+        a0 = (a0 ^ v) * UINT64_C(0x100000001b3);
+        i++;
+    }
+    *out_h0 = fp_mix64(a0 ^ fp_mix64(a2));
+    *out_h1 = fp_mix64(a1 ^ fp_mix64(a3));
+    return nz == 0u;
+}
+
 ROT_MOTION_HOT static bool mask_is_empty(const uint8_t *mask, size_t len) {
     if (mask == NULL) {
         return true;
@@ -157,7 +199,8 @@ ROT_MOTION_HOT static void downsample_nomask(const uint8_t *restrict src, uint32
                     s += row[dx];
                 }
             }
-            out[x] = is_pow2 ? (uint8_t)((s + half) >> shift) : (uint8_t)((s + half) / area);
+            uint32_t avg = is_pow2 ? ((s + half) >> shift) : ((s + half) / area);
+            out[x] = (uint8_t)avg;
         }
     }
 }
@@ -814,10 +857,11 @@ void rot_motion_clear_target(rot_motion_work *work) {
     work->target_has_detail = false;
     work->target_spec_ready = false;
     work->target_coarse_ready = false;
-    work->target_b = NULL;
-    work->target_b_luma = NULL;
-    work->target_b_mask_arg = NULL;
-    work->target_b_mask_eff = NULL;
+    work->target_mask_empty = true;
+    work->target_luma_h0 = 0u;
+    work->target_luma_h1 = 0u;
+    work->target_mask_h0 = 0u;
+    work->target_mask_h1 = 0u;
 }
 
 void rot_motion_prepare_target(rot_motion_work *work, const rot_plane *b, const uint8_t *b_mask) {
@@ -829,14 +873,16 @@ void rot_motion_prepare_target(rot_motion_work *work, const rot_plane *b, const 
         return;
     }
     size_t plane_n = (size_t)work->width * work->height;
-    const uint8_t *eff_mask = (b_mask != NULL && !mask_is_empty(b_mask, plane_n)) ? b_mask : NULL;
+    (void)fingerprint_bytes(b->luma, plane_n, &work->target_luma_h0, &work->target_luma_h1);
+    bool m_empty = true;
+    if (b_mask != NULL) {
+        m_empty = fingerprint_bytes(b_mask, plane_n, &work->target_mask_h0, &work->target_mask_h1);
+    }
+    work->target_mask_empty = m_empty;
+    const uint8_t *eff_mask = m_empty ? NULL : b_mask;
     bool detail = view_has_detail(b, eff_mask);
     work->target_active = true;
     work->target_has_detail = detail;
-    work->target_b = b;
-    work->target_b_luma = b->luma;
-    work->target_b_mask_arg = b_mask;
-    work->target_b_mask_eff = eff_mask;
     if (!detail) {
         return;
     }
@@ -844,6 +890,36 @@ void rot_motion_prepare_target(rot_motion_work *work, const rot_plane *b, const 
     rot_motion_fft_plane(work, &work->fft_full, work->red_b, eff_mask != NULL ? work->rmask_b : NULL, work->rw,
                          work->rh, work->spec_b_re, work->spec_b_im);
     work->target_spec_ready = true;
+}
+
+static bool probe_cached_target(const rot_motion_work *work, const rot_plane *b, const uint8_t **b_mask_io,
+                                size_t plane_n) {
+    const uint8_t *b_mask = *b_mask_io;
+    if (!work->target_active) {
+        if (b_mask != NULL && mask_is_empty(b_mask, plane_n)) {
+            *b_mask_io = NULL;
+        }
+        return false;
+    }
+    uint64_t lh0 = 0u;
+    uint64_t lh1 = 0u;
+    (void)fingerprint_bytes(b->luma, plane_n, &lh0, &lh1);
+    bool luma_match = lh0 == work->target_luma_h0 && lh1 == work->target_luma_h1;
+    bool mask_match = false;
+    if (b_mask == NULL) {
+        mask_match = work->target_mask_empty;
+    } else {
+        uint64_t mh0 = 0u;
+        uint64_t mh1 = 0u;
+        bool m_empty = fingerprint_bytes(b_mask, plane_n, &mh0, &mh1);
+        if (m_empty) {
+            *b_mask_io = NULL;
+            mask_match = work->target_mask_empty;
+        } else {
+            mask_match = !work->target_mask_empty && mh0 == work->target_mask_h0 && mh1 == work->target_mask_h1;
+        }
+    }
+    return luma_match && mask_match;
 }
 
 rot_status rot_motion_estimate(rot_motion_work *work, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
@@ -864,13 +940,7 @@ rot_status rot_motion_estimate(rot_motion_work *work, const rot_plane *a, const 
         a_mask = NULL;
     }
 
-    bool target_hit = work->target_active && work->target_b == b && work->target_b_luma == b->luma &&
-                      work->target_b_mask_arg == b_mask;
-    if (target_hit) {
-        b_mask = work->target_b_mask_eff;
-    } else if (b_mask != NULL && mask_is_empty(b_mask, plane_n)) {
-        b_mask = NULL;
-    }
+    bool target_hit = probe_cached_target(work, b, &b_mask, plane_n);
 
     if (!view_has_detail(a, a_mask)) {
         return ROT_ERR_EMPTY;
