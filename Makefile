@@ -18,11 +18,17 @@ PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
+WL_PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
+ifeq ($(WL_PROTO_DIR),)
+WL_PROTO_DIR := /usr/share/wayland-protocols
+endif
+
 PROTO_XML_EXT_TOP = /usr/share/wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
 PROTO_XML_EXT_SRC = /usr/share/wayland-protocols/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
 PROTO_XML_EXT_COPY = /usr/share/wayland-protocols/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml
 PROTO_XML_XDG_OUT = /usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml
 PROTO_XML_WLR_SC = proto/wlr-screencopy-unstable-v1.xml
+PROTO_XML_COLOR_MGMT = $(WL_PROTO_DIR)/staging/color-management/color-management-v1.xml
 PROTO_XML_XDG_SHELL = /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 PROTO_XML_VIEWPORTER = /usr/share/wayland-protocols/stable/viewporter/viewporter.xml
 PROTO_XML_FRAC_SCALE = /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
@@ -33,14 +39,16 @@ PROTO_HDRS = \
 	build/proto/ext-image-capture-source-v1-client-protocol.h \
 	build/proto/ext-image-copy-capture-v1-client-protocol.h \
 	build/proto/xdg-output-unstable-v1-client-protocol.h \
-	build/proto/wlr-screencopy-unstable-v1-client-protocol.h
+	build/proto/wlr-screencopy-unstable-v1-client-protocol.h \
+	build/proto/color-management-v1-client-protocol.h
 
 PROTO_OBJS = \
 	build/proto/ext-foreign-toplevel-list-v1.o \
 	build/proto/ext-image-capture-source-v1.o \
 	build/proto/ext-image-copy-capture-v1.o \
 	build/proto/xdg-output-unstable-v1.o \
-	build/proto/wlr-screencopy-unstable-v1.o
+	build/proto/wlr-screencopy-unstable-v1.o \
+	build/proto/color-management-v1.o
 
 ENGINE_SRCS := $(wildcard src/engine/*.c)
 ENGINE_HDRS := $(wildcard src/engine/*.h)
@@ -57,13 +65,13 @@ SCENES_PAGE_SRCS := $(ENGINE_SRCS)
 SCENES_LIBS := $(ENGINE_LIBS)
 SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
-LIB_SRCS = $(ENGINE_SRCS) src/image.c src/wayland_capture.c src/screen_stream.c
+LIB_SRCS = $(ENGINE_SRCS) src/image.c src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c
 LIB_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_SRCS))
 
 CLI_UNIT_SRCS = src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
 CLI_SRCS = $(CLI_UNIT_SRCS) src/overlay.c src/cli_capture.c src/main.c
-CLI_HDRS = src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/wayland_capture.h \
-	src/cli_signals.h src/cli_opts.h src/cli_output.h src/cli_unmark.h src/cli_capture.h
+CLI_HDRS = src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
+	src/wayland_capture.h src/cli_signals.h src/cli_opts.h src/cli_output.h src/cli_unmark.h src/cli_capture.h
 
 PUBLIC_HDRS := $(wildcard include/rotulus/*.h)
 
@@ -96,7 +104,7 @@ scenes: build/scenes/runner
 scenes-random: build/scenes/runner
 	./build/scenes/runner --random 0 --seconds 30 --seed 1
 
-.PHONY: engine-test stream-test scenes scenes-random e2e all check core-test sanitized corpus install clean
+.PHONY: engine-test fmt-test stream-test scenes scenes-random e2e all check core-test sanitized corpus install clean
 
 all: build/rotulus build/librotulus.a
 
@@ -136,6 +144,13 @@ build/proto/wlr-screencopy-unstable-v1-client-protocol.h: $(PROTO_XML_WLR_SC) | 
 build/proto/wlr-screencopy-unstable-v1.c: $(PROTO_XML_WLR_SC) | build/proto
 	wayland-scanner private-code $< $@
 build/proto/wlr-screencopy-unstable-v1.o: build/proto/wlr-screencopy-unstable-v1.c build/proto/wlr-screencopy-unstable-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/color-management-v1-client-protocol.h: $(PROTO_XML_COLOR_MGMT) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/color-management-v1.c: $(PROTO_XML_COLOR_MGMT) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/color-management-v1.o: build/proto/color-management-v1.c build/proto/color-management-v1-client-protocol.h
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
 build/proto/xdg-shell-client-protocol.h: $(PROTO_XML_XDG_SHELL) | build/proto
@@ -187,8 +202,16 @@ build/stream:
 build/stream/pattern_client: $(STREAM_CLIENT_HDRS) $(STREAM_CLIENT_OBJS) tests/stream/pattern_client.c tests/stream/pattern.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) tests/stream/pattern_client.c $(STREAM_CLIENT_OBJS) -o $@ $(PKG_WL_LIBS) -lm
 
-build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/screen_stream.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
-	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/screen_stream.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
+build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overlay_geom.h tests/stream/test_fmt.c include/rotulus/rotulus.h | build/stream
+	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@ -lm
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
+
+fmt-test: build/stream/test_fmt
+	./build/stream/test_fmt
+	./build/stream/test_fmt.asan
+
+build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h src/screen_stream_fmt.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
 
 stream-test: build/stream/pattern_client build/stream/test_stream
 	$(NESTED_HYPRLAND) tests/stream/run.sh build/stream /tmp/out/pattern_client /tmp/out/test_stream
@@ -227,7 +250,7 @@ sanitized: build/test_rotulus_asan build/rotulus
 corpus: build/corpus_runner
 	./build/corpus_runner
 
-check: build/rotulus build/librotulus.a core-test sanitized corpus
+check: build/rotulus build/librotulus.a fmt-test core-test sanitized corpus
 
 install: build/rotulus build/librotulus.a
 	mkdir -p $(PREFIX)/bin $(PREFIX)/lib $(PREFIX)/lib/pkgconfig $(PREFIX)/include/rotulus

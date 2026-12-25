@@ -3,12 +3,319 @@
 #include "wayland_capture.h"
 #include "wayland_capture_internal.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "screen_stream.h"
+
+static void commit_output_state(rot_wl_output *info) {
+    if (!info->pend_dirty) {
+        return;
+    }
+    bool changed = info->logical_x != info->pend_logical_x || info->logical_y != info->pend_logical_y ||
+                   info->logical_w != info->pend_logical_w || info->logical_h != info->pend_logical_h ||
+                   info->phys_w != info->pend_phys_w || info->phys_h != info->pend_phys_h ||
+                   info->transform != info->pend_transform || info->int_scale != info->pend_int_scale ||
+                   info->has_logical != info->pend_has_logical;
+    info->logical_x = info->pend_logical_x;
+    info->logical_y = info->pend_logical_y;
+    info->logical_w = info->pend_logical_w;
+    info->logical_h = info->pend_logical_h;
+    info->phys_w = info->pend_phys_w;
+    info->phys_h = info->pend_phys_h;
+    info->transform = info->pend_transform;
+    info->int_scale = info->pend_int_scale;
+    info->has_logical = info->pend_has_logical;
+    info->pend_dirty = false;
+    if (changed) {
+        info->gen += 1U;
+    }
+}
+
+static void destroy_output_color_query(rot_wl_output *info) {
+    if (info->color_info_obj != NULL) {
+        wp_image_description_info_v1_destroy(info->color_info_obj);
+        info->color_info_obj = NULL;
+    }
+    if (info->color_desc_obj != NULL) {
+        wp_image_description_v1_destroy(info->color_desc_obj);
+        info->color_desc_obj = NULL;
+    }
+}
+
+static void destroy_output_resources(rot_wl_output *o) {
+    destroy_output_color_query(o);
+    if (o->color_output != NULL) {
+        wp_color_management_output_v1_destroy(o->color_output);
+        o->color_output = NULL;
+    }
+    if (o->xdg_output != NULL) {
+        zxdg_output_v1_destroy(o->xdg_output);
+        o->xdg_output = NULL;
+    }
+    if (o->output != NULL) {
+        if (o->output_version >= 3U) {
+            wl_output_release(o->output);
+        } else {
+            wl_output_destroy(o->output);
+        }
+        o->output = NULL;
+    }
+}
+
+static void color_info_done(void *data, struct wp_image_description_info_v1 *obj) {
+    rot_wl_output *info = data;
+    if (info->color_info_obj == obj) {
+        info->color_info_obj = NULL;
+    }
+    wp_image_description_info_v1_destroy(obj);
+    if (info->color.tf != info->pend_color.tf || info->color.primaries != info->pend_color.primaries) {
+        info->color = info->pend_color;
+        info->gen += 1U;
+    }
+}
+
+static void color_info_icc_file(void *data, struct wp_image_description_info_v1 *obj, int32_t icc, uint32_t size) {
+    (void)data;
+    (void)obj;
+    (void)size;
+    if (icc >= 0) {
+        close(icc);
+    }
+}
+
+static void color_info_primaries(void *data, struct wp_image_description_info_v1 *obj, int32_t rx, int32_t ry,
+                                 int32_t gx, int32_t gy, int32_t bx, int32_t by, int32_t wx, int32_t wy) {
+    (void)data;
+    (void)obj;
+    (void)rx;
+    (void)ry;
+    (void)gx;
+    (void)gy;
+    (void)bx;
+    (void)by;
+    (void)wx;
+    (void)wy;
+}
+
+static void color_info_primaries_named(void *data, struct wp_image_description_info_v1 *obj, uint32_t primaries) {
+    (void)obj;
+    rot_wl_output *info = data;
+    if (primaries == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020) {
+        info->pend_color.primaries = ROT_COLOR_PRIM_BT2020;
+    } else {
+        info->pend_color.primaries = ROT_COLOR_PRIM_BT709;
+    }
+}
+
+static void color_info_tf_power(void *data, struct wp_image_description_info_v1 *obj, uint32_t eexp) {
+    (void)data;
+    (void)obj;
+    (void)eexp;
+}
+
+static void color_info_tf_named(void *data, struct wp_image_description_info_v1 *obj, uint32_t tf) {
+    (void)obj;
+    rot_wl_output *info = data;
+    switch (tf) {
+    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ:
+        info->pend_color.tf = ROT_COLOR_TF_PQ;
+        break;
+    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG:
+        info->pend_color.tf = ROT_COLOR_TF_HLG;
+        break;
+    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR:
+        info->pend_color.tf = ROT_COLOR_TF_LINEAR;
+        break;
+    default:
+        info->pend_color.tf = ROT_COLOR_TF_SRGB;
+        break;
+    }
+}
+
+static void color_info_luminances(void *data, struct wp_image_description_info_v1 *obj, uint32_t min_lum,
+                                  uint32_t max_lum, uint32_t ref_lum) {
+    (void)data;
+    (void)obj;
+    (void)min_lum;
+    (void)max_lum;
+    (void)ref_lum;
+}
+
+static void color_info_target_primaries(void *data, struct wp_image_description_info_v1 *obj, int32_t rx, int32_t ry,
+                                        int32_t gx, int32_t gy, int32_t bx, int32_t by, int32_t wx, int32_t wy) {
+    (void)data;
+    (void)obj;
+    (void)rx;
+    (void)ry;
+    (void)gx;
+    (void)gy;
+    (void)bx;
+    (void)by;
+    (void)wx;
+    (void)wy;
+}
+
+static void color_info_target_lum(void *data, struct wp_image_description_info_v1 *obj, uint32_t min_lum,
+                                  uint32_t max_lum) {
+    (void)data;
+    (void)obj;
+    (void)min_lum;
+    (void)max_lum;
+}
+
+static void color_info_target_cll(void *data, struct wp_image_description_info_v1 *obj, uint32_t max_cll) {
+    (void)data;
+    (void)obj;
+    (void)max_cll;
+}
+
+static void color_info_target_fall(void *data, struct wp_image_description_info_v1 *obj, uint32_t max_fall) {
+    (void)data;
+    (void)obj;
+    (void)max_fall;
+}
+
+static const struct wp_image_description_info_v1_listener color_info_listener = {
+    .done = color_info_done,
+    .icc_file = color_info_icc_file,
+    .primaries = color_info_primaries,
+    .primaries_named = color_info_primaries_named,
+    .tf_power = color_info_tf_power,
+    .tf_named = color_info_tf_named,
+    .luminances = color_info_luminances,
+    .target_primaries = color_info_target_primaries,
+    .target_luminance = color_info_target_lum,
+    .target_max_cll = color_info_target_cll,
+    .target_max_fall = color_info_target_fall,
+};
+
+static void color_desc_handle_ready(rot_wl_output *info, struct wp_image_description_v1 *desc) {
+    if (info->color_desc_obj == desc) {
+        info->color_desc_obj = NULL;
+    }
+    if (info->color_info_obj != NULL) {
+        wp_image_description_info_v1_destroy(info->color_info_obj);
+        info->color_info_obj = NULL;
+    }
+    struct wp_image_description_info_v1 *cinfo = wp_image_description_v1_get_information(desc);
+    wp_image_description_v1_destroy(desc);
+    if (cinfo != NULL) {
+        info->color_info_obj = cinfo;
+        wp_image_description_info_v1_add_listener(cinfo, &color_info_listener, info);
+    }
+}
+
+static void color_desc_failed(void *data, struct wp_image_description_v1 *desc, uint32_t cause, const char *msg) {
+    (void)cause;
+    (void)msg;
+    rot_wl_output *info = data;
+    if (info->color_desc_obj == desc) {
+        info->color_desc_obj = NULL;
+    }
+    wp_image_description_v1_destroy(desc);
+    rot_color_desc sdr = {.tf = ROT_COLOR_TF_SRGB, .primaries = ROT_COLOR_PRIM_BT709};
+    if (info->color.tf != sdr.tf || info->color.primaries != sdr.primaries) {
+        info->color = sdr;
+        info->gen += 1U;
+    }
+}
+
+static void color_desc_ready(void *data, struct wp_image_description_v1 *desc, uint32_t identity) {
+    (void)identity;
+    color_desc_handle_ready(data, desc);
+}
+
+static void color_desc_ready2(void *data, struct wp_image_description_v1 *desc, uint32_t id_hi, uint32_t id_lo) {
+    (void)id_hi;
+    (void)id_lo;
+    color_desc_handle_ready(data, desc);
+}
+
+static const struct wp_image_description_v1_listener color_desc_listener = {
+    .failed = color_desc_failed,
+    .ready = color_desc_ready,
+    .ready2 = color_desc_ready2,
+};
+
+static void query_output_color(rot_wl_output *info) {
+    if (info->color_output == NULL) {
+        return;
+    }
+    destroy_output_color_query(info);
+    info->pend_color = (rot_color_desc){
+        .tf = ROT_COLOR_TF_SRGB,
+        .primaries = ROT_COLOR_PRIM_BT709,
+    };
+    struct wp_image_description_v1 *desc = wp_color_management_output_v1_get_image_description(info->color_output);
+    if (desc == NULL) {
+        return;
+    }
+    info->color_desc_obj = desc;
+    wp_image_description_v1_add_listener(desc, &color_desc_listener, info);
+}
+
+static void color_out_changed(void *data, struct wp_color_management_output_v1 *co) {
+    (void)co;
+    query_output_color(data);
+}
+
+static const struct wp_color_management_output_v1_listener color_out_listener = {
+    .image_description_changed = color_out_changed,
+};
+
+static void color_mgr_intent(void *data, struct wp_color_manager_v1 *mgr, uint32_t intent) {
+    (void)data;
+    (void)mgr;
+    (void)intent;
+}
+
+static void color_mgr_feature(void *data, struct wp_color_manager_v1 *mgr, uint32_t feature) {
+    (void)data;
+    (void)mgr;
+    (void)feature;
+}
+
+static void color_mgr_tf(void *data, struct wp_color_manager_v1 *mgr, uint32_t tf) {
+    (void)data;
+    (void)mgr;
+    (void)tf;
+}
+
+static void color_mgr_primaries(void *data, struct wp_color_manager_v1 *mgr, uint32_t primaries) {
+    (void)data;
+    (void)mgr;
+    (void)primaries;
+}
+
+static void color_mgr_done(void *data, struct wp_color_manager_v1 *mgr) {
+    (void)data;
+    (void)mgr;
+}
+
+static const struct wp_color_manager_v1_listener color_mgr_listener = {
+    .supported_intent = color_mgr_intent,
+    .supported_feature = color_mgr_feature,
+    .supported_tf_named = color_mgr_tf,
+    .supported_primaries_named = color_mgr_primaries,
+    .done = color_mgr_done,
+};
+
+static void attach_output_color(rot_wl_capture *cap, rot_wl_output *info) {
+    if (cap->color_mgr == NULL || info->output == NULL || info->color_output != NULL) {
+        return;
+    }
+    info->color_output = wp_color_manager_v1_get_output(cap->color_mgr, info->output);
+    if (info->color_output != NULL) {
+        wp_color_management_output_v1_add_listener(info->color_output, &color_out_listener, info);
+        query_output_color(info);
+    }
+}
 
 static void out_geometry(void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw, int32_t ph,
                          int32_t subpixel, const char *make, const char *model, int32_t transform) {
@@ -19,18 +326,17 @@ static void out_geometry(void *data, struct wl_output *output, int32_t x, int32_
     (void)make;
     (void)model;
     rot_wl_output *info = data;
-    bool changed = false;
-    if (!info->has_logical && (info->logical_x != x || info->logical_y != y)) {
-        info->logical_x = x;
-        info->logical_y = y;
-        changed = true;
+    if (!info->pend_has_logical) {
+        info->pend_logical_x = x;
+        info->pend_logical_y = y;
+        info->pend_dirty = true;
     }
-    if (info->transform != transform) {
-        info->transform = transform;
-        changed = true;
+    if (info->pend_transform != transform) {
+        info->pend_transform = transform;
+        info->pend_dirty = true;
     }
-    if (changed) {
-        info->gen += 1U;
+    if (info->output_version < 2U) {
+        commit_output_state(info);
     }
 }
 
@@ -38,25 +344,28 @@ static void out_mode(void *data, struct wl_output *output, uint32_t flags, int32
     (void)output;
     (void)refresh;
     rot_wl_output *info = data;
-    if ((flags & WL_OUTPUT_MODE_CURRENT) != 0U && (info->phys_w != w || info->phys_h != h)) {
-        info->phys_w = w;
-        info->phys_h = h;
-        info->gen += 1U;
+    if ((flags & WL_OUTPUT_MODE_CURRENT) != 0U) {
+        info->pend_phys_w = w;
+        info->pend_phys_h = h;
+        info->pend_dirty = true;
+        if (info->output_version < 2U) {
+            commit_output_state(info);
+        }
     }
 }
 
 static void out_done(void *data, struct wl_output *output) {
-    (void)data;
     (void)output;
+    commit_output_state(data);
 }
 
 static void out_scale(void *data, struct wl_output *output, int32_t factor) {
     (void)output;
     rot_wl_output *info = data;
-    int32_t s = factor > 0 ? factor : 1;
-    if (info->int_scale != s) {
-        info->int_scale = s;
-        info->gen += 1U;
+    info->pend_int_scale = factor > 0 ? factor : 1;
+    info->pend_dirty = true;
+    if (info->output_version < 2U) {
+        commit_output_state(info);
     }
 }
 
@@ -64,7 +373,10 @@ static void out_name(void *data, struct wl_output *output, const char *name) {
     (void)output;
     rot_wl_output *info = data;
     if (name != NULL) {
-        snprintf(info->name, sizeof info->name, "%s", name);
+        int n = snprintf(info->name, sizeof info->name, "%s", name);
+        if (n < 0) {
+            info->name[0] = '\0';
+        }
     }
 }
 
@@ -86,35 +398,37 @@ static const struct wl_output_listener output_listener = {
 static void xdg_out_pos(void *data, struct zxdg_output_v1 *xdg, int32_t x, int32_t y) {
     (void)xdg;
     rot_wl_output *info = data;
-    if (!info->has_logical || info->logical_x != x || info->logical_y != y) {
-        info->logical_x = x;
-        info->logical_y = y;
-        info->has_logical = true;
-        info->gen += 1U;
-    }
+    info->pend_logical_x = x;
+    info->pend_logical_y = y;
+    info->pend_has_logical = true;
+    info->pend_dirty = true;
 }
 
 static void xdg_out_size(void *data, struct zxdg_output_v1 *xdg, int32_t w, int32_t h) {
     (void)xdg;
     rot_wl_output *info = data;
-    if (!info->has_logical || info->logical_w != w || info->logical_h != h) {
-        info->logical_w = w;
-        info->logical_h = h;
-        info->has_logical = true;
-        info->gen += 1U;
-    }
+    info->pend_logical_w = w;
+    info->pend_logical_h = h;
+    info->pend_has_logical = true;
+    info->pend_dirty = true;
 }
 
 static void xdg_out_done(void *data, struct zxdg_output_v1 *xdg) {
-    (void)data;
     (void)xdg;
+    rot_wl_output *info = data;
+    if (info->xdg_version < 3U || info->output_version < 2U) {
+        commit_output_state(info);
+    }
 }
 
 static void xdg_out_name(void *data, struct zxdg_output_v1 *xdg, const char *name) {
     (void)xdg;
     rot_wl_output *info = data;
     if (name != NULL && info->name[0] == '\0') {
-        snprintf(info->name, sizeof info->name, "%s", name);
+        int n = snprintf(info->name, sizeof info->name, "%s", name);
+        if (n < 0) {
+            info->name[0] = '\0';
+        }
     }
 }
 
@@ -132,6 +446,17 @@ static const struct zxdg_output_v1_listener xdg_output_listener = {
     .description = xdg_out_desc,
 };
 
+static void attach_output_xdg(rot_wl_capture *cap, rot_wl_output *info) {
+    if (cap->xdg_output_mgr == NULL || info->output == NULL || info->xdg_output != NULL) {
+        return;
+    }
+    info->xdg_output = zxdg_output_manager_v1_get_xdg_output(cap->xdg_output_mgr, info->output);
+    if (info->xdg_output != NULL) {
+        info->xdg_version = cap->xdg_output_mgr_version;
+        zxdg_output_v1_add_listener(info->xdg_output, &xdg_output_listener, info);
+    }
+}
+
 static void bind_output(rot_wl_capture *cap, struct wl_registry *reg, uint32_t name, uint32_t version) {
     size_t idx = cap->output_count;
     for (size_t i = 0; i < cap->output_count; ++i) {
@@ -144,19 +469,25 @@ static void bind_output(rot_wl_capture *cap, struct wl_registry *reg, uint32_t n
         return;
     }
     uint32_t v = version < 4U ? version : 4U;
+    struct wl_output *wl_out = wl_registry_bind(reg, name, &wl_output_interface, v);
+    if (wl_out == NULL) {
+        return;
+    }
     rot_wl_output *info = &cap->outputs[idx];
     *info = (rot_wl_output){
-        .output = wl_registry_bind(reg, name, &wl_output_interface, v),
+        .output = wl_out,
         .registry_name = name,
+        .output_version = v,
         .int_scale = 1,
+        .pend_int_scale = 1,
+        .color = {.tf = ROT_COLOR_TF_SRGB, .primaries = ROT_COLOR_PRIM_BT709},
+        .pend_color = {.tf = ROT_COLOR_TF_SRGB, .primaries = ROT_COLOR_PRIM_BT709},
         .active = true,
         .gen = 1U,
     };
     wl_output_add_listener(info->output, &output_listener, info);
-    if (cap->xdg_output_mgr != NULL) {
-        info->xdg_output = zxdg_output_manager_v1_get_xdg_output(cap->xdg_output_mgr, info->output);
-        zxdg_output_v1_add_listener(info->xdg_output, &xdg_output_listener, info);
-    }
+    attach_output_xdg(cap, info);
+    attach_output_color(cap, info);
     if (idx == cap->output_count) {
         cap->output_count += 1U;
     }
@@ -166,18 +497,49 @@ static void bind_output(rot_wl_capture *cap, struct wl_registry *reg, uint32_t n
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version) {
     rot_wl_capture *cap = data;
     if (strcmp(iface, wl_shm_interface.name) == 0) {
+        if (cap->shm != NULL) {
+            wl_shm_destroy(cap->shm);
+        }
         cap->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1U);
+        cap->shm_name = cap->shm != NULL ? name : 0U;
     } else if (strcmp(iface, zxdg_output_manager_v1_interface.name) == 0) {
+        if (cap->xdg_output_mgr != NULL) {
+            zxdg_output_manager_v1_destroy(cap->xdg_output_mgr);
+        }
         uint32_t v = version < 3U ? version : 3U;
         cap->xdg_output_mgr = wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, v);
+        cap->xdg_output_mgr_name = cap->xdg_output_mgr != NULL ? name : 0U;
+        cap->xdg_output_mgr_version = cap->xdg_output_mgr != NULL ? v : 0U;
     } else if (strcmp(iface, ext_image_copy_capture_manager_v1_interface.name) == 0) {
+        if (cap->ext_copy_mgr != NULL) {
+            ext_image_copy_capture_manager_v1_destroy(cap->ext_copy_mgr);
+        }
         cap->ext_copy_mgr = wl_registry_bind(reg, name, &ext_image_copy_capture_manager_v1_interface, 1U);
+        cap->ext_copy_mgr_name = cap->ext_copy_mgr != NULL ? name : 0U;
     } else if (strcmp(iface, ext_output_image_capture_source_manager_v1_interface.name) == 0) {
+        if (cap->ext_source_mgr != NULL) {
+            ext_output_image_capture_source_manager_v1_destroy(cap->ext_source_mgr);
+        }
         cap->ext_source_mgr = wl_registry_bind(reg, name, &ext_output_image_capture_source_manager_v1_interface, 1U);
+        cap->ext_source_mgr_name = cap->ext_source_mgr != NULL ? name : 0U;
     } else if (strcmp(iface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+        if (cap->wlr_mgr != NULL) {
+            zwlr_screencopy_manager_v1_destroy(cap->wlr_mgr);
+        }
         uint32_t v = version < 3U ? version : 3U;
         cap->wlr_mgr = wl_registry_bind(reg, name, &zwlr_screencopy_manager_v1_interface, v);
-        cap->wlr_version = v;
+        cap->wlr_mgr_name = cap->wlr_mgr != NULL ? name : 0U;
+        cap->wlr_version = cap->wlr_mgr != NULL ? v : 0U;
+    } else if (strcmp(iface, wp_color_manager_v1_interface.name) == 0) {
+        if (cap->color_mgr != NULL) {
+            wp_color_manager_v1_destroy(cap->color_mgr);
+        }
+        uint32_t v = version < 3U ? version : 3U;
+        cap->color_mgr = wl_registry_bind(reg, name, &wp_color_manager_v1_interface, v);
+        cap->color_mgr_name = cap->color_mgr != NULL ? name : 0U;
+        if (cap->color_mgr != NULL) {
+            wp_color_manager_v1_add_listener(cap->color_mgr, &color_mgr_listener, cap);
+        }
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         bind_output(cap, reg, name, version);
     }
@@ -186,17 +548,43 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
 static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
     (void)reg;
     rot_wl_capture *cap = data;
+    if (cap->color_mgr != NULL && cap->color_mgr_name == name) {
+        wp_color_manager_v1_destroy(cap->color_mgr);
+        cap->color_mgr = NULL;
+        cap->color_mgr_name = 0U;
+        return;
+    }
+    if (cap->wlr_mgr != NULL && cap->wlr_mgr_name == name) {
+        zwlr_screencopy_manager_v1_destroy(cap->wlr_mgr);
+        cap->wlr_mgr = NULL;
+        cap->wlr_mgr_name = 0U;
+        cap->wlr_version = 0U;
+        return;
+    }
+    if (cap->ext_copy_mgr != NULL && cap->ext_copy_mgr_name == name) {
+        ext_image_copy_capture_manager_v1_destroy(cap->ext_copy_mgr);
+        cap->ext_copy_mgr = NULL;
+        cap->ext_copy_mgr_name = 0U;
+        return;
+    }
+    if (cap->ext_source_mgr != NULL && cap->ext_source_mgr_name == name) {
+        ext_output_image_capture_source_manager_v1_destroy(cap->ext_source_mgr);
+        cap->ext_source_mgr = NULL;
+        cap->ext_source_mgr_name = 0U;
+        return;
+    }
+    if (cap->xdg_output_mgr != NULL && cap->xdg_output_mgr_name == name) {
+        zxdg_output_manager_v1_destroy(cap->xdg_output_mgr);
+        cap->xdg_output_mgr = NULL;
+        cap->xdg_output_mgr_name = 0U;
+        return;
+    }
     for (size_t i = 0; i < cap->output_count; ++i) {
         rot_wl_output *o = &cap->outputs[i];
         if (!o->active || o->registry_name != name) {
             continue;
         }
-        if (o->xdg_output != NULL) {
-            zxdg_output_v1_destroy(o->xdg_output);
-        }
-        if (o->output != NULL) {
-            wl_output_destroy(o->output);
-        }
+        destroy_output_resources(o);
         *o = (rot_wl_output){0};
         cap->topology_gen += 1U;
         break;
@@ -207,6 +595,23 @@ static const struct wl_registry_listener registry_listener = {
     .global = reg_global,
     .global_remove = reg_remove,
 };
+
+static rot_status roundtrip_display(struct wl_display *display) {
+    if (wl_display_roundtrip(display) < 0) {
+        return (errno == EINTR) ? ROT_ERR_CANCELLED : ROT_ERR_WAYLAND;
+    }
+    return ROT_OK;
+}
+
+static bool any_color_query_pending(const rot_wl_capture *cap) {
+    for (size_t i = 0; i < cap->output_count; ++i) {
+        if (cap->outputs[i].active &&
+            (cap->outputs[i].color_desc_obj != NULL || cap->outputs[i].color_info_obj != NULL)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 rot_status rot_wl_open(rot_wl_capture **out) {
     if (out == NULL) {
@@ -222,23 +627,34 @@ rot_status rot_wl_open(rot_wl_capture **out) {
         return ROT_ERR_WAYLAND;
     }
     cap->registry = wl_display_get_registry(cap->display);
-    wl_registry_add_listener(cap->registry, &registry_listener, cap);
-    if (wl_display_roundtrip(cap->display) < 0) {
+    if (cap->registry == NULL) {
         rot_wl_close(cap);
         return ROT_ERR_WAYLAND;
     }
-    if (cap->xdg_output_mgr != NULL) {
-        for (size_t i = 0; i < cap->output_count; ++i) {
-            if (cap->outputs[i].active && cap->outputs[i].xdg_output == NULL) {
-                cap->outputs[i].xdg_output =
-                    zxdg_output_manager_v1_get_xdg_output(cap->xdg_output_mgr, cap->outputs[i].output);
-                zxdg_output_v1_add_listener(cap->outputs[i].xdg_output, &xdg_output_listener, &cap->outputs[i]);
-            }
+    wl_registry_add_listener(cap->registry, &registry_listener, cap);
+    rot_status st = roundtrip_display(cap->display);
+    if (st != ROT_OK) {
+        rot_wl_close(cap);
+        return st;
+    }
+    for (size_t i = 0; i < cap->output_count; ++i) {
+        if (cap->outputs[i].active) {
+            attach_output_xdg(cap, &cap->outputs[i]);
+            attach_output_color(cap, &cap->outputs[i]);
         }
     }
-    if (wl_display_roundtrip(cap->display) < 0) {
+    st = roundtrip_display(cap->display);
+    if (st == ROT_OK && any_color_query_pending(cap)) {
+        st = roundtrip_display(cap->display);
+    }
+    if (st != ROT_OK) {
         rot_wl_close(cap);
-        return ROT_ERR_WAYLAND;
+        return st;
+    }
+    for (size_t i = 0; i < cap->output_count; ++i) {
+        if (cap->outputs[i].active && cap->outputs[i].pend_dirty) {
+            commit_output_state(&cap->outputs[i]);
+        }
     }
     *out = cap;
     return ROT_OK;
@@ -249,12 +665,10 @@ void rot_wl_close(rot_wl_capture *cap) {
         return;
     }
     for (size_t i = 0; i < cap->output_count; ++i) {
-        if (cap->outputs[i].xdg_output != NULL) {
-            zxdg_output_v1_destroy(cap->outputs[i].xdg_output);
-        }
-        if (cap->outputs[i].output != NULL) {
-            wl_output_destroy(cap->outputs[i].output);
-        }
+        destroy_output_resources(&cap->outputs[i]);
+    }
+    if (cap->color_mgr != NULL) {
+        wp_color_manager_v1_destroy(cap->color_mgr);
     }
     if (cap->ext_copy_mgr != NULL) {
         ext_image_copy_capture_manager_v1_destroy(cap->ext_copy_mgr);
@@ -298,10 +712,19 @@ rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap) {
     };
 }
 
+uint32_t rot_wl_output_upright_w(const rot_wl_output *o) {
+    int32_t v = rot_transform_swaps_axes(o->transform) ? o->phys_h : o->phys_w;
+    return v > 0 ? (uint32_t)v : 0U;
+}
+
+uint32_t rot_wl_output_upright_h(const rot_wl_output *o) {
+    int32_t v = rot_transform_swaps_axes(o->transform) ? o->phys_w : o->phys_h;
+    return v > 0 ? (uint32_t)v : 0U;
+}
+
 double rot_wl_output_scale(const rot_wl_output *o) {
-    bool swap = (o->transform == 1 || o->transform == 3 || o->transform == 5 || o->transform == 7);
-    int32_t upright_w = swap ? o->phys_h : o->phys_w;
-    if (o->logical_w > 0 && upright_w > 0) {
+    uint32_t upright_w = rot_wl_output_upright_w(o);
+    if (o->logical_w > 0 && upright_w > 0U) {
         return (double)upright_w / (double)o->logical_w;
     }
     return (double)(o->int_scale > 0 ? o->int_scale : 1);
@@ -311,8 +734,7 @@ int32_t rot_wl_output_logical_w(const rot_wl_output *o) {
     if (o->logical_w > 0) {
         return o->logical_w;
     }
-    bool swap = (o->transform == 1 || o->transform == 3 || o->transform == 5 || o->transform == 7);
-    int32_t upright_w = swap ? o->phys_h : o->phys_w;
+    int32_t upright_w = (int32_t)rot_wl_output_upright_w(o);
     return upright_w / (o->int_scale > 0 ? o->int_scale : 1);
 }
 
@@ -320,8 +742,7 @@ int32_t rot_wl_output_logical_h(const rot_wl_output *o) {
     if (o->logical_h > 0) {
         return o->logical_h;
     }
-    bool swap = (o->transform == 1 || o->transform == 3 || o->transform == 5 || o->transform == 7);
-    int32_t upright_h = swap ? o->phys_w : o->phys_h;
+    int32_t upright_h = (int32_t)rot_wl_output_upright_h(o);
     return upright_h / (o->int_scale > 0 ? o->int_scale : 1);
 }
 
@@ -335,6 +756,7 @@ bool rot_wl_rects_intersect(rot_rect a, int32_t bx, int32_t by, int32_t bw, int3
 
 rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_t *out_indices, size_t max_indices,
                                size_t *out_count, double *out_scale) {
+    size_t picked[ROT_WL_MAX_OUTPUTS];
     size_t count = 0U;
     double first_scale = 0.0;
     for (size_t i = 0; i < cap->output_count; ++i) {
@@ -353,13 +775,20 @@ rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_
         } else if (fabs(sc - first_scale) > 0.01) {
             return ROT_ERR_MIXED_SCALE;
         }
-        if (out_indices != NULL && count < max_indices) {
-            out_indices[count] = i;
+        if (count >= ROT_WL_MAX_OUTPUTS) {
+            return ROT_ERR_OVERFLOW;
         }
+        picked[count] = i;
         count += 1U;
     }
     if (count == 0U) {
         return ROT_ERR_INVALID_ARG;
+    }
+    if (out_indices != NULL && count > max_indices) {
+        return ROT_ERR_OVERFLOW;
+    }
+    if (out_indices != NULL) {
+        memcpy(out_indices, picked, count * sizeof picked[0]);
     }
     if (out_count != NULL) {
         *out_count = count;
@@ -382,10 +811,18 @@ rot_status rot_wl_resolve_output(const rot_wl_capture *cap, rot_rect region, cha
         return st;
     }
     const rot_wl_output *primary = &cap->outputs[indices[0]];
-    snprintf(out_name, out_name_cap, "%s", primary->name);
+    int64_t lx = (int64_t)region.x - (int64_t)primary->logical_x;
+    int64_t ly = (int64_t)region.y - (int64_t)primary->logical_y;
+    if (lx < (int64_t)INT32_MIN || lx > (int64_t)INT32_MAX || ly < (int64_t)INT32_MIN || ly > (int64_t)INT32_MAX) {
+        return ROT_ERR_OVERFLOW;
+    }
+    int n = snprintf(out_name, out_name_cap, "%s", primary->name);
+    if (n < 0 || (size_t)n >= out_name_cap) {
+        return ROT_ERR_OVERFLOW;
+    }
     *out_local_rect = (rot_rect){
-        .x = region.x - primary->logical_x,
-        .y = region.y - primary->logical_y,
+        .x = (int32_t)lx,
+        .y = (int32_t)ly,
         .width = region.width,
         .height = region.height,
     };

@@ -62,4 +62,43 @@ static inline bool rot_overlay_compute_rects(rot_rect region, uint32_t bw,
     return true;
 }
 
+/* Clips a global strip rect to an output box and returns output-local coordinates. */
+static inline bool rot_overlay_clip_rect(rot_overlay_rect global_strip, int32_t out_x, int32_t out_y, uint32_t out_w,
+                                         uint32_t out_h, rot_overlay_rect *out_local) {
+    if (out_local == NULL || global_strip.width <= 0 || global_strip.height <= 0 || out_w == 0U || out_h == 0U) {
+        return false;
+    }
+    int64_t sx0 = (int64_t)global_strip.x;
+    int64_t sy0 = (int64_t)global_strip.y;
+    int64_t sx1 = sx0 + (int64_t)global_strip.width;
+    int64_t sy1 = sy0 + (int64_t)global_strip.height;
+    int64_t ox0 = (int64_t)out_x;
+    int64_t oy0 = (int64_t)out_y;
+    int64_t ox1 = ox0 + (int64_t)out_w;
+    int64_t oy1 = oy0 + (int64_t)out_h;
+
+    int64_t ix0 = sx0 > ox0 ? sx0 : ox0;
+    int64_t iy0 = sy0 > oy0 ? sy0 : oy0;
+    int64_t ix1 = sx1 < ox1 ? sx1 : ox1;
+    int64_t iy1 = sy1 < oy1 ? sy1 : oy1;
+    if (ix1 <= ix0 || iy1 <= iy0) {
+        return false;
+    }
+    int64_t lx = ix0 - ox0;
+    int64_t ly = iy0 - oy0;
+    int64_t lw = ix1 - ix0;
+    int64_t lh = iy1 - iy0;
+    if (!rot_overlay_fits_i32(lx) || !rot_overlay_fits_i32(ly) || !rot_overlay_fits_pos_i32(lw) ||
+        !rot_overlay_fits_pos_i32(lh)) {
+        return false;
+    }
+    *out_local = (rot_overlay_rect){
+        .x = (int32_t)lx,
+        .y = (int32_t)ly,
+        .width = (int32_t)lw,
+        .height = (int32_t)lh,
+    };
+    return true;
+}
+
 #endif

@@ -1,0 +1,82 @@
+#ifndef ROTULUS_SCREEN_STREAM_FMT_H
+#define ROTULUS_SCREEN_STREAM_FMT_H
+
+#include "rotulus/rotulus.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum rot_color_tf {
+    ROT_COLOR_TF_SRGB = 0,
+    ROT_COLOR_TF_LINEAR,
+    ROT_COLOR_TF_PQ,
+    ROT_COLOR_TF_HLG,
+} rot_color_tf;
+
+enum {
+    ROT_COLOR_TF_COUNT = ROT_COLOR_TF_HLG + 1,
+};
+
+typedef enum rot_color_primaries {
+    ROT_COLOR_PRIM_BT709 = 0,
+    ROT_COLOR_PRIM_BT2020,
+} rot_color_primaries;
+
+enum {
+    ROT_COLOR_PRIM_COUNT = ROT_COLOR_PRIM_BT2020 + 1,
+};
+
+typedef struct rot_color_desc {
+    rot_color_tf tf;
+    rot_color_primaries primaries;
+} rot_color_desc;
+
+typedef struct rot_damage_rect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} rot_damage_rect;
+
+typedef struct rot_slot_geom {
+    int32_t local_x;
+    int32_t local_y;
+    int32_t local_w;
+    int32_t local_h;
+    int32_t src_x0;
+    int32_t src_y0;
+    int32_t dst_x0;
+    int32_t dst_y0;
+    uint32_t slice_w;
+    uint32_t slice_h;
+} rot_slot_geom;
+
+static inline bool rot_color_desc_is_sdr(rot_color_desc desc) {
+    return desc.tf == ROT_COLOR_TF_SRGB && desc.primaries == ROT_COLOR_PRIM_BT709;
+}
+
+int rot_shm_format_rank(uint32_t wl_format);
+int rot_shm_format_rank_for_color(uint32_t wl_format, rot_color_desc color);
+bool rot_shm_format_is_direct(uint32_t wl_format);
+bool rot_shm_format_is_bgr(uint32_t wl_format);
+bool rot_shm_format_is_16bit(uint32_t wl_format);
+uint32_t rot_shm_format_bpp(uint32_t wl_format);
+
+float rot_fp16_to_float(uint16_t bits);
+void rot_hdr_rgb_to_srgb8(float r, float g, float b, rot_color_desc color, uint8_t dst[4]);
+void rot_shm_convert_pixel(const uint8_t *src, uint32_t wl_format, rot_color_desc color, uint8_t dst[4]);
+void rot_shm_convert_row(const uint8_t *src, uint32_t count, uint32_t wl_format, rot_color_desc color, uint8_t *dst);
+
+bool rot_transform_swaps_axes(int32_t transform);
+void rot_transform_inverse_pixel(uint32_t ux, uint32_t uy, uint32_t bw, uint32_t bh, int32_t transform, uint32_t *sx,
+                                 uint32_t *sy);
+void rot_transform_damage_to_upright(rot_damage_rect d, uint32_t bw, uint32_t bh, int32_t transform, int64_t *ox0,
+                                     int64_t *oy0, int64_t *ox1, int64_t *oy1);
+
+bool rot_stream_region_pixels(rot_rect region, double scale, uint32_t *out_w, uint32_t *out_h);
+bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
+                                  int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h, double scale,
+                                  rot_slot_geom *out);
+
+#endif

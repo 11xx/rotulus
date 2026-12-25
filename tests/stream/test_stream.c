@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -84,11 +85,18 @@ static void sleep_ms(int ms) {
     }
 }
 
+static void run_shell_ok(const char *cmd) {
+    int rc = system(cmd);
+    assert(rc == 0);
+}
+
 static void client_start(const char *path, client_proc *c) {
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
-    assert(pipe(in_pipe) == 0);
-    assert(pipe(out_pipe) == 0);
+    int rc = pipe(in_pipe);
+    assert(rc == 0);
+    rc = pipe(out_pipe);
+    assert(rc == 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
@@ -109,8 +117,10 @@ static void client_start(const char *path, client_proc *c) {
     assert(c->to_client != NULL && c->from_client != NULL);
 
     char line[256];
-    assert(fgets(line, (int)sizeof line, c->from_client) != NULL);
-    assert(sscanf(line, "READY %u %u %u %u", &c->phys_w, &c->phys_h, &c->log_w, &c->log_h) == 4);
+    char *got = fgets(line, (int)sizeof line, c->from_client);
+    assert(got != NULL);
+    int parsed = sscanf(line, "READY %u %u %u %u", &c->phys_w, &c->phys_h, &c->log_w, &c->log_h);
+    assert(parsed == 4);
 }
 
 static void client_stop(client_proc *c) {
@@ -127,10 +137,12 @@ static int64_t client_draw(client_proc *c, uint32_t id) {
     fprintf(c->to_client, "DRAW %u\n", id);
     fflush(c->to_client);
     char line[256];
-    assert(fgets(line, (int)sizeof line, c->from_client) != NULL);
+    char *rd = fgets(line, (int)sizeof line, c->from_client);
+    assert(rd != NULL);
     uint32_t got = 0U;
     long long ts = 0;
-    assert(sscanf(line, "DRAWN %u %lld", &got, &ts) == 2 && got == id);
+    int parsed = sscanf(line, "DRAWN %u %lld", &got, &ts);
+    assert(parsed == 2 && got == id);
     return (int64_t)ts;
 }
 
@@ -138,16 +150,18 @@ static void client_subdraw(client_proc *c, uint32_t id, uint32_t x, uint32_t y, 
     fprintf(c->to_client, "SUBDRAW %u %u %u %u %u\n", id, x, y, w, h);
     fflush(c->to_client);
     char line[256];
-    assert(fgets(line, (int)sizeof line, c->from_client) != NULL);
+    char *rd = fgets(line, (int)sizeof line, c->from_client);
+    assert(rd != NULL);
     uint32_t got = 0U;
     long long ts = 0;
-    assert(sscanf(line, "DRAWN %u %lld", &got, &ts) == 2 && got == id);
+    int parsed = sscanf(line, "DRAWN %u %lld", &got, &ts);
+    assert(parsed == 2 && got == id);
 }
 
-static bool frame_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, uint32_t oy) {
-    for (uint32_t y = 0; y < f->height; ++y) {
+static bool rect_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *row = f->pixels + (size_t)y * f->stride;
-        for (uint32_t x = 0; x < f->width; ++x) {
+        for (uint32_t x = 0; x < w; ++x) {
             uint8_t exp[3];
             stream_pattern_rgb(id, ox + x, oy + y, exp);
             uint8_t r = f->bgr ? row[x * 4U + 2U] : row[x * 4U + 0U];
@@ -159,6 +173,10 @@ static bool frame_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, 
         }
     }
     return true;
+}
+
+static bool frame_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, uint32_t oy) {
+    return rect_matches_pattern(f, id, ox, oy, f->width, f->height);
 }
 
 static bool identify_pattern(const rot_frame *f, uint32_t id_min, uint32_t id_max, uint32_t ox, uint32_t oy,
@@ -183,6 +201,35 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
+static rot_status wait_via_prepare_poll(rot_screen_stream *s, int timeout_ms, rot_frame *out) {
+    int64_t end_ns = monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
+    for (;;) {
+        int fd = -1;
+        short ev = 0;
+        int to = -1;
+        rot_status st = rot_screen_stream_prepare_poll(s, &fd, &ev, &to);
+        if (st != ROT_OK) {
+            return st;
+        }
+        int64_t rem_ms = (end_ns - monotonic_ns() + 999999LL) / 1000000LL;
+        if (rem_ms < 0) {
+            rem_ms = 0;
+        }
+        int wait_ms = (to < 0 || rem_ms < to) ? (int)rem_ms : to;
+        struct pollfd pfd = {.fd = fd, .events = ev};
+        int pr = poll(&pfd, 1U, wait_ms);
+        assert(pr >= 0);
+        short rev = (pr > 0) ? pfd.revents : 0;
+        st = rot_screen_stream_finish_poll(s, rev, out);
+        if (st != ROT_ERR_EMPTY) {
+            return st;
+        }
+        if (monotonic_ns() >= end_ns) {
+            return ROT_ERR_EMPTY;
+        }
+    }
+}
+
 static void test_idle_and_distinct(rot_wl_capture *cap, client_proc *cli, double scale) {
     rot_rect reg = {.x = 160, .y = 120, .width = 320, .height = 240};
     uint32_t ox = (uint32_t)llround(160.0 * scale);
@@ -193,11 +240,13 @@ static void test_idle_and_distinct(rot_wl_capture *cap, client_proc *cli, double
     sleep_ms(250);
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
 
     int64_t t0 = monotonic_ns();
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     double first_ms = (double)(monotonic_ns() - t0) * 1e-6;
     assert(first_ms < 100.0);
     assert(f.width == ew && f.height == eh);
@@ -207,7 +256,8 @@ static void test_idle_and_distinct(rot_wl_capture *cap, client_proc *cli, double
 
     double cpu0 = rusage_cpu_sec();
     int64_t w0 = monotonic_ns();
-    assert(rot_screen_stream_next(s, 1050, &f) == ROT_ERR_EMPTY);
+    st = rot_screen_stream_next(s, 1050, &f);
+    assert(st == ROT_ERR_EMPTY);
     double idle_wall = (double)(monotonic_ns() - w0) * 1e-9;
     double idle_cpu_pct = (rusage_cpu_sec() - cpu0) / idle_wall * 100.0;
     printf("PASS idle_second: 0 frames in %.2f s, cpu=%.3f%%\n", idle_wall, idle_cpu_pct);
@@ -216,7 +266,8 @@ static void test_idle_and_distinct(rot_wl_capture *cap, client_proc *cli, double
     for (uint32_t i = 0; i < 12U; ++i) {
         uint32_t id = 2U + i;
         int64_t commit_ns = client_draw(cli, id);
-        assert(rot_screen_stream_next(s, 1000, &f) == ROT_OK);
+        st = rot_screen_stream_next(s, 1000, &f);
+        assert(st == ROT_OK);
         lats[i] = (double)(monotonic_ns() - commit_ns) * 1e-6;
         assert(frame_matches_pattern(&f, id, ox, oy));
     }
@@ -230,6 +281,40 @@ static void test_idle_and_distinct(rot_wl_capture *cap, client_proc *cli, double
     rot_screen_stream_close(s);
 }
 
+static void test_prepare_and_cancel_poll(rot_wl_capture *cap, client_proc *cli, double scale) {
+    rot_rect reg = {.x = 160, .y = 120, .width = 320, .height = 240};
+    uint32_t ox = (uint32_t)llround(160.0 * scale);
+    uint32_t oy = (uint32_t)llround(120.0 * scale);
+
+    rot_screen_stream *s = NULL;
+    rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
+
+    int fd = -1;
+    short ev = 0;
+    int to = -1;
+    st = rot_screen_stream_prepare_poll(s, &fd, &ev, &to);
+    assert(st == ROT_OK && fd >= 0);
+    /* Calling next() while read is prepared must be rejected. */
+    rot_frame f = {0};
+    assert(rot_screen_stream_next(s, 10, &f) == ROT_ERR_INVALID_ARG);
+    rot_screen_stream_cancel_poll(s);
+
+    st = wait_via_prepare_poll(s, 1000, &f);
+    assert(st == ROT_OK && frame_matches_pattern(&f, 13U, ox, oy));
+
+    st = rot_screen_stream_prepare_poll(s, &fd, &ev, &to);
+    assert(st == ROT_OK);
+    rot_screen_stream_cancel_poll(s);
+
+    client_draw(cli, 13U);
+    st = wait_via_prepare_poll(s, 1000, &f);
+    assert(st == ROT_OK && frame_matches_pattern(&f, 13U, ox, oy));
+    printf("PASS prepare_and_cancel_poll: cancel_poll + poll loop exact\n");
+    rot_screen_stream_close(s);
+}
+
 static void test_offsets_and_grab(rot_wl_capture *cap, const client_proc *cli, double scale) {
     rot_rect regions[4] = {
         {.x = 0, .y = 0, .width = 200, .height = 160},
@@ -240,9 +325,11 @@ static void test_offsets_and_grab(rot_wl_capture *cap, const client_proc *cli, d
     for (size_t i = 0; i < 4U; ++i) {
         rot_screen_stream *s = NULL;
         rot_screen_stream_config cfg = {.region = regions[i], .max_fps = 0.0};
-        assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+        rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+        assert(st == ROT_OK);
         rot_frame f = {0};
-        assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+        st = rot_screen_stream_next(s, 500, &f);
+        assert(st == ROT_OK);
         uint32_t ox = (uint32_t)llround((double)regions[i].x * scale);
         uint32_t oy = (uint32_t)llround((double)regions[i].y * scale);
         assert(frame_matches_pattern(&f, 13U, ox, oy));
@@ -250,7 +337,8 @@ static void test_offsets_and_grab(rot_wl_capture *cap, const client_proc *cli, d
     }
 
     rot_image img = {0};
-    assert(rot_wl_grab(cap, regions[1], &img) == ROT_OK);
+    rot_status st = rot_wl_grab(cap, regions[1], &img);
+    assert(st == ROT_OK);
     uint32_t ox = (uint32_t)llround((double)regions[1].x * scale);
     uint32_t oy = (uint32_t)llround((double)regions[1].y * scale);
     for (uint32_t y = 0; y < img.height; ++y) {
@@ -272,14 +360,17 @@ static void test_subdamage_and_max_fps(rot_wl_capture *cap, client_proc *cli, do
     uint32_t oy = (uint32_t)llround(200.0 * scale);
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     assert(frame_matches_pattern(&f, 13U, ox, oy));
 
     client_subdraw(cli, 99U, 0U, 0U, 64U, 64U);
     rot_status sub_st = rot_screen_stream_next(s, 200, &f);
-    printf("INFO out_of_region_subdraw: status=%s\n", rot_status_name(sub_st));
+    assert(sub_st == ROT_ERR_EMPTY || (sub_st == ROT_OK && frame_matches_pattern(&f, 13U, ox, oy)));
+    printf("PASS out_of_region_subdraw: status=%s\n", rot_status_name(sub_st));
     rot_screen_stream_close(s);
 
     client_draw(cli, 14U);
@@ -288,8 +379,10 @@ static void test_subdamage_and_max_fps(rot_wl_capture *cap, client_proc *cli, do
     rot_screen_stream_config fps_cfg = {.region = {.x = 160, .y = 120, .width = 320, .height = 240}, .max_fps = 10.0};
     ox = (uint32_t)llround(160.0 * scale);
     oy = (uint32_t)llround(120.0 * scale);
-    assert(rot_screen_stream_open(cap, &fps_cfg, &s) == ROT_OK);
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_open(cap, &fps_cfg, &s);
+    assert(st == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     assert(frame_matches_pattern(&f, 14U, ox, oy));
 
     fprintf(cli->to_client, "STREAM60 20 40\n");
@@ -300,18 +393,19 @@ static void test_subdamage_and_max_fps(rot_wl_capture *cap, client_proc *cli, do
     while ((monotonic_ns() - t_start) < 550000000LL) {
         sleep_ms(50);
         int64_t w0 = monotonic_ns();
-        rot_status st = rot_screen_stream_next(s, 250, &f);
+        rot_status nst = rot_screen_stream_next(s, 250, &f);
         double wms = (double)(monotonic_ns() - w0) * 1e-6;
-        if (st == ROT_OK) {
+        if (nst == ROT_OK) {
             uint32_t id = 0U;
-            assert(identify_pattern(&f, 14U, 59U, ox, oy, &id));
+            bool ok = identify_pattern(&f, 14U, 59U, ox, oy, &id);
+            assert(ok);
             wait_sum += wms;
             got += 1;
         }
     }
     char line[256];
-    assert(fgets(line, (int)sizeof line, cli->from_client) != NULL);
-    assert(strncmp(line, "DONE60", 6U) == 0);
+    char *rd = fgets(line, (int)sizeof line, cli->from_client);
+    assert(rd != NULL && strncmp(line, "DONE60", 6U) == 0);
     assert(got >= 3 && got <= 7);
     double avg_wait = wait_sum / (double)got;
     assert(avg_wait < 85.0);
@@ -328,9 +422,11 @@ static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, 
     uint32_t oy = (uint32_t)llround(120.0 * scale);
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     assert(frame_matches_pattern(&f, 90U, ox, oy));
 
     double cpu0 = rusage_cpu_sec();
@@ -341,13 +437,14 @@ static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, 
     uint32_t distinct = 0U;
     uint32_t last_id = 99U;
     while (last_id < 159U) {
-        rot_status st = rot_screen_stream_next(s, 500, &f);
+        st = rot_screen_stream_next(s, 500, &f);
         if (st == ROT_ERR_EMPTY) {
             break;
         }
         assert(st == ROT_OK);
         uint32_t id = 0U;
-        assert(identify_pattern(&f, 90U, 159U, ox, oy, &id));
+        bool ok = identify_pattern(&f, 90U, 159U, ox, oy, &id);
+        assert(ok);
         if (id > last_id) {
             distinct += 1U;
             last_id = id;
@@ -357,8 +454,8 @@ static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, 
     double cpu_pct = (rusage_cpu_sec() - cpu0) / wall * 100.0;
 
     char line[256];
-    assert(fgets(line, (int)sizeof line, cli->from_client) != NULL);
-    assert(strncmp(line, "DONE60", 6U) == 0);
+    char *rd = fgets(line, (int)sizeof line, cli->from_client);
+    assert(rd != NULL && strncmp(line, "DONE60", 6U) == 0);
 
     long hwm = 0;
     long rss = 0;
@@ -376,16 +473,19 @@ static void test_signal_during_wait(rot_wl_capture *cap, client_proc *cli, doubl
     struct sigaction sa = {0};
     sa.sa_handler = on_sigusr1;
     sigemptyset(&sa.sa_mask);
-    assert(sigaction(SIGUSR1, &sa, NULL) == 0);
+    int rc = sigaction(SIGUSR1, &sa, NULL);
+    assert(rc == 0);
 
     rot_rect reg = {.x = 160, .y = 120, .width = 320, .height = 240};
     uint32_t ox = (uint32_t)llround(160.0 * scale);
     uint32_t oy = (uint32_t)llround(120.0 * scale);
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     sleep_ms(100);
 
     g_sigusr1_seen = 0;
@@ -398,7 +498,7 @@ static void test_signal_during_wait(rot_wl_capture *cap, client_proc *cli, doubl
         _exit(0);
     }
     int64_t t0 = monotonic_ns();
-    rot_status st = rot_screen_stream_next(s, 2000, &f);
+    st = rot_screen_stream_next(s, 2000, &f);
     double elapsed_ms = (double)(monotonic_ns() - t0) * 1e-6;
     int wstatus = 0;
     while (waitpid(killer, &wstatus, 0) < 0 && errno == EINTR) {
@@ -409,15 +509,16 @@ static void test_signal_during_wait(rot_wl_capture *cap, client_proc *cli, doubl
 
     /* Pending request stays intact after cancellation and delivers the next redraw. */
     client_draw(cli, 200U);
-    assert(rot_screen_stream_next(s, 1000, &f) == ROT_OK);
-    assert(frame_matches_pattern(&f, 200U, ox, oy));
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && frame_matches_pattern(&f, 200U, ox, oy));
     printf("PASS signal_during_wait: cancelled in %.1f ms, subsequent frame exact\n", elapsed_ms);
     rot_screen_stream_close(s);
 }
 
 static void test_wlr_fallback(client_proc *cli, double scale) {
     rot_wl_capture *wcap = NULL;
-    assert(rot_wl_open(&wcap) == ROT_OK);
+    rot_status st = rot_wl_open(&wcap);
+    assert(st == ROT_OK);
     if (wcap->ext_copy_mgr != NULL) {
         ext_image_copy_capture_manager_v1_destroy(wcap->ext_copy_mgr);
         wcap->ext_copy_mgr = NULL;
@@ -429,14 +530,15 @@ static void test_wlr_fallback(client_proc *cli, double scale) {
     uint32_t oy = (uint32_t)llround(120.0 * scale);
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(wcap, &cfg, &s) == ROT_OK);
+    st = rot_screen_stream_open(wcap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
-    assert(frame_matches_pattern(&f, 200U, ox, oy));
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK && frame_matches_pattern(&f, 200U, ox, oy));
 
     client_draw(cli, 201U);
-    assert(rot_screen_stream_next(s, 1000, &f) == ROT_OK);
-    assert(frame_matches_pattern(&f, 201U, ox, oy));
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && frame_matches_pattern(&f, 201U, ox, oy));
     rot_status idle_st = rot_screen_stream_next(s, 400, &f);
     if (fabs(scale - 1.0) < 0.01) {
         assert(idle_st == ROT_ERR_EMPTY);
@@ -453,9 +555,11 @@ static void test_mode_change(rot_wl_capture *cap, double scale) {
     rot_rect reg = {.x = 80, .y = 60, .width = 240, .height = 160};
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     uint32_t orig_w = f.width;
     uint32_t orig_h = f.height;
 
@@ -463,48 +567,151 @@ static void test_mode_change(rot_wl_capture *cap, double scale) {
     snprintf(cmd, sizeof cmd,
              "hyprctl eval \"hl.monitor({output='', mode='1000x600@60', position='0x0', scale=%.2f})\" >/dev/null",
              scale);
-    assert(system(cmd) == 0);
-    assert(rot_screen_stream_next(s, 1500, &f) == ROT_OK);
-    assert(f.width == orig_w && f.height == orig_h);
+    run_shell_ok(cmd);
+    st = rot_screen_stream_next(s, 1500, &f);
+    assert(st == ROT_OK && f.width == orig_w && f.height == orig_h);
 
-    assert(system("hyprctl eval \"hl.monitor({output='', mode='1000x600@60', position='0x0', scale=2})\" >/dev/null") ==
-           0);
-    rot_status st = rot_screen_stream_next(s, 1500, &f);
+    double next_scale = (fabs(scale - 2.0) < 0.01) ? 1.5 : 2.0;
+    snprintf(cmd, sizeof cmd,
+             "hyprctl eval \"hl.monitor({output='', mode='1000x600@60', position='0x0', scale=%.2f})\" >/dev/null",
+             next_scale);
+    run_shell_ok(cmd);
+    st = rot_screen_stream_next(s, 1500, &f);
     assert(st == ROT_ERR_UNSUPPORTED);
-    printf("PASS mode_change: same-scale resize recovered (%ux%u), scale change returned ROT_ERR_UNSUPPORTED\n", orig_w,
-           orig_h);
+    printf("PASS mode_change: same-scale resize recovered (%ux%u), scale %.2f->%.2f returned ROT_ERR_UNSUPPORTED\n",
+           orig_w, orig_h, scale, next_scale);
     rot_screen_stream_close(s);
 }
 
 static void test_rotated_output(client_proc *cli) {
-    assert(system("hyprctl eval \"hl.monitor({output='', mode='1280x720@60', position='0x0', scale=1, transform=1})\" "
-                  ">/dev/null") == 0);
+    run_shell_ok("hyprctl eval \"hl.monitor({output='', mode='1280x720@60', position='0x0', scale=1, transform=1})\" "
+                 ">/dev/null");
     sleep_ms(200);
     client_draw(cli, 210U);
     sleep_ms(80);
 
     rot_wl_capture *rcap = NULL;
-    assert(rot_wl_open(&rcap) == ROT_OK);
+    rot_status st = rot_wl_open(&rcap);
+    assert(st == ROT_OK);
     rot_rect reg = {.x = 80, .y = 100, .width = 240, .height = 320};
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
-    assert(rot_screen_stream_open(rcap, &cfg, &s) == ROT_OK);
+    st = rot_screen_stream_open(rcap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 1000, &f) == ROT_OK);
-    assert(f.width == 240U && f.height == 320U);
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && f.width == 240U && f.height == 320U);
     assert(frame_matches_pattern(&f, 210U, 80U, 100U));
     printf("PASS rotated_output: transform=1 240x320 exact (bgr=%d stride=%zu)\n", f.bgr ? 1 : 0, f.stride);
     rot_screen_stream_close(s);
     rot_wl_close(rcap);
 }
 
+static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
+    run_shell_ok(
+        "hyprctl eval \"hl.monitor({output='', mode='1920x1080@60', position='0x0', scale=1.5, transform=0})\" "
+        ">/dev/null");
+    sleep_ms(250);
+    client_draw(cli, 220U);
+    sleep_ms(80);
+
+    /* Edge region at scale=1.5 stays zero-copy (src_x0=2, dst_w=1918, stride=1920*4). */
+    rot_wl_capture *cap = NULL;
+    rot_status st = rot_wl_open(&cap);
+    assert(st == ROT_OK);
+    rot_rect edge = {.x = 1, .y = 0, .width = 1279U, .height = 720U};
+    rot_screen_stream *s = NULL;
+    rot_screen_stream_config cfg = {.region = edge, .max_fps = 0.0};
+    st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
+    rot_frame f = {0};
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && f.width == 1918U && f.height == 1080U && f.stride == 1920U * 4U);
+    assert(frame_matches_pattern(&f, 220U, 2U, 0U));
+    rot_screen_stream_close(s);
+
+    /* wlr-screencopy at scale=1.5 with odd dimensions across 3 frames must not abort on frame 2. */
+    if (cap->ext_copy_mgr != NULL) {
+        ext_image_copy_capture_manager_v1_destroy(cap->ext_copy_mgr);
+        cap->ext_copy_mgr = NULL;
+    }
+    rot_rect odd = {.x = 101, .y = 51, .width = 321U, .height = 241U};
+    cfg = (rot_screen_stream_config){.region = odd, .max_fps = 0.0};
+    st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK);
+    for (uint32_t id = 221U; id <= 223U; ++id) {
+        client_draw(cli, id);
+        st = rot_screen_stream_next(s, 1000, &f);
+        assert(st == ROT_OK);
+    }
+    rot_screen_stream_close(s);
+    rot_wl_close(cap);
+    printf("PASS scale_1_5_edge_and_wlr: zero-copy edge (1918x1080) + 3-frame odd wlr-screencopy OK\n");
+
+    /* Multi-monitor spanning + pacing when sibling monitor is static + mixed-scale rejection. */
+    run_shell_ok("hyprctl output create headless SPAN2 >/dev/null");
+    run_shell_ok("hyprctl eval \"hl.monitor({output='SPAN2', mode='1920x1080@60', position='1280x0', scale=1.5})\" "
+                 ">/dev/null");
+    sleep_ms(250);
+    client_draw(cli, 225U);
+    sleep_ms(80);
+
+    rot_wl_capture *mcap = NULL;
+    st = rot_wl_open(&mcap);
+    assert(st == ROT_OK);
+    rot_wl_caps mcaps = rot_wl_capabilities(mcap);
+    assert(mcaps.output_count >= 2U);
+
+    rot_rect span = {.x = 1120, .y = 100, .width = 320U, .height = 200U};
+    rot_screen_stream_config mcfg = {.region = span, .max_fps = 10.0};
+    st = rot_screen_stream_open(mcap, &mcfg, &s);
+    assert(st == ROT_OK);
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && f.width == 480U && f.height == 300U);
+    assert(rect_matches_pattern(&f, 225U, 1680U, 150U, 240U, 300U));
+
+    fprintf(cli->to_client, "STREAM60 230 35\n");
+    fflush(cli->to_client);
+    int64_t t_start = monotonic_ns();
+    int got = 0;
+    while ((monotonic_ns() - t_start) < 550000000LL) {
+        rot_status nst = rot_screen_stream_next(s, 200, &f);
+        if (nst == ROT_OK) {
+            got += 1;
+        }
+    }
+    char line[256];
+    char *rd = fgets(line, (int)sizeof line, cli->from_client);
+    assert(rd != NULL && strncmp(line, "DONE60", 6U) == 0);
+    assert(got >= 3 && got <= 8);
+    rot_screen_stream_close(s);
+    rot_wl_close(mcap);
+
+    run_shell_ok(
+        "hyprctl eval \"hl.monitor({output='SPAN2', mode='1920x1080@60', position='1280x0', scale=2})\" >/dev/null");
+    sleep_ms(200);
+    st = rot_wl_open(&mcap);
+    assert(st == ROT_OK);
+    st = rot_screen_stream_open(mcap, &mcfg, &s);
+    assert(st == ROT_ERR_MIXED_SCALE);
+    rot_wl_close(mcap);
+
+    run_shell_ok("hyprctl output remove SPAN2 >/dev/null");
+    printf("PASS multi_monitor_spanning: 2-output 1.5x capture + 10fps pacing (%d frames/550ms) + mixed-scale check\n",
+           got);
+}
+
 static void test_full_output_memory(rot_wl_capture *cap, client_proc *cli) {
     rot_rect full = {.x = 0, .y = 0, .width = cli->log_w, .height = cli->log_h};
     rot_screen_stream *s = NULL;
     rot_screen_stream_config cfg = {.region = full, .max_fps = 0.0};
-    assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+    rot_status st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
     rot_frame f = {0};
-    assert(rot_screen_stream_next(s, 500, &f) == ROT_OK);
+    st = rot_screen_stream_next(s, 500, &f);
+    assert(st == ROT_OK);
     assert(f.width == cli->phys_w && f.height == cli->phys_h);
     assert(frame_matches_pattern(&f, 200U, 0U, 0U));
     long hwm = 0;
@@ -527,7 +734,8 @@ int main(int argc, char **argv) {
     client_start(argv[1], &cli);
 
     rot_wl_capture *cap = NULL;
-    assert(rot_wl_open(&cap) == ROT_OK);
+    rot_status st = rot_wl_open(&cap);
+    assert(st == ROT_OK);
     rot_wl_caps caps = rot_wl_capabilities(cap);
     assert(caps.has_ext_image_copy && caps.has_wlr_screencopy && caps.output_count >= 1U);
 
@@ -535,6 +743,7 @@ int main(int argc, char **argv) {
     printf("stream-test: phys=%ux%u log=%ux%u scale=%.2f\n", cli.phys_w, cli.phys_h, cli.log_w, cli.log_h, scale);
 
     test_idle_and_distinct(cap, &cli, scale);
+    test_prepare_and_cancel_poll(cap, &cli, scale);
     test_offsets_and_grab(cap, &cli, scale);
     test_subdamage_and_max_fps(cap, &cli, scale);
     test_stream_60fps_and_memory(cap, &cli, scale);
@@ -544,6 +753,7 @@ int main(int argc, char **argv) {
     test_mode_change(cap, scale);
     if (fabs(scale - 1.0) < 0.01) {
         test_rotated_output(&cli);
+        test_scale_1_5_and_multi_monitor(&cli);
     }
 
     rot_wl_close(cap);

@@ -5,11 +5,13 @@
 
 typedef struct rot_overlay rot_overlay;
 
-/* Opens 4 outside-the-region synced plain-fill strips via umber-shell ush_layer (1px outward gap). */
+/* Opens outside-the-region synced border strips across all intersecting outputs (1px outward gap). */
 rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint32_t border_width, uint32_t locked_rgba,
                             uint32_t lost_rgba, rot_overlay **out);
+/* Opens border strips for a global logical region across all intersecting outputs. */
+rot_status rot_overlay_open_region(rot_rect global_region, uint32_t border_width, uint32_t locked_rgba,
+                                   uint32_t lost_rgba, rot_overlay **out);
 void rot_overlay_set_locked(rot_overlay *ov, bool locked);
-void rot_overlay_poll(rot_overlay *ov);
 /* Prepares the overlay Wayland fd for caller poll(); returns fd >= 0 or -1 when unavailable. */
 int rot_overlay_prepare_poll(rot_overlay *ov, short *out_events);
 void rot_overlay_finish_poll(rot_overlay *ov, short revents);

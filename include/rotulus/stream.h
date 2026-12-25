@@ -43,18 +43,14 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
 void rot_screen_stream_close(rot_screen_stream *stream);
 /* Output scale resolved for the stream's region (1.0 when unknown). */
 double rot_screen_stream_scale(const rot_screen_stream *stream);
-/*
- * Waits at most timeout_ms. ROT_OK lends a frame until the next call; ROT_ERR_EMPTY means nothing changed
- * in time and the request stays pending; ROT_ERR_CANCELLED means a signal arrived.
- */
+/* Waits up to timeout_ms; ROT_OK lends a frame, ROT_ERR_EMPTY times out, ROT_ERR_CANCELLED on signal. */
 rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot_frame *out);
-/*
- * Integrates the stream with a caller's poll() loop. Every ROT_OK from prepare_poll must be paired with
- * finish_poll before calling next, prepare_poll, or relying on Wayland events again.
- */
+/* Integrates with caller poll(); every ROT_OK must pair with finish_poll or cancel_poll. */
 rot_status rot_screen_stream_prepare_poll(rot_screen_stream *stream, int *out_fd, short *out_events,
                                           int *out_timeout_ms);
 rot_status rot_screen_stream_finish_poll(rot_screen_stream *stream, short revents, rot_frame *out);
+/* Releases a prepared Wayland read without dispatching or advancing capture state. */
+void rot_screen_stream_cancel_poll(rot_screen_stream *stream);
 
 #ifdef __cplusplus
 }

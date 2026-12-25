@@ -319,7 +319,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
     (void)ver;
     app_state *app = data;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
-        app->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4U);
+        uint32_t v = ver < 4U ? ver : 4U;
+        app->compositor = wl_registry_bind(reg, name, &wl_compositor_interface, v);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         app->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1U);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
@@ -456,6 +457,7 @@ int main(void) {
     size_t line_len = 0U;
     int wl_fd = wl_display_get_fd(app.display);
     while (!app.quit) {
+        bool read_prepared = false;
         while (wl_display_prepare_read(app.display) != 0) {
             if (wl_display_dispatch_pending(app.display) < 0) {
                 app.quit = true;
@@ -463,9 +465,9 @@ int main(void) {
             }
         }
         if (app.quit) {
-            wl_display_cancel_read(app.display);
             break;
         }
+        read_prepared = true;
         wl_display_flush(app.display);
         struct pollfd pfds[2] = {
             {.fd = wl_fd, .events = POLLIN},
@@ -473,7 +475,9 @@ int main(void) {
         };
         int rc = poll(pfds, 2U, -1);
         if (rc < 0) {
-            wl_display_cancel_read(app.display);
+            if (read_prepared) {
+                wl_display_cancel_read(app.display);
+            }
             if (errno == EINTR) {
                 continue;
             }
@@ -483,7 +487,7 @@ int main(void) {
             if (wl_display_read_events(app.display) < 0 || wl_display_dispatch_pending(app.display) < 0) {
                 break;
             }
-        } else {
+        } else if (read_prepared) {
             wl_display_cancel_read(app.display);
         }
         if ((pfds[1].revents & (POLLIN | POLLHUP)) != 0) {
