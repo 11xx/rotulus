@@ -1443,7 +1443,7 @@ static bool held_periodic_step_ok(double best_d, double sec_d, const periodic_la
         }
     }
     double max_step = min_period < 1e20 ? fmin(48.0, 0.35 * min_period) : 48.0;
-    return best_d >= 4.0 && best_d <= max_step && sec_d >= 2.2 * best_d;
+    return best_d >= 4.0 && best_d <= max_step && sec_d >= 80.0 && sec_d >= 2.5 * best_d;
 }
 
 static rot_status settle_recovered_periodic(rot_page *page, rot_canvas *canvas, uint32_t part_id, bool is_held,
@@ -1587,6 +1587,44 @@ static rot_status recover_exact_from_motion(rot_page *page, rot_canvas *canvas, 
     return ROT_OK;
 }
 
+static rot_status verify_approx_not_periodic(rot_page *page, rot_canvas *canvas, uint32_t part_id, int32_t ix,
+                                             int32_t iy, bool upgraded_exact, double eq_hint, const uint8_t *curr_mask,
+                                             bool *out_ok, bool *out_periodic) {
+    *out_ok = true;
+    if (upgraded_exact) {
+        bool unique = true;
+        bool amb = false;
+        rot_status st = verify_exact_unique(page, part_id, ix, iy, 0.995, curr_mask, &unique, &amb);
+        if (st != ROT_OK) {
+            return st;
+        }
+        if (!unique) {
+            *out_ok = false;
+            if (out_periodic != NULL && amb) {
+                *out_periodic = true;
+            }
+        }
+        return ROT_OK;
+    }
+    rot_status st = rot_page_read_ref(page, canvas, ix, iy);
+    if (st != ROT_OK) {
+        return st;
+    }
+    const uint8_t *chk_mask = get_ref_mask(page);
+    bool canvas_rival = false;
+    st = check_canvas_periodic_rivals(page, canvas, ix, iy, eq_hint, chk_mask, curr_mask, &canvas_rival);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (canvas_rival) {
+        *out_ok = false;
+        if (out_periodic != NULL) {
+            *out_periodic = true;
+        }
+    }
+    return ROT_OK;
+}
+
 static rot_status estimate_against_canvas(rot_page *page, rot_canvas *canvas, uint32_t part_id, int32_t ax, int32_t ay,
                                           const rot_motion_hint *hint, const uint8_t *curr_mask, bool allow_exact_rec,
                                           bool is_held, rot_match_hit *out, bool *out_found, bool *out_periodic) {
@@ -1645,6 +1683,15 @@ static rot_status estimate_against_canvas(rot_page *page, rot_canvas *canvas, ui
             fy = (double)uy;
         } else if (ust != ROT_OK) {
             return ust;
+        }
+    }
+
+    if (!is_held && (page->state == ROT_STATE_LOST || !is_near_active(page, part_id, ix, iy))) {
+        bool non_periodic = true;
+        st = verify_approx_not_periodic(page, canvas, part_id, ix, iy, upgraded_exact, est.agreement, curr_mask,
+                                        &non_periodic, out_periodic);
+        if (st != ROT_OK || !non_periodic) {
+            return st;
         }
     }
 
