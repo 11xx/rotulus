@@ -1,10 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "engine/page.h"
 
 #include <assert.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 typedef struct rng_state {
     uint64_t s;
@@ -893,6 +897,357 @@ static void test_narrow_terminal_prefix_jump(void) {
     doc_free(&d);
 }
 
+/* Post-spill live ENOSPC/EFBIG failure must still finish and read back cleanly via read-bypass. */
+static void test_post_spill_enospc_finish(void) {
+    synth_doc d = make_rich_doc(256, 2400, 901, 12);
+    rot_page_config cfg = {
+        .memory_bytes = 2U * 1024U * 1024U,
+        .spill_dir = NULL,
+    };
+    rot_page *page = NULL;
+    assert(rot_page_open(&cfg, &page) == ROT_OK);
+
+    rot_page_step s = {0};
+    uint32_t y = 0U;
+    uint32_t spilled_y = 0U;
+    for (; y <= 2000U; y += 80U) {
+        rot_frame f = doc_view(&d, 0U, y, 256U, 200U);
+        assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED);
+        if (rot_page_statistics(page).spilled_bytes > 0U) {
+            spilled_y = y;
+            y += 80U;
+            break;
+        }
+    }
+    uint64_t cur_spilled = rot_page_statistics(page).spilled_bytes;
+    assert(cur_spilled > 0U && spilled_y > 0U);
+
+    struct rlimit old_lim = {0};
+    assert(getrlimit(RLIMIT_FSIZE, &old_lim) == 0);
+    void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit tight = {.rlim_cur = (rlim_t)cur_spilled, .rlim_max = old_lim.rlim_max};
+    assert(setrlimit(RLIMIT_FSIZE, &tight) == 0);
+
+    bool hit_err = false;
+    for (; y <= 2200U; y += 80U) {
+        rot_frame f = doc_view(&d, 0U, y, 256U, 200U);
+        rot_page_step prev = s;
+        rot_status st = rot_page_add(page, &f, &s);
+        if (st == ROT_ERR_IO || st == ROT_ERR_NO_SPACE) {
+            assert(s.event == prev.event && s.x == prev.x && s.y == prev.y);
+            hit_err = true;
+            break;
+        }
+        assert(st == ROT_OK && s.event == ROT_PAGE_FOLLOWED);
+    }
+    assert(hit_err);
+
+    /* Keep tight RLIMIT_FSIZE active through finish and full readback to prove zero spill writes on salvage. */
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    assert(src.width == 256U && src.height >= spilled_y + 200U);
+    uint8_t *whole = read_whole_source(&src);
+    assert_doc_equal(whole, src.width, src.height, &d, 0U, 0U);
+
+    assert(setrlimit(RLIMIT_FSIZE, &old_lim) == 0);
+    signal(SIGXFSZ, old_sig);
+    free(whole);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
+/* Low-texture (gradient < 16 everywhere) brightness flicker must snap to 0 px exact with no 1 px slip. */
+static void test_low_texture_flicker_exact(void) {
+    synth_doc d = doc_alloc(240, 560);
+    /* Bilinear random 6x6 grid: aperiodic high block variance (> 9) with every 1-px gradient <= 11 (< 16). */
+    enum {
+        CELL = 6,
+        GW = 41,
+        GH = 95,
+    };
+    uint8_t grid[GH][GW];
+    rng_state rng = {.s = 606};
+    for (uint32_t gy = 0; gy < GH; ++gy) {
+        for (uint32_t gx = 0; gx < GW; ++gx) {
+            grid[gy][gx] = (uint8_t)rng_range(&rng, 136U, 200U);
+        }
+    }
+    for (uint32_t y = 0; y < 560U; ++y) {
+        uint32_t gy = y / CELL;
+        double ty = (double)(y % CELL) / (double)CELL;
+        for (uint32_t x = 0; x < 240U; ++x) {
+            uint32_t gx = x / CELL;
+            double tx = (double)(x % CELL) / (double)CELL;
+            double v0 = (1.0 - tx) * grid[gy][gx] + tx * grid[gy][gx + 1U];
+            double v1 = (1.0 - tx) * grid[gy + 1U][gx] + tx * grid[gy + 1U][gx + 1U];
+            uint8_t c = (uint8_t)llround((1.0 - ty) * v0 + ty * v1);
+            uint8_t *p = d.rgba + ((size_t)y * 240U + x) * 4U;
+            p[0] = c;
+            p[1] = c;
+            p[2] = c;
+            p[3] = 255U;
+        }
+    }
+
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    uint8_t *buf = malloc((size_t)240 * 240 * 4U);
+    assert(buf != NULL);
+
+    for (uint32_t i = 0; i <= 10U; ++i) {
+        uint32_t y = i * 24U;
+        int delta = (i & 1U) != 0U ? 1 : -1;
+        for (uint32_t r = 0; r < 240U; ++r) {
+            const uint8_t *sr = d.rgba + (size_t)(y + r) * 240U * 4U;
+            uint8_t *dr = buf + (size_t)r * 240U * 4U;
+            for (uint32_t x = 0; x < 240U; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    int v = (int)sr[x * 4U + (size_t)c] + delta;
+                    dr[x * 4U + (size_t)c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+                dr[x * 4U + 3U] = 255U;
+            }
+        }
+        rot_frame f = {.width = 240, .height = 240, .stride = 240 * 4U, .pixels = buf};
+        rot_page_step s = {0};
+        assert(rot_page_add(page, &f, &s) == ROT_OK);
+        assert(s.event == ROT_PAGE_FOLLOWED && s.x == 0 && s.y == (int32_t)y && s.exact);
+    }
+
+    free(buf);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
+/* Short-clip frame-0 center occluder, stationary 1-frame occluder, and outer-edge moving overlay are rejected. */
+static void test_short_clip_occluder_and_edge_overlay(void) {
+    synth_doc d = make_rich_doc(240, 480, 707, 12);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    uint8_t *buf = malloc((size_t)240 * 240 * 4U);
+    assert(buf != NULL);
+
+    /* 4-frame scroll: frame-0 center occluder (q=255), plus moving overlay in outer-left q<80 band on frames 1..3. */
+    for (uint32_t i = 0; i < 4U; ++i) {
+        uint32_t y = i * 32U;
+        for (uint32_t r = 0; r < 240U; ++r) {
+            memcpy(buf + (size_t)r * 240U * 4U, d.rgba + (size_t)(y + r) * 240U * 4U, 240U * 4U);
+        }
+        if (i == 0U) {
+            for (uint32_t r = 112; r < 128; ++r) {
+                for (uint32_t x = 112; x < 128; ++x) {
+                    uint8_t *p = buf + ((size_t)r * 240U + x) * 4U;
+                    p[0] = 12U;
+                    p[1] = 12U;
+                    p[2] = 12U;
+                }
+            }
+        } else {
+            uint32_t ox = 16U + (i & 1U) * 10U;
+            uint32_t oy = 60U + i * 24U;
+            for (uint32_t r = oy; r < oy + 14U; ++r) {
+                for (uint32_t x = ox; x < ox + 14U; ++x) {
+                    uint8_t *p = buf + ((size_t)r * 240U + x) * 4U;
+                    p[0] = 18U;
+                    p[1] = 22U;
+                    p[2] = 26U;
+                }
+            }
+        }
+        rot_frame f = {.width = 240, .height = 240, .stride = 240 * 4U, .pixels = buf};
+        rot_page_step s = {0};
+        assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.y == (int32_t)y && s.exact);
+    }
+
+    /* Stationary frame at y=96 with a 1-frame dark occluder must not overwrite clean background. */
+    for (uint32_t r = 0; r < 240U; ++r) {
+        memcpy(buf + (size_t)r * 240U * 4U, d.rgba + (size_t)(96U + r) * 240U * 4U, 240U * 4U);
+    }
+    for (uint32_t r = 100; r < 116; ++r) {
+        for (uint32_t x = 100; x < 116; ++x) {
+            uint8_t *p = buf + ((size_t)r * 240U + x) * 4U;
+            p[0] = 10U;
+            p[1] = 10U;
+            p[2] = 10U;
+        }
+    }
+    rot_frame sf = {.width = 240, .height = 240, .stride = 240 * 4U, .pixels = buf};
+    rot_page_step s = {0};
+    assert(rot_page_add(page, &sf, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.y == 96 && s.exact);
+
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    uint8_t *whole = read_whole_source(&src);
+    assert_doc_equal(whole, src.width, src.height, &d, 0U, 0U);
+
+    free(whole);
+    free(buf);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
+/* BGR input frames must produce exact RGB output and identical-frame detection. */
+static void test_bgr_frames(void) {
+    synth_doc rgb = make_rich_doc(240, 480, 808, 12);
+    synth_doc bgr = doc_alloc(240, 480);
+    for (size_t i = 0; i < (size_t)240 * 480; ++i) {
+        bgr.rgba[i * 4U + 0U] = rgb.rgba[i * 4U + 2U];
+        bgr.rgba[i * 4U + 1U] = rgb.rgba[i * 4U + 1U];
+        bgr.rgba[i * 4U + 2U] = rgb.rgba[i * 4U + 0U];
+        bgr.rgba[i * 4U + 3U] = 255U;
+    }
+
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step s = {0};
+    for (uint32_t y = 0; y <= 240U; y += 60U) {
+        rot_frame f = doc_view(&bgr, 0U, y, 240U, 200U);
+        f.bgr = true;
+        assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.y == (int32_t)y && s.exact);
+        if (y == 60U) {
+            assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_SAME);
+        }
+    }
+
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    uint8_t *whole = read_whole_source(&src);
+    assert_doc_equal(whole, src.width, src.height, &rgb, 0U, 0U);
+
+    free(whole);
+    rot_page_close(page);
+    doc_free(&bgr);
+    doc_free(&rgb);
+}
+
+/* rot_page_live_info reports state, alive part count, and active part dimensions live. */
+static void test_live_info(void) {
+    rot_page_live info = {.parts = 99U, .active_width = 99U, .active_height = 99U, .state = ROT_STATE_LOST};
+    rot_page_live_info(NULL, &info);
+    assert(info.parts == 0U && info.active_width == 0U && info.active_height == 0U && info.state == ROT_STATE_EMPTY);
+
+    synth_doc d = make_rich_doc(240, 1000, 818, 12);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_live_info(page, NULL);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 0U && info.state == ROT_STATE_EMPTY);
+
+    rot_page_step s = {0};
+    rot_frame f0 = doc_view(&d, 0U, 0U, 240U, 200U);
+    assert(rot_page_add(page, &f0, &s) == ROT_OK);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 1U && info.active_width == 240U && info.active_height == 200U &&
+           info.state == ROT_STATE_TRACKING);
+
+    rot_frame f1 = doc_view(&d, 0U, 60U, 240U, 200U);
+    assert(rot_page_add(page, &f1, &s) == ROT_OK);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 1U && info.active_width == 240U && info.active_height == 260U &&
+           info.state == ROT_STATE_TRACKING);
+
+    rot_frame j0 = doc_view(&d, 0U, 600U, 240U, 200U);
+    assert(rot_page_add(page, &j0, &s) == ROT_OK && s.event == ROT_PAGE_LOST);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 1U && info.state == ROT_STATE_LOST);
+
+    rot_frame j1 = doc_view(&d, 0U, 640U, 240U, 200U);
+    assert(rot_page_add(page, &j1, &s) == ROT_OK && s.event == ROT_PAGE_BROKEN);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 2U && info.active_width == 240U && info.active_height == 240U &&
+           info.state == ROT_STATE_TRACKING);
+
+    rot_page_close(page);
+    doc_free(&d);
+}
+
+/* Tiny and non-multiple-of-8 viewports stitch and finish cleanly without boundary UB. */
+static void test_tiny_and_non_mult8_viewports(void) {
+    synth_doc d = make_rich_doc(260, 260, 828, 4);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step s = {0};
+
+    rot_frame a0 = doc_view(&d, 0U, 0U, 133U, 117U);
+    rot_frame a1 = doc_view(&d, 17U, 23U, 133U, 117U);
+    rot_frame a2 = doc_view(&d, 34U, 46U, 133U, 117U);
+    assert(rot_page_add(page, &a0, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.exact);
+    assert(rot_page_add(page, &a1, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.x == 17 && s.y == 23 && s.exact);
+    assert(rot_page_add(page, &a2, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.x == 34 && s.y == 46 && s.exact);
+
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    assert(src.width == 167U && src.height == 163U && src.has_unseen);
+    uint8_t *whole = read_whole_source(&src);
+    assert_doc_equal(whole, src.width, src.height, &d, 0U, 0U);
+    free(whole);
+    rot_page_close(page);
+
+    /* Tiny 2x2 viewport exercises minimal ramp and blank/finish paths cleanly. */
+    rot_page *tiny = NULL;
+    assert(rot_page_open(NULL, &tiny) == ROT_OK);
+    rot_frame t0 = doc_view(&d, 4U, 4U, 2U, 2U);
+    assert(rot_page_add(tiny, &t0, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED);
+    assert(rot_page_add(tiny, &t0, &s) == ROT_OK && s.event == ROT_PAGE_SAME);
+    rot_row_source tsrc = {0};
+    assert(rot_page_finish(tiny, false, 1.0, &tsrc) == ROT_OK);
+    assert(tsrc.width == 2U && tsrc.height == 2U && !tsrc.has_unseen);
+    uint8_t *twhole = read_whole_source(&tsrc);
+    assert_doc_equal(twhole, 2U, 2U, &d, 4U, 4U);
+    free(twhole);
+    rot_page_close(tiny);
+    doc_free(&d);
+}
+
+/* A single bridge frame overlapping 3 parts must merge all 3 into Part 0 atomically. */
+static void test_multiway_join(void) {
+    synth_doc d = make_rich_doc(640, 640, 838, 8);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step s = {0};
+
+    /* Part 0: [0..240) x [0..260). */
+    rot_frame p0a = doc_view(&d, 0U, 0U, 240U, 240U);
+    rot_frame p0b = doc_view(&d, 0U, 20U, 240U, 240U);
+    assert(rot_page_add(page, &p0a, &s) == ROT_OK && s.part == 0U);
+    assert(rot_page_add(page, &p0b, &s) == ROT_OK && s.part == 0U);
+
+    /* Part 1: [320..560) x [0..260). */
+    rot_frame p1a = doc_view(&d, 320U, 0U, 240U, 240U);
+    rot_frame p1b = doc_view(&d, 320U, 20U, 240U, 240U);
+    assert(rot_page_add(page, &p1a, &s) == ROT_OK && s.event == ROT_PAGE_LOST);
+    assert(rot_page_add(page, &p1b, &s) == ROT_OK && s.event == ROT_PAGE_BROKEN && s.part == 1U);
+
+    /* Part 2: [160..400) x [320..580). */
+    rot_frame p2a = doc_view(&d, 160U, 320U, 240U, 240U);
+    rot_frame p2b = doc_view(&d, 160U, 340U, 240U, 240U);
+    assert(rot_page_add(page, &p2a, &s) == ROT_OK && s.event == ROT_PAGE_LOST);
+    assert(rot_page_add(page, &p2b, &s) == ROT_OK && s.event == ROT_PAGE_BROKEN && s.part == 2U);
+
+    rot_page_live info = {0};
+    rot_page_live_info(page, &info);
+    assert(info.parts == 3U);
+
+    /* Bridge frame at (160, 140) overlaps Parts 0, 1, and 2 simultaneously. */
+    rot_frame bridge = doc_view(&d, 160U, 140U, 240U, 240U);
+    assert(rot_page_add(page, &bridge, &s) == ROT_OK);
+    assert(s.event == ROT_PAGE_JOINED && s.part == 0U && s.x == 160 && s.y == 140 && s.exact);
+    rot_page_live_info(page, &info);
+    assert(info.parts == 1U);
+
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    size_t pcount = 0U;
+    (void)rot_page_parts(page, &pcount);
+    assert(pcount == 1U && src.width == 560U && src.height == 580U);
+    uint8_t *whole = read_whole_source(&src);
+    assert_doc_equal(whole, src.width, src.height, &d, 0U, 0U);
+
+    free(whole);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
 int main(void) {
     test_rule1_same();
     test_rule2_ambiguity_and_continuity();
@@ -907,6 +1262,13 @@ int main(void) {
     test_autohide_header_clean();
     test_flicker_and_moving_pointer();
     test_narrow_terminal_prefix_jump();
+    test_post_spill_enospc_finish();
+    test_low_texture_flicker_exact();
+    test_short_clip_occluder_and_edge_overlay();
+    test_bgr_frames();
+    test_live_info();
+    test_tiny_and_non_mult8_viewports();
+    test_multiway_join();
     printf("test_page: all tests passed\n");
     return 0;
 }

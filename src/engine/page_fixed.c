@@ -123,9 +123,33 @@ typedef struct cell_metrics {
     uint32_t sum_view_diff;
     corr_accum fwd;
     corr_accum bwd;
+    int32_t bdx;
+    int32_t bdy;
+    bool use_bwd;
     uint8_t static_min;
     uint8_t static_max;
 } cell_metrics;
+
+typedef struct moved_cell_stats {
+    bool has_prev;
+    uint32_t valid;
+    uint32_t exact_same_ref;
+    uint32_t exact_same_prev;
+    uint32_t diff_ref;
+    uint32_t agree_prev;
+    uint32_t strong_diff;
+    uint32_t strong_agree_prev;
+    uint32_t same_view;
+    uint8_t min_diff_q;
+    uint8_t min_strong_q;
+    uint8_t cmin;
+    uint8_t cmax;
+    uint8_t rmin;
+    uint8_t rmax;
+    uint32_t mono_fade;
+    uint32_t same_non_bg;
+    uint32_t large_diff_px;
+} moved_cell_stats;
 
 static void corr_add(corr_accum *c, uint32_t a, uint32_t b) {
     c->n++;
@@ -186,7 +210,7 @@ static bool corr_is_blank_bg(const corr_accum *c, uint8_t page_bg) {
 
 static bool cell_is_unseen_in_ref(const rot_page *page, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
-        const uint8_t *pq = page->ref_mask + (size_t)y * page->width;
+        const uint8_t *pq = page->ref_qual + (size_t)y * page->width;
         for (uint32_t x = x0; x < x1; ++x) {
             if (pq[x] >= 2U) {
                 return false;
@@ -264,14 +288,84 @@ static bool find_bwd_shift(const rot_page *page, const rot_part_rec *part, int32
     return false;
 }
 
-static cell_metrics measure_cell(const rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
-                                 uint32_t cy, int32_t dx, int32_t dy, bool exact) {
-    cell_metrics m = {
-        .fwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
-        .bwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
-        .static_min = 255U,
-        .static_max = 0U,
-    };
+static uint32_t abs_diff_u8(uint8_t a, uint8_t b) {
+    return a > b ? (uint32_t)(a - b) : (uint32_t)(b - a);
+}
+
+static inline void accum_moved_pixel(moved_cell_stats *s, uint8_t vc, uint8_t vp, uint8_t vr, uint8_t qv, uint8_t vp_sh,
+                                     uint8_t page_bg) {
+    s->valid++;
+    if (vc < s->cmin) {
+        s->cmin = vc;
+    }
+    if (vc > s->cmax) {
+        s->cmax = vc;
+    }
+    if (vr < s->rmin) {
+        s->rmin = vr;
+    }
+    if (vr > s->rmax) {
+        s->rmax = vr;
+    }
+    if (s->has_prev && vc == vp_sh) {
+        s->exact_same_prev++;
+    }
+    if (vc == vr) {
+        s->exact_same_ref++;
+        if (abs_diff_u8(vc, page_bg) >= 16U) {
+            s->same_non_bg++;
+        }
+        return;
+    }
+    uint32_t dref = abs_diff_u8(vc, vr);
+    s->diff_ref++;
+    if (dref >= 24U) {
+        s->large_diff_px++;
+    }
+    if (qv < s->min_diff_q) {
+        s->min_diff_q = qv;
+    }
+    if (vc == vp) {
+        s->same_view++;
+    }
+    if (s->has_prev) {
+        if (vc == vp_sh) {
+            s->agree_prev++;
+        } else {
+            uint32_t dc_bg = abs_diff_u8(vc, page_bg);
+            uint32_t dp_bg = abs_diff_u8(vp_sh, page_bg);
+            uint32_t dr_bg = abs_diff_u8(vr, page_bg);
+            if (((vc < vp_sh && vp_sh < vr) || (vc > vp_sh && vp_sh > vr)) && dc_bg > dp_bg && dp_bg > dr_bg) {
+                s->mono_fade++;
+            }
+        }
+    }
+    if (dref >= 8U) {
+        s->strong_diff++;
+        if (qv < s->min_strong_q) {
+            s->min_strong_q = qv;
+        }
+        if (s->has_prev && abs_diff_u8(vc, vp_sh) <= 3U) {
+            s->strong_agree_prev++;
+        }
+    }
+}
+
+static inline void accum_static_contra(cell_metrics *m, uint8_t vc, uint32_t diff, uint32_t tol_strong) {
+    if (diff >= tol_strong) {
+        m->static_strong_px++;
+    }
+    if (vc < m->static_min) {
+        m->static_min = vc;
+    }
+    if (vc > m->static_max) {
+        m->static_max = vc;
+    }
+}
+
+static void measure_and_scan_cell(const rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
+                                  uint32_t cy, int32_t dx, int32_t dy, bool exact, bool scan_moved, uint8_t page_bg,
+                                  cell_metrics *out_m, moved_cell_stats *out_s) {
     uint32_t x0 = cx * ROT_FIXED_CELL;
     uint32_t y0 = cy * ROT_FIXED_CELL;
     uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
@@ -283,30 +377,44 @@ static cell_metrics measure_cell(const rot_page *page, const rot_part_rec *part,
     int32_t bdx = dx;
     int32_t bdy = dy;
     bool use_bwd = find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &bdx, &bdy);
+    cell_metrics m = {
+        .fwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
+        .bwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
+        .bdx = bdx,
+        .bdy = bdy,
+        .use_bwd = use_bwd,
+        .static_min = 255U,
+    };
+
+    int64_t sx0 = (int64_t)x0 + (int64_t)dx;
+    int64_t sy0 = (int64_t)y0 + (int64_t)dy;
+    bool has_prev_sh = scan_moved && sx0 >= 0 && sy0 >= 0 && sx0 + (int64_t)(x1 - x0) <= (int64_t)page->width &&
+                       sy0 + (int64_t)(y1 - y0) <= (int64_t)page->height;
+    moved_cell_stats s = {
+        .has_prev = has_prev_sh, .min_diff_q = 255U, .min_strong_q = 255U, .cmin = 255U, .rmin = 255U};
 
     for (uint32_t y = y0; y < y1; ++y) {
         size_t off = (size_t)y * page->width;
         const uint8_t *pc = page->curr_plane.luma + off;
         const uint8_t *pp = page->prev_plane.luma + off;
         const uint8_t *pr = page->ref_plane.luma + off;
-        const uint8_t *pq = page->ref_mask + off;
+        const uint8_t *pq = page->ref_qual + off;
         const uint8_t *pb = use_bwd ? page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)bdy) * page->width : NULL;
+        const uint8_t *psh =
+            has_prev_sh ? page->prev_plane.luma + (size_t)((int64_t)y + (int64_t)dy) * page->width : NULL;
         for (uint32_t x = x0; x < x1; ++x) {
-            uint32_t vc = pc[x];
-            uint32_t vp = pp[x];
-            uint32_t dv = vc > vp ? vc - vp : vp - vc;
+            uint8_t vc = pc[x];
+            uint8_t vp = pp[x];
+            uint32_t dv = abs_diff_u8(vc, vp);
             bool is_same = dv <= tol_same;
             m.pixels++;
             m.sum_view_diff += dv;
-            if (is_same) {
-                m.same_px++;
-            }
-            if (dv <= 14U) {
-                m.glass_same_px++;
-            }
-            if (pq[x] >= 2U) {
-                uint32_t vr = pr[x];
-                uint32_t dr = vc > vr ? vc - vr : vr - vc;
+            m.same_px += is_same ? 1U : 0U;
+            m.glass_same_px += dv <= 14U ? 1U : 0U;
+            uint8_t qv = pq[x];
+            if (qv >= 2U) {
+                uint8_t vr = pr[x];
+                uint32_t dr = abs_diff_u8(vc, vr);
                 m.valid_fwd++;
                 m.sum_fwd_diff += dr;
                 corr_add(&m.fwd, vc, vr);
@@ -314,39 +422,30 @@ static cell_metrics measure_cell(const rot_page *page, const rot_part_rec *part,
                     m.fwd_contra_px++;
                     if (is_same) {
                         m.static_fwd_px++;
-                        if (dr >= tol_strong) {
-                            m.static_strong_px++;
-                        }
-                        if (vc < m.static_min) {
-                            m.static_min = (uint8_t)vc;
-                        }
-                        if (vc > m.static_max) {
-                            m.static_max = (uint8_t)vc;
-                        }
+                        accum_static_contra(&m, vc, dr, tol_strong);
                     }
+                }
+                if (scan_moved) {
+                    uint8_t vp_sh = has_prev_sh ? psh[(size_t)((int64_t)x + (int64_t)dx)] : 0U;
+                    accum_moved_pixel(&s, vc, vp, vr, qv, vp_sh, page_bg);
                 }
             }
             if (use_bwd) {
-                uint32_t vb = pb[(size_t)((int64_t)x - (int64_t)bdx)];
-                uint32_t db = vp > vb ? vp - vb : vb - vp;
+                uint8_t vb = pb[(size_t)((int64_t)x - (int64_t)bdx)];
+                uint32_t db = abs_diff_u8(vp, vb);
                 m.sum_bwd_diff += db;
                 corr_add(&m.bwd, vp, vb);
                 if (is_same && db >= tol_contra) {
                     m.static_bwd_px++;
-                    if (db >= tol_strong) {
-                        m.static_strong_px++;
-                    }
-                    if (vc < m.static_min) {
-                        m.static_min = (uint8_t)vc;
-                    }
-                    if (vc > m.static_max) {
-                        m.static_max = (uint8_t)vc;
-                    }
+                    accum_static_contra(&m, vc, db, tol_strong);
                 }
             }
         }
     }
-    return m;
+    *out_m = m;
+    if (out_s != NULL) {
+        *out_s = s;
+    }
 }
 
 static uint8_t cell_max_view_qual(const rot_page *page, uint32_t cx, uint32_t cy) {
@@ -414,6 +513,7 @@ static rot_status distrust_cell_history(rot_page *page, rot_part_rec *part, uint
         }
         /* Only distrust if no strictly better sighting replaced this cell and canvas still resembles it. */
         if (max_cq > 1U && max_cq <= max_vq && match_px >= 1U) {
+            rot_page_invalidate_ref_cache(page);
             st = rot_canvas_distrust(part->canvas, box);
             if (st != ROT_OK) {
                 return st;
@@ -434,7 +534,7 @@ static bool cell_has_fixed_neighbour(const rot_page *page, uint32_t cx, uint32_t
                 continue;
             }
             /* Only consult cells already confirmed before this pass so promotion cannot cascade in one frame. */
-            if ((page->cells[(size_t)ny * page->cells_w + nx].flags & 2U) != 0U) {
+            if ((page->cells[(size_t)ny * page->cells_w + nx].flags & ROT_CELL_FLAG_PREV_FIXED) != 0U) {
                 return true;
             }
         }
@@ -473,10 +573,6 @@ uint8_t rot_page_estimate_bg(const rot_page *page) {
         }
     }
     return (uint8_t)best_v;
-}
-
-static uint32_t abs_diff_u8(uint8_t a, uint8_t b) {
-    return a > b ? (uint32_t)(a - b) : (uint32_t)(b - a);
 }
 
 static bool edge_fade_rows_ramp(const uint8_t *co, const uint8_t *cm, const uint8_t *ci, const uint8_t *ro,
@@ -574,37 +670,44 @@ static bool plane_pair_is_edge_fade(const rot_page *page, const uint8_t *a_luma,
         page_bg, a_between, b_between);
 }
 
-static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
-                                        uint32_t cy, int32_t dx, int32_t dy, bool exact, bool on_edge,
-                                        uint8_t page_bg) {
+static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, uint32_t cx, uint32_t cy, bool exact,
+                                        bool on_edge, uint8_t page_bg, const cell_metrics *m, bool *out_fwd_true_fade,
+                                        bool *out_curr_faded, bool *out_curr_is_bg) {
     size_t idx = (size_t)cy * page->cells_w + cx;
     rot_cell_state *cs = &page->cells[idx];
-    cell_metrics m = measure_cell(page, part, px, py, cx, cy, dx, dy, exact);
     uint32_t min_core = exact ? 16U : 24U;
-    uint32_t static_contra = m.static_fwd_px > m.static_bwd_px ? m.static_fwd_px : m.static_bwd_px;
-    uint32_t static_range = m.static_max >= m.static_min ? (uint32_t)(m.static_max - m.static_min) : 0U;
+    uint32_t static_contra = m->static_fwd_px > m->static_bwd_px ? m->static_fwd_px : m->static_bwd_px;
+    uint32_t static_range = m->static_max >= m->static_min ? (uint32_t)(m->static_max - m->static_min) : 0U;
     bool mostly_same =
-        m.pixels > 0U && (m.same_px * 4U >= m.pixels * 3U) && (exact || m.sum_view_diff <= m.pixels * 5U);
+        m->pixels > 0U && (m->same_px * 4U >= m->pixels * 3U) && (exact || m->sum_view_diff <= m->pixels * 5U);
     bool near_fixed = exact && !on_edge && cell_has_fixed_neighbour(page, cx, cy);
-    bool fwd_fade = corr_is_fade(&m.fwd, true) || corr_is_blank_bg(&m.fwd, page_bg) ||
-                    plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma, page->ref_mask, 0, 0, cx,
-                                            cy, &m.fwd, page_bg, true);
-    bool bwd_fade = corr_is_fade(&m.bwd, false) || corr_is_blank_bg(&m.bwd, page_bg) ||
-                    plane_pair_is_edge_fade(page, page->prev_plane.luma, page->curr_plane.luma, NULL, -dx, -dy, cx, cy,
-                                            &m.bwd, page_bg, false);
-    bool corr_fade = (m.static_bwd_px > m.static_fwd_px) ? bwd_fade : fwd_fade;
-    int bg_dmin = (int)m.static_min - (int)page_bg;
-    int bg_dmax = (int)m.static_max - (int)page_bg;
-    bool static_is_bg = m.static_max >= m.static_min && static_range <= 2U && bg_dmin >= -1 && bg_dmin <= 1 &&
+    bool fwd_true_fade =
+        corr_is_fade(&m->fwd, true) || plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
+                                                               page->ref_qual, 0, 0, cx, cy, &m->fwd, page_bg, true);
+    bool curr_faded =
+        corr_is_fade(&m->fwd, false) || plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
+                                                                page->ref_qual, 0, 0, cx, cy, &m->fwd, page_bg, false);
+    bool curr_is_bg = corr_is_blank_bg(&m->fwd, page_bg);
+    *out_fwd_true_fade = fwd_true_fade;
+    *out_curr_faded = curr_faded;
+    *out_curr_is_bg = curr_is_bg;
+    bool fwd_fade = fwd_true_fade || curr_is_bg;
+    bool bwd_fade = corr_is_fade(&m->bwd, false) || corr_is_blank_bg(&m->bwd, page_bg) ||
+                    (m->use_bwd && plane_pair_is_edge_fade(page, page->prev_plane.luma, page->curr_plane.luma, NULL,
+                                                           -m->bdx, -m->bdy, cx, cy, &m->bwd, page_bg, false));
+    bool corr_fade = (m->static_bwd_px > m->static_fwd_px) ? bwd_fade : fwd_fade;
+    int bg_dmin = (int)m->static_min - (int)page_bg;
+    int bg_dmax = (int)m->static_max - (int)page_bg;
+    bool static_is_bg = m->static_max >= m->static_min && static_range <= 2U && bg_dmin >= -1 && bg_dmin <= 1 &&
                         bg_dmax >= -1 && bg_dmax <= 1;
 
     /* Translucent blurred chrome (glass headers) shifts slightly as text scrolls behind it while contradicting ref. */
-    bool glass_contra = exact && !corr_fade && m.pixels > 0U && m.valid_fwd >= 32U &&
-                        m.glass_same_px * 4U >= m.pixels * 3U && m.fwd_contra_px * 4U >= m.valid_fwd * 3U &&
-                        m.sum_fwd_diff > 2U * m.sum_view_diff + 64U;
+    bool glass_contra = exact && !corr_fade && m->pixels > 0U && m->valid_fwd >= 32U &&
+                        m->glass_same_px * 4U >= m->pixels * 3U && m->fwd_contra_px * 4U >= m->valid_fwd * 3U &&
+                        m->sum_fwd_diff > 2U * m->sum_view_diff + 64U;
 
     bool has_contra =
-        static_contra >= min_core || glass_contra || (near_fixed && (static_contra >= 2U || m.static_strong_px >= 2U));
+        static_contra >= min_core || glass_contra || (near_fixed && (static_contra >= 2U || m->static_strong_px >= 2U));
     if (has_contra && (corr_fade || (static_is_bg && !glass_contra))) {
         has_contra = false;
     }
@@ -615,9 +718,9 @@ static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, int3
         has_contra = false;
     }
 
-    bool agrees_canvas = m.valid_fwd >= 16U && m.fwd_contra_px < 4U && m.sum_fwd_diff <= m.valid_fwd * 4U;
-    bool holds_glass = (cs->flags & ROT_CELL_FLAG_FIXED) != 0U && exact && !corr_fade && m.valid_fwd >= 16U &&
-                       m.fwd_contra_px * 2U >= m.valid_fwd && m.sum_view_diff < m.sum_fwd_diff;
+    bool agrees_canvas = m->valid_fwd >= 16U && m->fwd_contra_px < 4U && m->sum_fwd_diff <= m->valid_fwd * 4U;
+    bool holds_glass = (cs->flags & ROT_CELL_FLAG_FIXED) != 0U && exact && !corr_fade && m->valid_fwd >= 16U &&
+                       m->fwd_contra_px * 2U >= m->valid_fwd && m->sum_view_diff < m->sum_fwd_diff;
 
     /* A cell that matches the moving canvas without contradicting it must not promote on stale history. */
     if (agrees_canvas && !has_contra && (cs->flags & ROT_CELL_FLAG_FIXED) == 0U) {
@@ -666,72 +769,38 @@ static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, int3
     return ROT_OK;
 }
 
-rot_status rot_page_update_fixed(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, bool exact,
-                                 bool *out_ref_valid) {
-    *out_ref_valid = false;
-    if (!page->prev_same_part) {
-        return ROT_OK;
-    }
-    int64_t dx64 = (int64_t)x - (int64_t)part->last_x;
-    int64_t dy64 = (int64_t)y - (int64_t)part->last_y;
-    int64_t adx = dx64 < 0 ? -dx64 : dx64;
-    int64_t ady = dy64 < 0 ? -dy64 : dy64;
-    if ((adx < 4 && ady < 4) || adx > (int64_t)page->width || ady > (int64_t)page->height) {
-        return ROT_OK;
-    }
-
-    rot_status st = rot_page_read_ref(page, part->canvas, x, y);
-    if (st != ROT_OK) {
-        return st;
-    }
-    *out_ref_valid = true;
-
-    /* Snapshot previously confirmed fixed cells into bit 1 before scanning this frame. */
-    for (size_t i = 0U; i < page->cell_count; ++i) {
-        if ((page->cells[i].flags & ROT_CELL_FLAG_FIXED) != 0U) {
-            page->cells[i].flags |= 2U;
-        } else {
-            page->cells[i].flags &= (uint8_t)~2U;
-        }
-    }
-
-    uint8_t page_bg = rot_page_estimate_bg(page);
-    int32_t dx = (int32_t)dx64;
-    int32_t dy = (int32_t)dy64;
-    for (uint32_t cy = 0; cy < page->cells_h; ++cy) {
-        bool edge_y = (cy == 0U || cy + 1U == page->cells_h);
-        for (uint32_t cx = 0; cx < page->cells_w; ++cx) {
-            bool on_edge = edge_y || cx == 0U || cx + 1U == page->cells_w;
-            st = update_one_fixed_cell(page, part, x, y, cx, cy, dx, dy, exact, on_edge, page_bg);
-            if (st != ROT_OK) {
-                return st;
-            }
-        }
-    }
-    return ROT_OK;
-}
-
-static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, uint32_t x0,
-                                          uint32_t y0, uint32_t x1, uint32_t y1) {
+static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, uint32_t cx,
+                                          uint32_t cy, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                          bool *io_shielded) {
     uint8_t rmin = 255U;
     uint8_t rmax = 0U;
     uint8_t cmin = 255U;
     uint8_t cmax = 0U;
+    uint8_t min_diff_q = 255U;
     uint32_t valid = 0U;
     uint32_t diff_ref = 0U;
+    uint32_t agree_prev = 0U;
+    uint32_t mono_fade = 0U;
+    corr_accum ref_corr = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U};
+    corr_accum prev_corr = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U};
 
     for (uint32_t py = y0; py < y1; ++py) {
         size_t off = (size_t)py * page->width;
         const uint8_t *pc = page->curr_plane.luma + off;
+        const uint8_t *pp = page->prev_plane.luma + off;
         const uint8_t *pr = page->ref_plane.luma + off;
-        const uint8_t *pq = page->ref_mask + off;
+        const uint8_t *pq = page->ref_qual + off;
         for (uint32_t px = x0; px < x1; ++px) {
-            if (pq[px] < 2U) {
+            uint8_t qv = pq[px];
+            if (qv < 2U) {
                 continue;
             }
             valid++;
             uint8_t vc = pc[px];
+            uint8_t vp = pp[px];
             uint8_t vr = pr[px];
+            corr_add(&ref_corr, vc, vr);
+            corr_add(&prev_corr, vc, vp);
             if (vc < cmin) {
                 cmin = vc;
             }
@@ -746,12 +815,37 @@ static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, in
             }
             if (vc != vr) {
                 diff_ref++;
+                if (qv < min_diff_q) {
+                    min_diff_q = qv;
+                }
+                if (vc == vp) {
+                    agree_prev++;
+                } else if ((vc < vp && vp < vr) || (vc > vp && vp > vr)) {
+                    mono_fade++;
+                }
             }
         }
     }
-    if (valid >= 16U && diff_ref >= 1U && (uint32_t)(cmax - cmin) >= (uint32_t)(rmax - rmin)) {
+    if (valid < 16U || diff_ref == 0U) {
+        return ROT_OK;
+    }
+    uint32_t c_range = (uint32_t)(cmax - cmin);
+    uint32_t r_range = (uint32_t)(rmax - rmin);
+    bool fade_in = (c_range > r_range && (corr_is_fade(&ref_corr, true) || corr_is_fade(&prev_corr, true))) ||
+                   (mono_fade * 4U >= diff_ref * 3U && c_range >= r_range);
+    bool confirmed = agree_prev == diff_ref && c_range >= r_range;
+    if (fade_in || confirmed) {
+        rot_page_invalidate_ref_cache(page);
         rot_box box = {x + (int32_t)x0, y + (int32_t)y0, x + (int32_t)x1, y + (int32_t)y1};
         return rot_canvas_distrust(part->canvas, box);
+    }
+    /* Shield clean background against unconfirmed 1-frame stationary occluders. */
+    if (min_diff_q >= 16U) {
+        if (!*io_shielded) {
+            memcpy(page->refresh_fixed, page->fixed_cells, page->cell_count);
+            *io_shielded = true;
+        }
+        page->refresh_fixed[(size_t)cy * page->cells_w + cx] = 1U;
     }
     return ROT_OK;
 }
@@ -761,7 +855,7 @@ static bool row_diff_stats(const rot_page *page, uint32_t y, uint32_t *out_valid
     size_t off = (size_t)y * page->width;
     const uint8_t *pc = page->curr_plane.luma + off;
     const uint8_t *pr = page->ref_plane.luma + off;
-    const uint8_t *pq = page->ref_mask + off;
+    const uint8_t *pq = page->ref_qual + off;
     uint32_t valid = 0U;
     uint32_t diff = 0U;
     uint64_t sum_d = 0U;
@@ -790,7 +884,7 @@ static bool row_diff_stats(const rot_page *page, uint32_t y, uint32_t *out_valid
 }
 
 /* Distrust a vanished autohide edge bar when ref has a full-width edge bar seam and curr is smooth across it. */
-static rot_status distrust_vanished_edge_bar(const rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
+static rot_status distrust_vanished_edge_bar(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
                                              int32_t dy) {
     if (dx != 0 || dy <= 0 || page->height < 64U) {
         return ROT_OK;
@@ -846,31 +940,18 @@ static rot_status distrust_vanished_edge_bar(const rot_page *page, rot_part_rec 
         c_step += c0[px] > c1[px] ? (uint64_t)(c0[px] - c1[px]) : (uint64_t)(c1[px] - c0[px]);
     }
     if (r_step >= (uint64_t)page->width * 32U && c_step * 4U <= r_step) {
-        return rot_canvas_distrust(part->canvas, (rot_box){x, y, x + (int32_t)page->width, y + (int32_t)band});
+        rot_page_invalidate_ref_cache(page);
+        rot_status st = rot_canvas_distrust(part->canvas, (rot_box){x, y, x + (int32_t)page->width, y + (int32_t)band});
+        if (st == ROT_OK) {
+            memset(page->ref_qual, 1, (size_t)band * page->width);
+        }
+        return st;
     }
     return ROT_OK;
 }
 
-typedef struct moved_cell_stats {
-    bool has_prev;
-    uint32_t valid;
-    uint32_t exact_same_ref;
-    uint32_t exact_same_prev;
-    uint32_t diff_ref;
-    uint32_t agree_prev;
-    uint32_t strong_diff;
-    uint32_t strong_agree_prev;
-    uint32_t same_view;
-    uint8_t min_diff_q;
-    uint8_t min_strong_q;
-    uint8_t cmin;
-    uint8_t cmax;
-    uint8_t rmin;
-    uint8_t rmax;
-} moved_cell_stats;
-
 static moved_cell_stats scan_moved_cell(const rot_page *page, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
-                                        int32_t dx, int32_t dy) {
+                                        int32_t dx, int32_t dy, uint8_t page_bg, corr_accum *out_fwd) {
     int64_t sx0 = (int64_t)x0 + (int64_t)dx;
     int64_t sy0 = (int64_t)y0 + (int64_t)dy;
     int64_t sx1 = (int64_t)x1 + (int64_t)dx;
@@ -882,13 +963,14 @@ static moved_cell_stats scan_moved_cell(const rot_page *page, uint32_t x0, uint3
         .cmin = 255U,
         .rmin = 255U,
     };
+    *out_fwd = (corr_accum){.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U};
 
     for (uint32_t py = y0; py < y1; ++py) {
         size_t off = (size_t)py * page->width;
         const uint8_t *pc = page->curr_plane.luma + off;
         const uint8_t *pv = page->prev_plane.luma + off;
         const uint8_t *pr = page->ref_plane.luma + off;
-        const uint8_t *pq = page->ref_mask + off;
+        const uint8_t *pq = page->ref_qual + off;
         const uint8_t *pp =
             s.has_prev ? page->prev_plane.luma + (size_t)((int64_t)py + (int64_t)dy) * page->width : NULL;
         for (uint32_t px = x0; px < x1; ++px) {
@@ -896,83 +978,51 @@ static moved_cell_stats scan_moved_cell(const rot_page *page, uint32_t x0, uint3
             if (qv < 2U) {
                 continue;
             }
-            s.valid++;
             uint8_t vc = pc[px];
             uint8_t vr = pr[px];
-            if (vc < s.cmin) {
-                s.cmin = vc;
-            }
-            if (vc > s.cmax) {
-                s.cmax = vc;
-            }
-            if (vr < s.rmin) {
-                s.rmin = vr;
-            }
-            if (vr > s.rmax) {
-                s.rmax = vr;
-            }
+            corr_add(out_fwd, vc, vr);
             uint8_t vp_sh = s.has_prev ? pp[(size_t)((int64_t)px + (int64_t)dx)] : 0U;
-            if (s.has_prev && vc == vp_sh) {
-                s.exact_same_prev++;
-            }
-            if (vc == vr) {
-                s.exact_same_ref++;
-                continue;
-            }
-            uint32_t dref = abs_diff_u8(vc, vr);
-            s.diff_ref++;
-            if (qv < s.min_diff_q) {
-                s.min_diff_q = qv;
-            }
-            if (vc == pv[px]) {
-                s.same_view++;
-            }
-            if (s.has_prev && vc == vp_sh) {
-                s.agree_prev++;
-            }
-            if (dref >= 8U) {
-                s.strong_diff++;
-                if (qv < s.min_strong_q) {
-                    s.min_strong_q = qv;
-                }
-                if (s.has_prev && abs_diff_u8(vc, vp_sh) <= 3U) {
-                    s.strong_agree_prev++;
-                }
-            }
+            accum_moved_pixel(&s, vc, pv[px], vr, qv, vp_sh, page_bg);
         }
     }
     return s;
 }
 
-static rot_status prepare_moved_cell(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, uint32_t cx, uint32_t cy,
-                                     uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, int32_t dx, int32_t dy,
-                                     bool *io_shielded) {
-    moved_cell_stats s = scan_moved_cell(page, x0, y0, x1, y1, dx, dy);
-    if (s.diff_ref == 0U || s.valid < 16U) {
+static rot_status apply_moved_cell_policy(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, uint32_t cx,
+                                          uint32_t cy, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, int32_t dx,
+                                          int32_t dy, const moved_cell_stats *s, bool fwd_true_fade, bool curr_faded,
+                                          bool curr_is_bg, bool row_has_fixed, bool *io_shielded) {
+    if (s->diff_ref == 0U || s->valid < 16U) {
         return ROT_OK;
     }
     size_t idx = (size_t)cy * page->cells_w + cx;
-    uint32_t c_range = (uint32_t)(s.cmax - s.cmin);
-    uint32_t r_range = (uint32_t)(s.rmax - s.rmin);
+    uint32_t c_range = (uint32_t)(s->cmax - s->cmin);
+    uint32_t r_range = (uint32_t)(s->rmax - s->rmin);
     int32_t adx = dx < 0 ? -dx : dx;
     int32_t ady = dy < 0 ? -dy : dy;
     bool real_move = adx >= 4 || ady >= 4;
     bool clean_view = page->cells[idx].contra_count == 0U;
     uint8_t cell_q = cell_max_view_qual(page, cx, cy);
-    bool flicker_cell = (s.exact_same_ref * 4U < s.valid) || (s.has_prev && s.exact_same_prev * 4U < s.valid);
-    bool exact_consensus =
-        s.has_prev && s.agree_prev == s.diff_ref && clean_view &&
-        ((real_move && cell_q >= s.min_diff_q) || (s.same_view < s.diff_ref && c_range >= r_range + 8U) ||
-         (s.same_view < s.diff_ref && c_range >= r_range && cell_q >= s.min_diff_q));
-    bool flicker_consensus = flicker_cell && s.has_prev && s.strong_diff >= 1U &&
-                             s.strong_agree_prev == s.strong_diff && clean_view && real_move &&
-                             cell_q >= s.min_strong_q;
-    if (exact_consensus || flicker_consensus) {
+    bool flicker_cell = (s->exact_same_ref * 4U < s->valid) || (s->has_prev && s->exact_same_prev * 4U < s->valid);
+    bool allow_lower_q = !row_has_fixed && !curr_faded && (s->same_view < s->diff_ref || curr_is_bg);
+    bool exact_consensus = s->has_prev && s->agree_prev == s->diff_ref && clean_view &&
+                           ((real_move && (cell_q >= s->min_diff_q || allow_lower_q)) ||
+                            (s->same_view < s->diff_ref && c_range >= r_range + 8U) ||
+                            (s->same_view < s->diff_ref && c_range >= r_range && cell_q >= s->min_diff_q));
+    bool flicker_consensus = flicker_cell && s->has_prev && s->strong_diff >= 1U &&
+                             s->strong_agree_prev == s->strong_diff && clean_view && real_move &&
+                             (cell_q >= s->min_strong_q || allow_lower_q);
+    bool prev_fade_in = s->has_prev && clean_view && cell_q >= s->min_diff_q && s->mono_fade * 4U >= s->diff_ref * 3U &&
+                        c_range >= r_range;
+    if (exact_consensus || flicker_consensus || prev_fade_in) {
+        rot_page_invalidate_ref_cache(page);
         rot_box box = {x + (int32_t)x0, y + (int32_t)y0, x + (int32_t)x1, y + (int32_t)y1};
         return rot_canvas_distrust(part->canvas, box);
     }
-    if ((!flicker_cell && s.min_diff_q >= 80U) || (flicker_cell && s.strong_diff > 0U && s.min_strong_q >= 80U)) {
-        /* Shield sharp interior pixels against unconfirmed 1-frame occluders such as a moving pointer. */
+    /* Shield any previously seen non-faded cell against unconfirmed 1-frame occluders, including outer margins. */
+    bool cell_fade = fwd_true_fade && !(s->same_non_bg >= 4U && s->large_diff_px >= 4U);
+    if (!cell_fade &&
+        ((!flicker_cell && s->min_diff_q >= 16U) || (flicker_cell && s->strong_diff > 0U && s->min_strong_q >= 16U))) {
         if (!*io_shielded) {
             memcpy(page->refresh_fixed, page->fixed_cells, page->cell_count);
             *io_shielded = true;
@@ -982,48 +1032,197 @@ static rot_status prepare_moved_cell(rot_page *page, rot_part_rec *part, int32_t
     return ROT_OK;
 }
 
-rot_status rot_page_prepare_exact_paint(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
-                                        int32_t dy, bool *io_ref_valid, const uint8_t **out_paint_fixed) {
+static bool cell_row_has_fixed(const rot_page *page, uint32_t cy) {
+    if (page->fixed_count == 0U) {
+        return false;
+    }
+    const uint8_t *frow = page->fixed_cells + (size_t)cy * page->cells_w;
+    return memchr(frow, 1, page->cells_w) != NULL;
+}
+
+static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
+                               uint32_t cy, int32_t dx, int32_t dy) {
+    size_t idx = (size_t)cy * page->cells_w + cx;
+    rot_cell_state *cs = &page->cells[idx];
+    if ((cs->flags & ROT_CELL_FLAG_FIXED) != 0U) {
+        return false;
+    }
+    uint32_t x0 = cx * ROT_FIXED_CELL;
+    uint32_t y0 = cy * ROT_FIXED_CELL;
+    if (x0 + ROT_FIXED_CELL > page->width || y0 + ROT_FIXED_CELL > page->height) {
+        return false;
+    }
+    uint32_t x1 = x0 + ROT_FIXED_CELL;
+    uint32_t y1 = y0 + ROT_FIXED_CELL;
+
+    bool all_seen = true;
+    bool all_unseen = true;
+    bool all_eq_ref = true;
+    for (uint32_t y = y0; y < y1; ++y) {
+        size_t off = (size_t)y * page->width + x0;
+        const uint8_t *pq = page->ref_qual + off;
+        for (uint32_t x = 0U; x < ROT_FIXED_CELL; ++x) {
+            if (pq[x] >= 2U) {
+                all_unseen = false;
+            } else {
+                all_seen = false;
+            }
+        }
+        if (all_seen && memcmp(page->curr_plane.luma + off, page->ref_plane.luma + off, ROT_FIXED_CELL) != 0) {
+            all_eq_ref = false;
+        }
+        if (!all_seen && !all_unseen) {
+            return false;
+        }
+    }
+    if (all_seen && !all_eq_ref) {
+        return false;
+    }
+    if (all_unseen && cs->contra_count != 0U) {
+        return false;
+    }
+
+    int32_t bdx = dx;
+    int32_t bdy = dy;
+    if (find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &bdx, &bdy)) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t *pp = page->prev_plane.luma + (size_t)y * page->width + x0;
+            const uint8_t *pb = page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)bdy) * page->width +
+                                (size_t)((int64_t)x0 - (int64_t)bdx);
+            if (memcmp(pp, pb, ROT_FIXED_CELL) != 0) {
+                return false;
+            }
+        }
+    }
+
+    cs->same_streak = 0U;
+    cs->contra_count = 0U;
+    cs->diff_streak = 0U;
+    return true;
+}
+
+static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
+                                            int32_t dy, bool exact, bool *io_shielded) {
+    /* Snapshot previously confirmed fixed cells into bit 1 before scanning this frame. */
+    for (size_t i = 0U; i < page->cell_count; ++i) {
+        if ((page->cells[i].flags & ROT_CELL_FLAG_FIXED) != 0U) {
+            page->cells[i].flags |= ROT_CELL_FLAG_PREV_FIXED;
+        } else {
+            page->cells[i].flags &= (uint8_t)~ROT_CELL_FLAG_PREV_FIXED;
+        }
+    }
+
+    uint8_t page_bg = rot_page_estimate_bg(page);
+    for (uint32_t cy = 0U; cy < page->cells_h; ++cy) {
+        bool edge_y = (cy == 0U || cy + 1U == page->cells_h);
+        bool row_has_fixed = cell_row_has_fixed(page, cy);
+        uint32_t y0 = cy * ROT_FIXED_CELL;
+        uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+        for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
+            if (exact && cell_try_fast_skip(page, part, x, y, cx, cy, dx, dy)) {
+                continue;
+            }
+            bool on_edge = edge_y || cx == 0U || cx + 1U == page->cells_w;
+            cell_metrics m = {0};
+            moved_cell_stats s = {0};
+            measure_and_scan_cell(page, part, x, y, cx, cy, dx, dy, exact, exact, page_bg, &m, &s);
+            bool fwd_true_fade = false;
+            bool curr_faded = false;
+            bool curr_is_bg = false;
+            rot_status st = update_one_fixed_cell(page, part, cx, cy, exact, on_edge, page_bg, &m, &fwd_true_fade,
+                                                  &curr_faded, &curr_is_bg);
+            if (st != ROT_OK) {
+                return st;
+            }
+            if (page->fixed_cells[(size_t)cy * page->cells_w + cx] != 0U) {
+                row_has_fixed = true;
+            } else if (exact) {
+                uint32_t x0 = cx * ROT_FIXED_CELL;
+                uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+                st = apply_moved_cell_policy(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &s, fwd_true_fade,
+                                             curr_faded, curr_is_bg, row_has_fixed, io_shielded);
+                if (st != ROT_OK) {
+                    return st;
+                }
+            }
+        }
+    }
+    return ROT_OK;
+}
+
+rot_status rot_page_update_and_prepare_fixed(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
+                                             int32_t dy, bool exact, bool *out_ref_valid,
+                                             const uint8_t **out_paint_fixed) {
+    *out_ref_valid = false;
     *out_paint_fixed = page->fixed_count > 0U ? page->fixed_cells : NULL;
     bool stationary = (dx == 0 && dy == 0);
-    if (!stationary && !page->prev_same_part) {
+    int64_t dx64 = (int64_t)x - (int64_t)part->last_x;
+    int64_t dy64 = (int64_t)y - (int64_t)part->last_y;
+    int64_t adx = dx64 < 0 ? -dx64 : dx64;
+    int64_t ady = dy64 < 0 ? -dy64 : dy64;
+    bool run_fixed =
+        page->prev_same_part && (adx >= 4 || ady >= 4) && adx <= (int64_t)page->width && ady <= (int64_t)page->height;
+    bool run_exact_paint = exact && (stationary || page->prev_same_part);
+    if (!run_fixed && !run_exact_paint) {
         return ROT_OK;
     }
-    if (!*io_ref_valid) {
-        rot_status st = rot_page_read_ref(page, part->canvas, x, y);
-        if (st != ROT_OK) {
-            return st;
-        }
-        *io_ref_valid = true;
+
+    rot_status st = rot_page_read_ref(page, part->canvas, x, y);
+    if (st != ROT_OK) {
+        return st;
     }
-    if (!stationary) {
-        rot_status st = distrust_vanished_edge_bar(page, part, x, y, dx, dy);
+    *out_ref_valid = true;
+
+    if (run_exact_paint && !stationary) {
+        st = distrust_vanished_edge_bar(page, part, x, y, dx, dy);
         if (st != ROT_OK) {
             return st;
         }
     }
 
     bool shielded_any = false;
-    for (uint32_t cy = 0; cy < page->cells_h; ++cy) {
-        uint32_t y0 = cy * ROT_FIXED_CELL;
-        uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
-        for (uint32_t cx = 0; cx < page->cells_w; ++cx) {
-            size_t idx = (size_t)cy * page->cells_w + cx;
-            if (page->fixed_cells[idx] != 0U) {
-                continue;
-            }
-            uint32_t x0 = cx * ROT_FIXED_CELL;
-            uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
-            rot_status st = stationary
-                                ? upgrade_stationary_cell(page, part, x, y, x0, y0, x1, y1)
-                                : prepare_moved_cell(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &shielded_any);
-            if (st != ROT_OK) {
-                return st;
+    if (run_fixed) {
+        st = run_fused_fixed_and_paint(page, part, x, y, (int32_t)dx64, (int32_t)dy64, run_exact_paint, &shielded_any);
+        if (st != ROT_OK) {
+            return st;
+        }
+    } else if (run_exact_paint) {
+        uint8_t page_bg = stationary ? 0U : rot_page_estimate_bg(page);
+        for (uint32_t cy = 0U; cy < page->cells_h; ++cy) {
+            uint32_t y0 = cy * ROT_FIXED_CELL;
+            uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+            for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
+                size_t idx = (size_t)cy * page->cells_w + cx;
+                if (page->fixed_cells[idx] != 0U) {
+                    continue;
+                }
+                uint32_t x0 = cx * ROT_FIXED_CELL;
+                uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+                if (stationary) {
+                    st = upgrade_stationary_cell(page, part, x, y, cx, cy, x0, y0, x1, y1, &shielded_any);
+                } else {
+                    corr_accum fwd = {0};
+                    moved_cell_stats s = scan_moved_cell(page, x0, y0, x1, y1, dx, dy, page_bg, &fwd);
+                    bool fwd_true_fade = corr_is_fade(&fwd, true) ||
+                                         plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
+                                                                 page->ref_qual, 0, 0, cx, cy, &fwd, page_bg, true);
+                    bool curr_faded = corr_is_fade(&fwd, false) ||
+                                      plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
+                                                              page->ref_qual, 0, 0, cx, cy, &fwd, page_bg, false);
+                    bool curr_is_bg = corr_is_blank_bg(&fwd, page_bg);
+                    st = apply_moved_cell_policy(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &s, fwd_true_fade,
+                                                 curr_faded, curr_is_bg, cell_row_has_fixed(page, cy), &shielded_any);
+                }
+                if (st != ROT_OK) {
+                    return st;
+                }
             }
         }
     }
     if (shielded_any) {
         *out_paint_fixed = page->refresh_fixed;
+    } else {
+        *out_paint_fixed = page->fixed_count > 0U ? page->fixed_cells : NULL;
     }
     return ROT_OK;
 }
@@ -1045,6 +1244,7 @@ rot_status rot_page_distrust_frontier(rot_page *page, const rot_part_rec *part, 
             y0 = y;
         }
         if (y0 < y1) {
+            rot_page_invalidate_ref_cache(page);
             rot_status st = rot_canvas_distrust(part->canvas, (rot_box){x, y0, x + cap, y1});
             if (st != ROT_OK) {
                 return st;
@@ -1058,6 +1258,7 @@ rot_status rot_page_distrust_frontier(rot_page *page, const rot_part_rec *part, 
             y1 = y + h;
         }
         if (y0 < y1) {
+            rot_page_invalidate_ref_cache(page);
             rot_status st = rot_canvas_distrust(part->canvas, (rot_box){x, y0, x + cap, y1});
             if (st != ROT_OK) {
                 return st;
@@ -1071,6 +1272,7 @@ rot_status rot_page_distrust_frontier(rot_page *page, const rot_part_rec *part, 
             x0 = x;
         }
         if (x0 < x1) {
+            rot_page_invalidate_ref_cache(page);
             rot_status st = rot_canvas_distrust(part->canvas, (rot_box){x0, y, x1, y + cap});
             if (st != ROT_OK) {
                 return st;
@@ -1084,6 +1286,7 @@ rot_status rot_page_distrust_frontier(rot_page *page, const rot_part_rec *part, 
             x1 = x + w;
         }
         if (x0 < x1) {
+            rot_page_invalidate_ref_cache(page);
             rot_status st = rot_canvas_distrust(part->canvas, (rot_box){x0, y, x1, y + cap});
             if (st != ROT_OK) {
                 return st;
@@ -1102,7 +1305,7 @@ static bool cell_has_only_low_qual(const rot_page *page, uint32_t cx, uint32_t c
     bool any_one = false;
 
     for (uint32_t py = y0; py < y1; ++py) {
-        const uint8_t *pq = page->ref_mask + (size_t)py * page->width;
+        const uint8_t *pq = page->ref_qual + (size_t)py * page->width;
         for (uint32_t px = x0; px < x1; ++px) {
             if (pq[px] >= 2U) {
                 return false;
@@ -1161,6 +1364,7 @@ rot_status rot_page_refresh_frontier_fixed(rot_page *page, rot_part_rec *part, c
         .column = page->qual_two_col,
         .fixed = page->refresh_fixed,
     };
+    rot_page_invalidate_ref_cache(page);
     rot_status st = rot_canvas_paint(part->canvas, frame, x, y, &q2);
     if (st != ROT_OK) {
         return st;

@@ -14,31 +14,26 @@ static char *dup_cstr(const char *s) {
     return copy;
 }
 
-ROT_PAGE_AVX2
-static void hash_frame_rgb(const rot_frame *frame, uint64_t *out_a, uint64_t *out_b) {
-    uint64_t ha = UINT64_C(0xcbf29ce484222325);
-    uint64_t hb = UINT64_C(0x9e3779b97f4a7c15);
-    for (uint32_t y = 0; y < frame->height; ++y) {
-        const uint8_t *row = frame->pixels + (size_t)y * frame->stride;
-        uint64_t rsum = 0U;
-        uint64_t rxor = 0U;
-        for (uint32_t x = 0; x < frame->width; ++x) {
-            const uint8_t *p = row + (size_t)x * 4U;
-            uint32_t r = frame->bgr ? p[2] : p[0];
-            uint32_t g = p[1];
-            uint32_t b = frame->bgr ? p[0] : p[2];
-            uint32_t rgb = r | (g << 8) | (b << 16);
-            rsum += (uint64_t)rgb * ((uint64_t)(x & 255U) + 1U);
-            rxor ^= (uint64_t)rgb << ((x & 7U) * 5U);
-        }
-        ha = (ha ^ rsum) * UINT64_C(0x100000001b3);
-        hb = (hb ^ rxor ^ ((uint64_t)y << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
+static bool coord_in_limit(int64_t v) {
+    return v >= -ROT_COORD_LIMIT && v <= ROT_COORD_LIMIT;
+}
+
+static bool round_shift_in_limit(double v, int32_t *out) {
+    if (!isfinite(v) || v < -(double)ROT_COORD_LIMIT - 0.5 || v > (double)ROT_COORD_LIMIT + 0.5) {
+        return false;
     }
-    *out_a = ha;
-    *out_b = hb;
+    int64_t iv = (int64_t)llround(v);
+    if (!coord_in_limit(iv)) {
+        return false;
+    }
+    *out = (int32_t)iv;
+    return true;
 }
 
 static void close_held(rot_page *page) {
+    if (page->held_canvas != NULL && page->ref_cache_canvas == page->held_canvas) {
+        rot_page_invalidate_ref_cache(page);
+    }
     rot_canvas_close(page->held_canvas);
     page->held_canvas = NULL;
     rot_anchor_index_close(page->held_index);
@@ -53,6 +48,7 @@ static void close_held(rot_page *page) {
     page->held_vy = 0.0;
     page->held_moves = 0U;
     page->held_averaged = false;
+    page->held_pos_count = 0U;
 }
 
 static size_t estimate_page_memory(const rot_page *page, uint64_t *out_spilled) {
@@ -67,11 +63,20 @@ static size_t estimate_page_memory(const rot_page *page, uint64_t *out_spilled) 
     if (page->ref_plane.luma != NULL) {
         mem += plane_sz;
     }
+    if (page->ref_qual != NULL) {
+        mem += plane_sz;
+    }
     if (page->ref_mask != NULL) {
         mem += plane_sz;
     }
     if (page->view_mask != NULL) {
         mem += plane_sz;
+    }
+    if (page->foot_mask != NULL) {
+        mem += plane_sz;
+    }
+    if (page->period_scratch != NULL) {
+        mem += ((size_t)page->width + (size_t)page->height) * 2U * sizeof *page->period_scratch;
     }
     if (page->cells != NULL) {
         mem += page->cell_count * (sizeof *page->cells + 2U);
@@ -83,7 +88,8 @@ static size_t estimate_page_memory(const rot_page *page, uint64_t *out_spilled) 
         mem += page->index_budget;
     }
     if (page->motion != NULL) {
-        mem += 3U * plane_sz;
+        const size_t max_motion = 4U * 1024U * 1024U;
+        mem += plane_sz <= max_motion / 3U ? 3U * plane_sz : max_motion;
     }
 
     uint64_t spilled = 0U;
@@ -116,27 +122,63 @@ static void refresh_stats(rot_page *page) {
 }
 
 static void compute_budgets(rot_page *page, uint32_t width, uint32_t height) {
+    const size_t mib = 1024U * 1024U;
+    const size_t tile_bytes = (size_t)ROT_CANVAS_TILE * (size_t)ROT_CANVAS_TILE * 4U;
     size_t plane_sz = (size_t)width * (size_t)height;
-    size_t target = page->memory_limit;
-    if (target == 0U) {
-        size_t scaled = plane_sz * 14U;
-        size_t floor_mem = 12U * 1024U * 1024U;
-        size_t cap_mem = 52U * 1024U * 1024U;
-        target = scaled < floor_mem ? floor_mem : (scaled > cap_mem ? cap_mem : scaled);
+    size_t cell_bytes = page->cell_count * (sizeof *page->cells + 2U);
+    size_t motion_ceil = plane_sz <= (4U * mib) / 3U ? plane_sz * 3U : 4U * mib;
+    size_t overhead = plane_sz * 4U + cell_bytes + motion_ceil;
+
+    if (page->memory_limit > 0U) {
+        size_t target = page->memory_limit;
+        size_t avail = target > overhead ? target - overhead : 2U * mib;
+        size_t idx = avail / 4U;
+        if (idx > 6U * mib) {
+            idx = 6U * mib;
+        }
+        if (idx < 256U * 1024U) {
+            idx = 256U * 1024U;
+        }
+        if (idx > avail / 2U) {
+            idx = avail / 2U;
+        }
+        size_t canvas_mem = avail > idx ? avail - idx : ROT_COLD_CANVAS_BYTES;
+        if (canvas_mem < ROT_COLD_CANVAS_BYTES) {
+            canvas_mem = ROT_COLD_CANVAS_BYTES;
+        }
+        page->index_budget = idx;
+        page->canvas_budget = canvas_mem;
+        return;
     }
-    size_t overhead = plane_sz * 8U;
-    size_t avail = target > overhead ? target - overhead : 2U * 1024U * 1024U;
-    size_t idx = avail / 4U;
-    if (idx > 6U * 1024U * 1024U) {
-        idx = 6U * 1024U * 1024U;
+
+    /* Hold an unaligned viewport plus one advancing tile row within the 100 MB process ceiling. */
+    size_t tx = ((size_t)width + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 1U;
+    size_t ty = ((size_t)height + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 2U;
+    size_t view_tiles = tx <= SIZE_MAX / ty ? tx * ty : SIZE_MAX;
+    size_t want_tiles = view_tiles <= SIZE_MAX - view_tiles / 8U ? view_tiles + (view_tiles + 7U) / 8U : SIZE_MAX;
+    size_t want_canvas = want_tiles <= SIZE_MAX / tile_bytes ? want_tiles * tile_bytes : 24U * mib;
+    if (want_canvas < 4U * mib) {
+        want_canvas = 4U * mib;
+    }
+    if (want_canvas > 24U * mib) {
+        want_canvas = 24U * mib;
+    }
+
+    size_t total_cap = 93U * mib;
+    size_t fixed_total = overhead + plane_sz * 4U;
+    size_t max_avail = total_cap > fixed_total ? total_cap - fixed_total : 4U * mib;
+    size_t idx = plane_sz >= 2U * mib ? 6U * mib : 4U * mib;
+    if (max_avail < 30U * mib && idx > 4U * mib) {
+        idx = 4U * mib;
+    }
+    if (idx > max_avail / 3U) {
+        idx = max_avail / 3U;
     }
     if (idx < 256U * 1024U) {
         idx = 256U * 1024U;
     }
-    if (idx > avail / 2U) {
-        idx = avail / 2U;
-    }
-    size_t canvas_mem = avail > idx ? avail - idx : ROT_COLD_CANVAS_BYTES;
+    size_t canvas_cap = max_avail > idx ? max_avail - idx : ROT_COLD_CANVAS_BYTES;
+    size_t canvas_mem = want_canvas < canvas_cap ? want_canvas : canvas_cap;
     if (canvas_mem < ROT_COLD_CANVAS_BYTES) {
         canvas_mem = ROT_COLD_CANVAS_BYTES;
     }
@@ -147,15 +189,24 @@ static void compute_budgets(rot_page *page, uint32_t width, uint32_t height) {
 static_assert(SIZE_MAX / 4U >= UINT32_MAX, "size_t holds 4 * uint32_t");
 
 static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height) {
+    if (width > (uint32_t)ROT_COORD_LIMIT || height > (uint32_t)ROT_COORD_LIMIT) {
+        return ROT_ERR_OVERFLOW;
+    }
     if ((size_t)width > SIZE_MAX / (size_t)height) {
         return ROT_ERR_OVERFLOW;
     }
     size_t pixels = (size_t)width * (size_t)height;
+    if (pixels > SIZE_MAX / 8U) {
+        return ROT_ERR_OVERFLOW;
+    }
     page->width = width;
     page->height = height;
     page->cells_w = (width + ROT_FIXED_CELL - 1U) / ROT_FIXED_CELL;
     page->cells_h = (height + ROT_FIXED_CELL - 1U) / ROT_FIXED_CELL;
     page->cell_count = (size_t)page->cells_w * (size_t)page->cells_h;
+    if (page->cell_count > SIZE_MAX / (sizeof *page->cells + 2U)) {
+        return ROT_ERR_OVERFLOW;
+    }
     compute_budgets(page, width, height);
 
     rot_status st = rot_plane_alloc(width, height, &page->curr_plane);
@@ -169,6 +220,7 @@ static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height)
         return st;
     }
 
+    page->ref_qual = malloc(pixels);
     page->ref_mask = malloc(pixels);
     page->qual_row = malloc(height);
     page->qual_col = malloc(width);
@@ -177,62 +229,39 @@ static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height)
     page->cells = calloc(page->cell_count, sizeof *page->cells);
     page->fixed_cells = calloc(page->cell_count, 1U);
     page->refresh_fixed = malloc(page->cell_count);
-    if (page->ref_mask == NULL || page->qual_row == NULL || page->qual_col == NULL || page->qual_two_row == NULL ||
-        page->qual_two_col == NULL || page->cells == NULL || page->fixed_cells == NULL || page->refresh_fixed == NULL) {
+    if (page->ref_qual == NULL || page->ref_mask == NULL || page->qual_row == NULL || page->qual_col == NULL ||
+        page->qual_two_row == NULL || page->qual_two_col == NULL || page->cells == NULL || page->fixed_cells == NULL ||
+        page->refresh_fixed == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
     rot_page_build_ramps(page);
     return rot_anchor_index_open(page->index_budget, &page->index);
 }
 
-static size_t warm_budget_for_active(const rot_page *page) {
-    size_t cold_count = 0U;
-    for (size_t i = 0; i < page->part_count; ++i) {
-        if (page->parts[i].alive && !page->parts[i].warm) {
-            cold_count++;
-        }
-    }
-    size_t reserved = cold_count * ROT_COLD_CANVAS_BYTES;
-    if (page->canvas_budget > reserved + 2U * ROT_COLD_CANVAS_BYTES) {
-        return page->canvas_budget - reserved;
-    }
-    return ROT_COLD_CANVAS_BYTES;
-}
-
-static rot_status recache_part_canvas(rot_page *page, rot_part_rec *part, size_t budget, bool warm) {
+static rot_status set_part_warm(rot_part_rec *part, size_t budget, bool warm) {
     if (part->warm == warm) {
         return ROT_OK;
     }
-    rot_canvas_config ccfg = {
-        .memory_bytes = budget,
-        .spill_dir = page->spill_dir,
-    };
-    rot_canvas *replacement = NULL;
-    rot_status st = rot_canvas_open(&ccfg, &replacement);
+    rot_status st = rot_canvas_set_memory_budget(part->canvas, warm ? budget : 0U);
     if (st != ROT_OK) {
         return st;
     }
-    st = rot_canvas_merge(replacement, part->canvas, 0, 0);
-    if (st != ROT_OK) {
-        rot_canvas_close(replacement);
-        return st;
-    }
-    rot_canvas_close(part->canvas);
-    part->canvas = replacement;
     part->warm = warm;
     return ROT_OK;
 }
 
-static rot_status activate_part(rot_page *page, uint32_t target_id) {
+static rot_status warm_part(rot_page *page, uint32_t target_id) {
     for (size_t i = 0; i < page->part_count; ++i) {
         if (page->parts[i].alive && page->parts[i].warm && i != target_id) {
-            (void)recache_part_canvas(page, &page->parts[i], ROT_COLD_CANVAS_BYTES, false);
+            rot_status st = set_part_warm(&page->parts[i], 0U, false);
+            if (st != ROT_OK) {
+                return st;
+            }
         }
     }
     if (target_id < page->part_count && page->parts[target_id].alive && !page->parts[target_id].warm) {
-        (void)recache_part_canvas(page, &page->parts[target_id], warm_budget_for_active(page), true);
+        return set_part_warm(&page->parts[target_id], page->canvas_budget, true);
     }
-    page->active_part = target_id;
     return ROT_OK;
 }
 
@@ -267,7 +296,7 @@ static void update_part_motion(rot_part_rec *part, int32_t x, int32_t y, double 
     if (same_part) {
         double dx = fx - part->last_fx;
         double dy = fy - part->last_fy;
-        bool is_jump = fabs(dx) >= (double)w * 0.65 || fabs(dy) >= (double)h * 0.65;
+        bool is_jump = fabs(dx) >= (double)w * 0.85 || fabs(dy) >= (double)h * 0.85;
         if (is_jump) {
             part->has_vel = false;
             part->vel_x = 0.0;
@@ -367,10 +396,15 @@ static rot_status handle_first_frame(rot_page *page, const rot_frame *frame, rot
         page->height = 0U;
         return st;
     }
-    rot_plane_from_frame(frame, &page->curr_plane);
     uint64_t ha = 0U;
     uint64_t hb = 0U;
-    hash_frame_rgb(frame, &ha, &hb);
+    st = rot_plane_from_frame_hashed(frame, &page->curr_plane, &ha, &hb);
+    if (st != ROT_OK) {
+        free_capture_scratch(page);
+        page->width = 0U;
+        page->height = 0U;
+        return st;
+    }
 
     rot_canvas_config ccfg = {
         .memory_bytes = page->canvas_budget,
@@ -387,7 +421,9 @@ static rot_status handle_first_frame(rot_page *page, const rot_frame *frame, rot
     rot_view_quality q = rot_page_view_quality(page);
     st = rot_canvas_paint(canvas, frame, 0, 0, &q);
     if (st == ROT_OK) {
-        st = rot_anchors_find(&page->curr_plane, NULL, &page->curr_anchors);
+        uint32_t lmask = rot_anchor_index_level_mask(page->index);
+        st = rot_anchors_find_level(&page->curr_plane, NULL, lmask, &page->curr_anchors);
+        page->curr_anchors_level_mask = lmask;
     }
     if (st == ROT_OK) {
         st = rot_anchor_index_add(page->index, &page->curr_anchors, 0U, 0, 0);
@@ -430,6 +466,17 @@ static rot_status handle_first_frame(rot_page *page, const rot_frame *frame, rot
     return ROT_OK;
 }
 
+static void record_held_position(rot_page *page, int32_t x, int32_t y) {
+    for (uint32_t i = 0U; i < page->held_pos_count; ++i) {
+        if (page->held_positions[i].x == x && page->held_positions[i].y == y) {
+            return;
+        }
+    }
+    if (page->held_pos_count < ROT_RECENT_POS_MAX) {
+        page->held_positions[page->held_pos_count++] = (rot_page_pos){.x = x, .y = y};
+    }
+}
+
 static rot_status replace_held_frame(rot_page *page, const rot_frame *frame, const uint8_t *curr_mask) {
     rot_canvas_config ccfg = {
         .memory_bytes = ROT_COLD_CANVAS_BYTES,
@@ -446,8 +493,11 @@ static rot_status replace_held_frame(rot_page *page, const rot_frame *frame, con
         rot_view_quality q = rot_page_view_quality(page);
         st = rot_canvas_paint(hc, frame, 0, 0, &q);
     }
-    if (st == ROT_OK) {
-        st = rot_anchors_find(&page->curr_plane, curr_mask, &page->curr_anchors);
+    if (st == ROT_OK && page->curr_anchors_level_mask != 0U) {
+        st = rot_anchors_find_level(&page->curr_plane, curr_mask, 0U, &page->curr_anchors);
+        if (st == ROT_OK) {
+            page->curr_anchors_level_mask = 0U;
+        }
     }
     if (st == ROT_OK) {
         st = rot_anchor_index_add(hi, &page->curr_anchors, 0U, 0, 0);
@@ -467,19 +517,23 @@ static rot_status replace_held_frame(rot_page *page, const rot_frame *frame, con
     page->held_fx = 0.0;
     page->held_fy = 0.0;
     page->held_averaged = false;
+    record_held_position(page, 0, 0);
     return ROT_OK;
 }
 
-static rot_status promote_held_to_part(rot_page *page, const rot_frame *frame, const rot_match_hit *hit,
-                                       const uint8_t *curr_mask, uint64_t ha, uint64_t hb, rot_page_step *out) {
+static rot_status promote_held_to_part(rot_page *page, const rot_frame *frame, const rot_match_hit *hit, uint64_t ha,
+                                       uint64_t hb, rot_page_step *out) {
     for (size_t i = 0; i < page->part_count; ++i) {
         if (page->parts[i].alive && page->parts[i].warm) {
-            (void)recache_part_canvas(page, &page->parts[i], ROT_COLD_CANVAS_BYTES, false);
+            rot_status wst = set_part_warm(&page->parts[i], 0U, false);
+            if (wst != ROT_OK) {
+                return wst;
+            }
         }
     }
 
     rot_canvas_config ccfg = {
-        .memory_bytes = warm_budget_for_active(page),
+        .memory_bytes = page->canvas_budget,
         .spill_dir = page->spill_dir,
     };
     rot_canvas *canvas = NULL;
@@ -503,13 +557,17 @@ static rot_status promote_held_to_part(rot_page *page, const rot_frame *frame, c
     }
 
     if (hit->exact) {
-        if (rot_page_read_ref(page, page->held_canvas, 0, 0) == ROT_OK) {
-            rot_anchor_list held_list = {0};
-            if (rot_anchors_find(&page->ref_plane, curr_mask, &held_list) == ROT_OK) {
-                (void)rot_anchor_index_add(page->index, &held_list, new_id, 0, 0);
+        rot_anchor_list held_list = {0};
+        for (uint32_t i = 0U; i < page->held_pos_count; ++i) {
+            rot_page_pos hp = page->held_positions[i];
+            if (hp.x == hit->x && hp.y == hit->y) {
+                continue;
             }
-            rot_anchors_free(&held_list);
+            if (rot_page_find_ref_anchors(page, page->held_canvas, hp.x, hp.y, &held_list) == ROT_OK) {
+                (void)rot_anchor_index_add(page->index, &held_list, new_id, hp.x, hp.y);
+            }
         }
+        rot_anchors_free(&held_list);
         (void)rot_anchor_index_add(page->index, &page->curr_anchors, new_id, hit->x, hit->y);
     }
 
@@ -531,9 +589,11 @@ static rot_status promote_held_to_part(rot_page *page, const rot_frame *frame, c
     part->vel_x = page->held_vx;
     part->vel_y = page->held_vy;
     part->steady_moves = page->held_moves;
-    rot_page_record_recent(part, 0, 0);
-    if (page->held_x != 0 || page->held_y != 0) {
-        rot_page_record_recent(part, page->held_x, page->held_y);
+    for (uint32_t i = 0U; i < page->held_pos_count; ++i) {
+        rot_page_record_recent(part, page->held_positions[i].x, page->held_positions[i].y);
+    }
+    if (page->held_pos_count == 0U) {
+        rot_page_record_recent(part, 0, 0);
     }
     update_part_motion(part, hit->x, hit->y, hit->fx, hit->fy, true, hit->exact, page->width, page->height);
 
@@ -563,7 +623,7 @@ static rot_status promote_held_to_part(rot_page *page, const rot_frame *frame, c
 
 static rot_status handle_lost_frame(rot_page *page, const rot_frame *frame, const uint8_t *curr_mask, bool ambiguous,
                                     uint64_t ha, uint64_t hb, rot_page_step *out) {
-    bool blank = !ambiguous && rot_page_plane_is_blank(&page->curr_plane, curr_mask);
+    bool blank = !ambiguous && rot_page_curr_is_blank(page, curr_mask);
 
     if (!blank && page->has_held) {
         rot_match_hit hit = {0};
@@ -577,15 +637,17 @@ static rot_status handle_lost_frame(rot_page *page, const rot_frame *frame, cons
             bool moved_enough = fabs(hit.fx) >= 4.0 || fabs(hit.fy) >= 4.0;
             bool can_promote = moved_enough && ((!ambiguous && !periodic) || page->held_moves >= 1U);
             if (can_promote) {
-                return promote_held_to_part(page, frame, &hit, curr_mask, ha, hb, out);
+                return promote_held_to_part(page, frame, &hit, ha, hb, out);
             }
             rot_view_quality q = rot_page_view_quality(page);
+            rot_page_invalidate_ref_cache(page);
             st = hit.exact ? rot_canvas_paint(page->held_canvas, frame, hit.x, hit.y, &q)
                            : rot_canvas_blend(page->held_canvas, frame, hit.fx, hit.fy, &q);
             if (st != ROT_OK) {
                 return st;
             }
             if (hit.exact) {
+                record_held_position(page, hit.x, hit.y);
                 (void)rot_anchor_index_add(page->held_index, &page->curr_anchors, 0U, hit.x, hit.y);
             } else {
                 page->held_averaged = true;
@@ -631,6 +693,58 @@ emit_lost:
     return ROT_OK;
 }
 
+typedef struct pending_join {
+    uint32_t drop_id;
+    int32_t dx;
+    int32_t dy;
+} pending_join;
+
+static bool join_shift_bounds_ok(const rot_part_rec *drop, int32_t dx, int32_t dy) {
+    if (!coord_in_limit((int64_t)drop->min_x + dx) || !coord_in_limit((int64_t)drop->max_x + dx) ||
+        !coord_in_limit((int64_t)drop->min_y + dy) || !coord_in_limit((int64_t)drop->max_y + dy)) {
+        return false;
+    }
+    rot_box db = {0};
+    if (rot_canvas_bounds(drop->canvas, &db)) {
+        if (!coord_in_limit((int64_t)db.x0 + dx) || !coord_in_limit((int64_t)db.x1 + dx) ||
+            !coord_in_limit((int64_t)db.y0 + dy) || !coord_in_limit((int64_t)db.y1 + dy)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static rot_status collect_pending_joins(rot_page *page, const rot_match_result *res, size_t keep_idx,
+                                        pending_join *plan, size_t *out_count) {
+    rot_match_hit keep_hit = res->hits[keep_idx];
+    rot_part_rec *keep = &page->parts[keep_hit.part];
+    size_t count = 0U;
+
+    for (size_t i = 0U; i < res->hit_count; ++i) {
+        if (i == keep_idx) {
+            continue;
+        }
+        rot_match_hit dh = res->hits[i];
+        rot_part_rec *drop = &page->parts[dh.part];
+        int32_t dx = 0;
+        int32_t dy = 0;
+        if (!round_shift_in_limit(keep_hit.fx - dh.fx, &dx) || !round_shift_in_limit(keep_hit.fy - dh.fy, &dy) ||
+            !join_shift_bounds_ok(drop, dx, dy)) {
+            return ROT_ERR_OVERFLOW;
+        }
+        bool overlap_ok = true;
+        rot_status st = rot_page_verify_join_overlap(page, keep, drop, dx, dy, &overlap_ok);
+        if (st != ROT_OK) {
+            return st;
+        }
+        if (overlap_ok) {
+            plan[count++] = (pending_join){.drop_id = drop->id, .dx = dx, .dy = dy};
+        }
+    }
+    *out_count = count;
+    return ROT_OK;
+}
+
 static rot_status apply_joins(rot_page *page, const rot_match_result *res, rot_match_hit *out_keep, bool *out_joined) {
     size_t keep_idx = 0U;
     for (size_t i = 1U; i < res->hit_count; ++i) {
@@ -640,33 +754,35 @@ static rot_status apply_joins(rot_page *page, const rot_match_result *res, rot_m
     }
     rot_match_hit keep_hit = res->hits[keep_idx];
     rot_part_rec *keep = &page->parts[keep_hit.part];
-    bool joined_any = false;
 
-    for (size_t i = 0U; i < res->hit_count; ++i) {
-        if (i == keep_idx) {
-            continue;
+    pending_join inline_plan[ROT_MATCH_INLINE_HITS];
+    pending_join *plan = inline_plan;
+    if (res->hit_count > ROT_MATCH_INLINE_HITS) {
+        plan = malloc(res->hit_count * sizeof *plan);
+        if (plan == NULL) {
+            return ROT_ERR_NO_MEMORY;
         }
-        rot_match_hit dh = res->hits[i];
-        rot_part_rec *drop = &page->parts[dh.part];
-        int32_t dx = (int32_t)llround(keep_hit.fx - dh.fx);
-        int32_t dy = (int32_t)llround(keep_hit.fy - dh.fy);
-        bool overlap_ok = true;
-        rot_status st = rot_page_verify_join_overlap(page, keep, drop, dx, dy, &overlap_ok);
-        if (st != ROT_OK) {
-            return st;
-        }
-        if (!overlap_ok) {
-            continue;
-        }
-        st = activate_part(page, keep->id);
-        if (st != ROT_OK) {
-            return st;
-        }
+    }
+    size_t plan_count = 0U;
+    rot_status st = collect_pending_joins(page, res, keep_idx, plan, &plan_count);
+    if (st == ROT_OK && plan_count > 0U) {
+        st = warm_part(page, keep->id);
+    }
+
+    bool joined_any = false;
+    for (size_t i = 0U; st == ROT_OK && i < plan_count; ++i) {
+        rot_part_rec *drop = &page->parts[plan[i].drop_id];
+        int32_t dx = plan[i].dx;
+        int32_t dy = plan[i].dy;
+        rot_page_invalidate_ref_cache(page);
         st = rot_canvas_merge(keep->canvas, drop->canvas, dx, dy);
         if (st != ROT_OK) {
-            return st;
+            break;
         }
-        rot_anchor_index_join(page->index, drop->id, keep->id, dx, dy);
+        st = rot_anchor_index_join_checked(page->index, drop->id, keep->id, dx, dy);
+        if (st != ROT_OK) {
+            break;
+        }
         keep->averaged = keep->averaged || drop->averaged;
         keep->full_rect = false;
         if (drop->min_x + dx < keep->min_x) {
@@ -685,19 +801,62 @@ static rot_status apply_joins(rot_page *page, const rot_match_result *res, rot_m
         drop->canvas = NULL;
         drop->alive = false;
         drop->warm = false;
+        if (page->active_part == drop->id) {
+            page->active_part = keep->id;
+        }
         joined_any = true;
     }
 
+    if (plan != inline_plan) {
+        free(plan);
+    }
+    if (st != ROT_OK) {
+        return st;
+    }
     *out_keep = keep_hit;
     *out_joined = joined_any;
     return ROT_OK;
+}
+
+static void filter_anchors_by_fixed_cells(rot_page *page) {
+    if (page->fixed_count == 0U || page->curr_anchors.count == 0U) {
+        return;
+    }
+    size_t write_idx = 0U;
+    for (size_t i = 0U; i < page->curr_anchors.count; ++i) {
+        rot_anchor a = page->curr_anchors.items[i];
+        uint32_t cx0 = a.x / ROT_FIXED_CELL;
+        uint32_t cx1 = (a.x + ROT_ANCHOR_FOOTPRINT_W - 1U) / ROT_FIXED_CELL;
+        uint32_t cy0 = a.y / ROT_FIXED_CELL;
+        uint32_t cy1 = (a.y + ROT_ANCHOR_FOOTPRINT_H - 1U) / ROT_FIXED_CELL;
+        if (cx1 >= page->cells_w) {
+            cx1 = page->cells_w - 1U;
+        }
+        if (cy1 >= page->cells_h) {
+            cy1 = page->cells_h - 1U;
+        }
+        bool masked = false;
+        for (uint32_t cy = cy0; cy <= cy1 && !masked; ++cy) {
+            const uint8_t *frow = page->fixed_cells + (size_t)cy * page->cells_w;
+            for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+                if (frow[cx] != 0U) {
+                    masked = true;
+                    break;
+                }
+            }
+        }
+        if (!masked) {
+            page->curr_anchors.items[write_idx++] = a;
+        }
+    }
+    page->curr_anchors.count = write_idx;
 }
 
 static rot_status place_on_part(rot_page *page, const rot_frame *frame, const rot_match_hit *hit, bool joined,
                                 uint64_t ha, uint64_t hb, rot_page_step *out) {
     bool same_part =
         (page->state == ROT_STATE_TRACKING && page->prev_same_part && hit->part == page->active_part && !joined);
-    rot_status st = activate_part(page, hit->part);
+    rot_status st = warm_part(page, hit->part);
     if (st != ROT_OK) {
         return st;
     }
@@ -708,15 +867,12 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     bool ref_valid = false;
     const uint8_t *paint_fixed = page->fixed_count > 0U ? page->fixed_cells : NULL;
     if (same_part) {
-        st = rot_page_update_fixed(page, part, hit->x, hit->y, hit->exact, &ref_valid);
+        st =
+            rot_page_update_and_prepare_fixed(page, part, hit->x, hit->y, dx, dy, hit->exact, &ref_valid, &paint_fixed);
         if (st != ROT_OK) {
             return st;
         }
         if (hit->exact) {
-            st = rot_page_prepare_exact_paint(page, part, hit->x, hit->y, dx, dy, &ref_valid, &paint_fixed);
-            if (st != ROT_OK) {
-                return st;
-            }
             st = rot_page_distrust_frontier(page, part, hit->x, hit->y, dx, dy);
             if (st != ROT_OK) {
                 return st;
@@ -728,6 +884,7 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     if (hit->exact) {
         q.fixed = paint_fixed;
     }
+    rot_page_invalidate_ref_cache(page);
     st = hit->exact ? rot_canvas_paint(part->canvas, frame, hit->x, hit->y, &q)
                     : rot_canvas_blend(part->canvas, frame, hit->fx, hit->fy, &q);
     if (st != ROT_OK) {
@@ -742,15 +899,8 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     }
 
     if (hit->exact) {
-        const uint8_t *mask = NULL;
         if (page->view_mask_dirty) {
-            st = rot_page_ensure_view_mask(page, &mask);
-            if (st == ROT_OK) {
-                st = rot_anchors_find(&page->curr_plane, mask, &page->curr_anchors);
-            }
-            if (st != ROT_OK) {
-                return st;
-            }
+            filter_anchors_by_fixed_cells(page);
         }
         st = rot_anchor_index_add(page->index, &page->curr_anchors, hit->part, hit->x, hit->y);
         if (st != ROT_OK) {
@@ -758,6 +908,7 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
         }
     }
 
+    page->active_part = hit->part;
     update_part_motion(part, hit->x, hit->y, hit->fx, hit->fy, same_part, hit->exact, page->width, page->height);
     close_held(page);
     page->lost_streak = 0U;
@@ -806,13 +957,20 @@ rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
 
 static void free_capture_scratch(rot_page *page) {
     close_held(page);
+    rot_page_invalidate_ref_cache(page);
     rot_plane_free(&page->curr_plane);
     rot_plane_free(&page->prev_plane);
     rot_plane_free(&page->ref_plane);
+    free(page->ref_qual);
+    page->ref_qual = NULL;
     free(page->ref_mask);
     page->ref_mask = NULL;
     free(page->view_mask);
     page->view_mask = NULL;
+    free(page->period_scratch);
+    page->period_scratch = NULL;
+    free(page->foot_mask);
+    page->foot_mask = NULL;
     free(page->qual_row);
     page->qual_row = NULL;
     free(page->qual_col);
@@ -832,6 +990,9 @@ static void free_capture_scratch(rot_page *page) {
     page->index = NULL;
     rot_motion_close(page->motion);
     page->motion = NULL;
+    page->motion_target_prepared = false;
+    page->curr_periods_valid = false;
+    page->curr_blank_valid = false;
 }
 
 void rot_page_close(rot_page *page) {
@@ -868,59 +1029,63 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
         return ROT_ERR_INVALID_ARG;
     }
 
-    rot_plane_from_frame(frame, &page->curr_plane);
+    page->curr_periods_valid = false;
+    page->curr_blank_valid = false;
+
     uint64_t ha = 0U;
     uint64_t hb = 0U;
-    if (rot_plane_equal(&page->curr_plane, &page->prev_plane)) {
-        hash_frame_rgb(frame, &ha, &hb);
-        if (ha == page->prev_hash_a && hb == page->prev_hash_b) {
-            page->stats.frames++;
-            if (page->state == ROT_STATE_LOST) {
-                page->stats.lost++;
-                page->lost_streak++;
-                *out = page->last_step;
-                return ROT_OK;
-            }
-            page->stats.same++;
-            rot_page_step step = {
-                .event = ROT_PAGE_SAME,
-                .part = page->last_step.part,
-                .x = page->last_step.x,
-                .y = page->last_step.y,
-                .exact = page->last_step.exact,
-            };
-            *out = step;
+    rot_status st = rot_plane_from_frame_hashed(frame, &page->curr_plane, &ha, &hb);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (ha == page->prev_hash_a && hb == page->prev_hash_b && rot_plane_equal(&page->curr_plane, &page->prev_plane)) {
+        page->stats.frames++;
+        if (page->state == ROT_STATE_LOST) {
+            page->stats.lost++;
+            page->lost_streak++;
+            *out = page->last_step;
             return ROT_OK;
         }
-    } else {
-        hash_frame_rgb(frame, &ha, &hb);
+        page->stats.same++;
+        rot_page_step step = {
+            .event = ROT_PAGE_SAME,
+            .part = page->last_step.part,
+            .x = page->last_step.x,
+            .y = page->last_step.y,
+            .exact = page->last_step.exact,
+        };
+        *out = step;
+        return ROT_OK;
     }
 
     const uint8_t *curr_mask = NULL;
-    rot_status st = rot_page_ensure_view_mask(page, &curr_mask);
+    st = rot_page_ensure_view_mask(page, &curr_mask);
     if (st != ROT_OK) {
         return st;
     }
 
     rot_match_result res = {0};
     st = rot_page_match_parts(page, curr_mask, &res);
-    if (st != ROT_OK) {
-        return st;
-    }
-
-    if (res.kind == ROT_MATCH_NONE || res.kind == ROT_MATCH_AMBIGUOUS) {
-        return handle_lost_frame(page, frame, curr_mask, res.kind == ROT_MATCH_AMBIGUOUS, ha, hb, out);
-    }
-    if (res.kind == ROT_MATCH_JOIN) {
-        rot_match_hit keep_hit = {0};
-        bool joined = false;
-        st = apply_joins(page, &res, &keep_hit, &joined);
-        if (st != ROT_OK) {
-            return st;
+    if (st == ROT_OK) {
+        if (res.kind == ROT_MATCH_NONE || res.kind == ROT_MATCH_AMBIGUOUS) {
+            st = handle_lost_frame(page, frame, curr_mask, res.kind == ROT_MATCH_AMBIGUOUS, ha, hb, out);
+        } else if (res.kind == ROT_MATCH_JOIN) {
+            rot_match_hit keep_hit = {0};
+            bool joined = false;
+            st = apply_joins(page, &res, &keep_hit, &joined);
+            if (st == ROT_OK) {
+                st = place_on_part(page, frame, &keep_hit, joined, ha, hb, out);
+            }
+        } else {
+            st = place_on_part(page, frame, &res.hits[0], false, ha, hb, out);
         }
-        return place_on_part(page, frame, &keep_hit, joined, ha, hb, out);
     }
-    return place_on_part(page, frame, &res.hits[0], false, ha, hb, out);
+    rot_page_match_result_free(&res);
+    if (page->motion != NULL && page->motion_target_prepared) {
+        rot_motion_clear_target(page->motion);
+        page->motion_target_prepared = false;
+    }
+    return st;
 }
 
 rot_page_stats rot_page_statistics(const rot_page *page) {
@@ -930,6 +1095,38 @@ rot_page_stats rot_page_statistics(const rot_page *page) {
     return page->stats;
 }
 
+void rot_page_live_info(const rot_page *page, rot_page_live *out) {
+    if (out == NULL) {
+        return;
+    }
+    *out = (rot_page_live){0};
+    if (page == NULL) {
+        return;
+    }
+    uint32_t alive = 0U;
+    for (size_t i = 0U; i < page->part_count; ++i) {
+        if (page->parts[i].alive) {
+            alive++;
+        }
+    }
+    out->parts = alive;
+    out->state = page->state;
+    if (page->active_part < page->part_count && page->parts[page->active_part].alive &&
+        page->parts[page->active_part].canvas != NULL) {
+        rot_box b = {0};
+        if (rot_canvas_bounds(page->parts[page->active_part].canvas, &b)) {
+            int64_t pw = (int64_t)b.x1 - (int64_t)b.x0;
+            int64_t ph = (int64_t)b.y1 - (int64_t)b.y0;
+            if (pw > 0 && pw <= UINT32_MAX) {
+                out->active_width = (uint32_t)pw;
+            }
+            if (ph > 0 && ph <= UINT32_MAX) {
+                out->active_height = (uint32_t)ph;
+            }
+        }
+    }
+}
+
 static rot_status part_has_unseen(rot_page *page, const rot_part_rec *part, rot_box bounds, bool *out_unseen) {
     if (part->full_rect && !part->averaged && part->cov.x0 == bounds.x0 && part->cov.y0 == bounds.y0 &&
         part->cov.x1 == bounds.x1 && part->cov.y1 == bounds.y1) {
@@ -937,17 +1134,18 @@ static rot_status part_has_unseen(rot_page *page, const rot_part_rec *part, rot_
         return ROT_OK;
     }
 
+    rot_page_invalidate_ref_cache(page);
     for (int64_t y = bounds.y0; y < bounds.y1; y += page->height) {
         int32_t bh = (int32_t)(bounds.y1 - y < page->height ? bounds.y1 - y : page->height);
         for (int64_t x = bounds.x0; x < bounds.x1; x += page->width) {
             int32_t bw = (int32_t)(bounds.x1 - x < page->width ? bounds.x1 - x : page->width);
             rot_box tile = {(int32_t)x, (int32_t)y, (int32_t)x + bw, (int32_t)y + bh};
-            rot_status st = rot_canvas_read_luma(part->canvas, tile, page->ref_plane.luma, page->ref_mask, (size_t)bw);
+            rot_status st = rot_canvas_read_luma(part->canvas, tile, page->ref_plane.luma, page->ref_qual, (size_t)bw);
             if (st != ROT_OK) {
                 return st;
             }
             size_t n = (size_t)bw * (size_t)bh;
-            if (memchr(page->ref_mask, 0, n) != NULL) {
+            if (memchr(page->ref_qual, 0, n) != NULL) {
                 *out_unseen = true;
                 return ROT_OK;
             }
@@ -1009,12 +1207,16 @@ static rot_status read_part_rows(rot_page *page, uint32_t part_idx, uint32_t seg
     const rot_page_part *fp = &page->final_parts[part_idx];
     rot_part_rec *rec = &page->parts[page->final_part_ids[part_idx]];
     uint32_t pw = (uint32_t)((int64_t)fp->bounds.x1 - (int64_t)fp->bounds.x0);
-    int32_t ly0 = (int32_t)((int64_t)fp->bounds.y0 + (int64_t)(seg_y0 - fp->y_start));
+    int64_t ly0_64 = (int64_t)fp->bounds.y0 + (int64_t)(seg_y0 - fp->y_start);
+    int64_t ly1_64 = ly0_64 + (int64_t)seg_rows;
+    if (ly0_64 < INT32_MIN || ly1_64 > INT32_MAX || ly0_64 > ly1_64) {
+        return ROT_ERR_OVERFLOW;
+    }
     rot_box box = {
         .x0 = fp->bounds.x0,
-        .y0 = ly0,
+        .y0 = (int32_t)ly0_64,
         .x1 = fp->bounds.x1,
-        .y1 = ly0 + (int32_t)seg_rows,
+        .y1 = (int32_t)ly1_64,
     };
     rot_status st = rot_canvas_read(rec->canvas, box, dst, stride);
     if (st != ROT_OK) {
@@ -1205,6 +1407,16 @@ rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_sou
 
     refresh_stats(page);
     free_capture_scratch(page);
+
+    /* Shrink resident canvas tiles to one tile row per alive part for export headroom; ignore spill errors on ENOSPC. */
+    const size_t tile_bytes = (size_t)ROT_CANVAS_TILE * (size_t)ROT_CANVAS_TILE * 4U;
+    for (size_t i = 0U; i < alive; ++i) {
+        rot_part_rec *rec = &page->parts[fids[i]];
+        uint32_t pw = (uint32_t)((int64_t)fparts[i].bounds.x1 - (int64_t)fparts[i].bounds.x0);
+        size_t row_tiles = ((size_t)pw + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 1U;
+        size_t row_budget = row_tiles <= SIZE_MAX / tile_bytes ? row_tiles * tile_bytes : SIZE_MAX;
+        (void)rot_canvas_set_memory_budget(rec->canvas, row_budget);
+    }
 
     page->final_parts = fparts;
     page->final_part_ids = fids;

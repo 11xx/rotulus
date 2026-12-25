@@ -45,6 +45,19 @@ typedef struct rot_page_part {
     uint32_t mark_height; /* the bar above it in the finished picture; height 0 for none */
 } rot_page_part;
 
+typedef enum rot_page_state {
+    ROT_STATE_EMPTY = 0,
+    ROT_STATE_TRACKING,
+    ROT_STATE_LOST,
+} rot_page_state;
+
+typedef struct rot_page_live {
+    uint32_t parts;
+    uint32_t active_width;
+    uint32_t active_height;
+    rot_page_state state;
+} rot_page_live;
+
 typedef struct rot_page_stats {
     uint32_t frames;
     uint32_t same;
@@ -61,6 +74,7 @@ void rot_page_close(rot_page *page);
 /* All frames of a page have the same size. */
 rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out);
 rot_page_stats rot_page_statistics(const rot_page *page);
+void rot_page_live_info(const rot_page *page, rot_page_live *out);
 
 /* Lays the parts out one below the other, with a bar between them when marks is set. No frame may be added after. */
 rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_source *out_source);

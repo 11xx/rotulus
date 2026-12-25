@@ -5,10 +5,25 @@
 #include "engine/motion.h"
 #include "engine/page.h"
 
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
-#define ROT_PAGE_AVX2 __attribute__((target_clones("avx2", "default")))
+#ifndef ROT_HAVE_X86_AVX2
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define ROT_HAVE_X86_AVX2 1
 #else
-#define ROT_PAGE_AVX2
+#define ROT_HAVE_X86_AVX2 0
+#endif
+#endif
+
+#if defined(__has_attribute)
+#define ROT_PAGE_HAS_TARGET_CLONES __has_attribute(target_clones)
+#else
+#define ROT_PAGE_HAS_TARGET_CLONES 0
+#endif
+
+#if ROT_HAVE_X86_AVX2 && defined(__x86_64__) && defined(__GLIBC__) && !defined(__EMSCRIPTEN__) &&                      \
+    (ROT_PAGE_HAS_TARGET_CLONES || (defined(__GNUC__) && !defined(__clang__)))
+#define ROT_AVX2_CLONES __attribute__((target_clones("avx2", "default")))
+#else
+#define ROT_AVX2_CLONES
 #endif
 
 enum {
@@ -16,13 +31,11 @@ enum {
     ROT_COLD_CANVAS_BYTES = 4 * 256 * 1024,
     ROT_COORD_LIMIT = 1 << 29,
     ROT_CELL_FLAG_FIXED = 1,
+    ROT_CELL_FLAG_PREV_FIXED = 2,
+    ROT_MATCH_INLINE_HITS = 16,
+    ROT_ANCHOR_FOOTPRINT_W = 24,
+    ROT_ANCHOR_FOOTPRINT_H = 17,
 };
-
-typedef enum rot_page_state {
-    ROT_STATE_EMPTY = 0,
-    ROT_STATE_TRACKING,
-    ROT_STATE_LOST,
-} rot_page_state;
 
 typedef struct rot_page_pos {
     int32_t x;
@@ -82,8 +95,10 @@ typedef enum rot_match_kind {
 
 typedef struct rot_match_result {
     rot_match_kind kind;
-    rot_match_hit hits[8];
+    rot_match_hit inline_hits[ROT_MATCH_INLINE_HITS];
+    rot_match_hit *hits;
     size_t hit_count;
+    size_t hit_cap;
 } rot_match_result;
 
 struct rot_page {
@@ -116,12 +131,21 @@ struct rot_page {
     double held_vy;
     uint32_t held_moves;
     bool held_averaged;
+    rot_page_pos held_positions[ROT_RECENT_POS_MAX];
+    uint32_t held_pos_count;
     uint32_t lost_streak;
 
     rot_plane curr_plane;
     rot_plane prev_plane;
     rot_plane ref_plane;
+    uint8_t *ref_qual;
     uint8_t *ref_mask;
+    const rot_canvas *ref_cache_canvas;
+    int32_t ref_cache_x;
+    int32_t ref_cache_y;
+    bool ref_cache_valid;
+    bool ref_mask_valid;
+    bool ref_any_masked;
     uint8_t *view_mask;
     bool view_mask_dirty;
     uint8_t *qual_row;
@@ -133,9 +157,21 @@ struct rot_page {
     uint8_t *refresh_fixed;
     uint32_t fixed_count;
     rot_anchor_list curr_anchors;
+    uint32_t curr_anchors_level_mask;
+
+    bool curr_periods_valid;
+    uint32_t curr_xlags[4];
+    size_t curr_xn;
+    uint32_t curr_ylags[4];
+    size_t curr_yn;
+    uint32_t *period_scratch;
+    uint8_t *foot_mask;
+    bool curr_blank_valid;
+    bool curr_is_blank;
 
     rot_anchor_index *index;
     rot_motion_work *motion;
+    bool motion_target_prepared;
 
     rot_part_rec *parts;
     size_t part_count;
@@ -157,25 +193,30 @@ struct rot_page {
     rot_page_stats stats;
 };
 
+static inline void rot_page_invalidate_ref_cache(rot_page *page) {
+    page->ref_cache_valid = false;
+    page->ref_mask_valid = false;
+}
+
 /* Quality ramps, fixed-cell detection, mask building, and distrust helpers (page_fixed.c). */
 void rot_page_build_ramps(rot_page *page);
 uint8_t rot_page_estimate_bg(const rot_page *page);
 rot_view_quality rot_page_view_quality(const rot_page *page);
 rot_status rot_page_ensure_view_mask(rot_page *page, const uint8_t **out_mask);
 void rot_page_record_recent(rot_part_rec *part, int32_t x, int32_t y);
-rot_status rot_page_update_fixed(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, bool exact,
-                                 bool *out_ref_valid);
-rot_status rot_page_prepare_exact_paint(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
-                                        int32_t dy, bool *io_ref_valid, const uint8_t **out_paint_fixed);
+rot_status rot_page_update_and_prepare_fixed(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
+                                             int32_t dy, bool exact, bool *out_ref_valid,
+                                             const uint8_t **out_paint_fixed);
 rot_status rot_page_distrust_frontier(rot_page *page, const rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
                                       int32_t dy);
 rot_status rot_page_refresh_frontier_fixed(rot_page *page, rot_part_rec *part, const rot_frame *frame, int32_t x,
                                            int32_t y, int32_t dx, int32_t dy, bool ref_valid);
 
 /* Whole-page exact and approximate matching (page_match.c). */
-bool rot_page_plane_is_blank(const rot_plane *plane, const uint8_t *mask);
+void rot_page_match_result_free(rot_match_result *res);
+bool rot_page_curr_is_blank(rot_page *page, const uint8_t *curr_mask);
 rot_status rot_page_read_ref(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y);
-void rot_page_qual_to_mask(uint8_t *buf, size_t count);
+rot_status rot_page_find_ref_anchors(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y, rot_anchor_list *out);
 rot_status rot_page_match_parts(rot_page *page, const uint8_t *curr_mask, rot_match_result *out);
 rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_match_hit *out_hit, bool *out_found,
                                bool *out_periodic);

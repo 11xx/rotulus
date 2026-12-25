@@ -1,7 +1,9 @@
 #include "engine/page_internal.h"
 
+#include <assert.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum {
     ROT_EXACT_CAND_MAX = 24,
@@ -75,7 +77,7 @@ static uint32_t count_interior_textured(const rot_plane *plane, const uint8_t *m
     return textured;
 }
 
-bool rot_page_plane_is_blank(const rot_plane *plane, const uint8_t *mask) {
+static bool plane_is_blank(const rot_plane *plane, const uint8_t *mask) {
     rot_agreement self = rot_plane_compare(plane, mask, plane, mask, 0, 0);
     uint32_t min_tex = min_textured_blocks(plane->width, plane->height, 4U);
     if (self.textured < min_tex) {
@@ -88,25 +90,130 @@ bool rot_page_plane_is_blank(const rot_plane *plane, const uint8_t *mask) {
     return false;
 }
 
+bool rot_page_curr_is_blank(rot_page *page, const uint8_t *curr_mask) {
+    if (!page->curr_blank_valid) {
+        page->curr_is_blank = plane_is_blank(&page->curr_plane, curr_mask);
+        page->curr_blank_valid = true;
+    }
+    return page->curr_is_blank;
+}
+
+void rot_page_match_result_free(rot_match_result *res) {
+    if (res->hits != NULL && res->hits != res->inline_hits) {
+        free(res->hits);
+    }
+    res->hits = NULL;
+    res->hit_count = 0U;
+    res->hit_cap = 0U;
+}
+
+static rot_status match_result_push(rot_match_result *res, rot_match_hit hit) {
+    if (res->hits == NULL) {
+        res->hits = res->inline_hits;
+        res->hit_cap = ROT_MATCH_INLINE_HITS;
+    }
+    if (res->hit_count == res->hit_cap) {
+        size_t next_cap = res->hit_cap * 2U;
+        if (next_cap > SIZE_MAX / sizeof *res->hits) {
+            return ROT_ERR_OVERFLOW;
+        }
+        rot_match_hit *grown = NULL;
+        if (res->hits == res->inline_hits) {
+            grown = malloc(next_cap * sizeof *grown);
+            if (grown == NULL) {
+                return ROT_ERR_NO_MEMORY;
+            }
+            memcpy(grown, res->inline_hits, res->hit_count * sizeof *grown);
+        } else {
+            grown = realloc(res->hits, next_cap * sizeof *grown);
+            if (grown == NULL) {
+                return ROT_ERR_NO_MEMORY;
+            }
+        }
+        res->hits = grown;
+        res->hit_cap = next_cap;
+    }
+    res->hits[res->hit_count++] = hit;
+    return ROT_OK;
+}
+
 rot_status rot_page_read_ref(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y) {
+    if (page->ref_cache_valid && page->ref_cache_canvas == canvas && page->ref_cache_x == x && page->ref_cache_y == y) {
+        return ROT_OK;
+    }
     rot_box box = {
         .x0 = x,
         .y0 = y,
         .x1 = x + (int32_t)page->width,
         .y1 = y + (int32_t)page->height,
     };
-    return rot_canvas_read_luma(canvas, box, page->ref_plane.luma, page->ref_mask, page->width);
+    rot_status st = rot_canvas_read_luma(canvas, box, page->ref_plane.luma, page->ref_qual, page->width);
+    if (st != ROT_OK) {
+        rot_page_invalidate_ref_cache(page);
+        return st;
+    }
+    page->ref_cache_canvas = canvas;
+    page->ref_cache_x = x;
+    page->ref_cache_y = y;
+    page->ref_cache_valid = true;
+    page->ref_mask_valid = false;
+    return ROT_OK;
 }
 
-ROT_PAGE_AVX2
-void rot_page_qual_to_mask(uint8_t *buf, size_t count) {
+ROT_AVX2_CLONES
+static bool qual_to_mask(const uint8_t *restrict qual, uint8_t *restrict mask, size_t count) {
+    uint8_t any = 0U;
     for (size_t i = 0; i < count; ++i) {
-        buf[i] = buf[i] <= 1U ? 1U : 0U;
+        uint8_t m = qual[i] <= 1U ? 1U : 0U;
+        mask[i] = m;
+        any |= m;
     }
+    return any != 0U;
+}
+
+ROT_AVX2_CLONES
+static bool qual_to_mask_inplace(uint8_t *buf, size_t count) {
+    uint8_t any = 0U;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t m = buf[i] <= 1U ? 1U : 0U;
+        buf[i] = m;
+        any |= m;
+    }
+    return any != 0U;
+}
+
+static const uint8_t *get_ref_mask(rot_page *page) {
+    if (!page->ref_mask_valid) {
+        size_t pixels = (size_t)page->width * (size_t)page->height;
+        page->ref_any_masked = qual_to_mask(page->ref_qual, page->ref_mask, pixels);
+        page->ref_mask_valid = true;
+    }
+    return page->ref_any_masked ? page->ref_mask : NULL;
+}
+
+rot_status rot_page_find_ref_anchors(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y, rot_anchor_list *out) {
+    rot_status st = rot_page_read_ref(page, canvas, x, y);
+    if (st != ROT_OK) {
+        return st;
+    }
+    const uint8_t *mask = get_ref_mask(page);
+    return rot_anchors_find_level(&page->ref_plane, mask, rot_anchor_index_level_mask(page->index), out);
 }
 
 static bool coords_in_bounds(int64_t x, int64_t y) {
     return x >= -ROT_COORD_LIMIT && x <= ROT_COORD_LIMIT && y >= -ROT_COORD_LIMIT && y <= ROT_COORD_LIMIT;
+}
+
+static bool round_coord_in_bounds(double v, int32_t *out) {
+    if (!isfinite(v) || v < -(double)ROT_COORD_LIMIT - 0.5 || v > (double)ROT_COORD_LIMIT + 0.5) {
+        return false;
+    }
+    int64_t iv = (int64_t)llround(v);
+    if (iv < -ROT_COORD_LIMIT || iv > ROT_COORD_LIMIT) {
+        return false;
+    }
+    *out = (int32_t)iv;
+    return true;
 }
 
 static bool exact_passes_strict(const rot_page *page, const rot_agreement *agr, bool stationary) {
@@ -212,18 +319,20 @@ static rot_status evaluate_exact_candidate(rot_page *page, const uint8_t *curr_m
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-    rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+    const uint8_t *ref_mask = get_ref_mask(page);
+    rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
 
     /* Ignore not-yet-detected fixed chrome when verifying a moved frame against the active part. */
-    if (!exact_passes_strict(page, &agr, false) && agr.equal >= 6U && page->state == ROT_STATE_TRACKING &&
-        page->prev_same_part && part_id == page->active_part) {
+    if (!exact_passes_strict(page, &agr, false) && agr.equal >= 6U && agr.textured > 0U &&
+        agr.equal * 6U >= agr.textured && page->state == ROT_STATE_TRACKING && page->prev_same_part &&
+        part_id == page->active_part) {
         int64_t dx64 = (int64_t)x - (int64_t)part->last_x;
         int64_t dy64 = (int64_t)y - (int64_t)part->last_y;
         int64_t adx = dx64 < 0 ? -dx64 : dx64;
         int64_t ady = dy64 < 0 ? -dy64 : dy64;
         if ((adx >= 4 || ady >= 4) && adx < (int64_t)page->width && ady < (int64_t)page->height) {
             mask_stationary_contradictions(page, (int32_t)dx64, (int32_t)dy64);
+            page->ref_mask_valid = false;
             rot_agreement masked =
                 rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
             if (masked.textured >= min_textured_blocks(page->width, page->height, 4U) &&
@@ -405,23 +514,27 @@ static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t le
     *out_count = found;
 }
 
-static rot_status discover_self_periods(const rot_plane *plane, const uint8_t *mask, uint32_t xlags[4], size_t *xn,
-                                        uint32_t ylags[4], size_t *yn) {
-    *xn = 0U;
-    *yn = 0U;
-    uint32_t w = plane->width;
-    uint32_t h = plane->height;
-    uint32_t *buf = calloc((size_t)(w + h) * 2U, sizeof *buf);
-    if (buf == NULL) {
-        return ROT_ERR_NO_MEMORY;
+static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
+    if (page->curr_periods_valid) {
+        return ROT_OK;
     }
-    uint32_t *rs1 = buf;
+    uint32_t w = page->width;
+    uint32_t h = page->height;
+    size_t scratch_elems = ((size_t)w + (size_t)h) * 2U;
+    if (page->period_scratch == NULL) {
+        page->period_scratch = malloc(scratch_elems * sizeof *page->period_scratch);
+        if (page->period_scratch == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
+    }
+    memset(page->period_scratch, 0, scratch_elems * sizeof *page->period_scratch);
+    uint32_t *rs1 = page->period_scratch;
     uint32_t *rs2 = rs1 + h;
     uint32_t *cs1 = rs2 + h;
     uint32_t *cs2 = cs1 + w;
 
     for (uint32_t y = 0U; y < h; ++y) {
-        const uint8_t *row = plane->luma + (size_t)y * w;
+        const uint8_t *row = page->curr_plane.luma + (size_t)y * w;
         const uint8_t *mrow = mask != NULL ? mask + (size_t)y * w : NULL;
         uint32_t s1 = 0U;
         uint32_t s2 = 0U;
@@ -435,7 +548,7 @@ static rot_status discover_self_periods(const rot_plane *plane, const uint8_t *m
             s2 += v > prev ? v - prev : prev - v;
             cs1[x] += v;
             if (y > 0U) {
-                uint32_t up = plane->luma[(size_t)(y - 1U) * w + x];
+                uint32_t up = page->curr_plane.luma[(size_t)(y - 1U) * w + x];
                 cs2[x] += v > up ? v - up : up - v;
             }
             prev = v;
@@ -443,14 +556,14 @@ static rot_status discover_self_periods(const rot_plane *plane, const uint8_t *m
         rs1[y] = s1;
         rs2[y] = s2;
     }
-    find_1d_min_lags(rs1, rs2, h, ylags, yn);
-    find_1d_min_lags(cs1, cs2, w, xlags, xn);
-    free(buf);
+    find_1d_min_lags(rs1, rs2, h, page->curr_ylags, &page->curr_yn);
+    find_1d_min_lags(cs1, cs2, w, page->curr_xlags, &page->curr_xn);
+    page->curr_periods_valid = true;
     return ROT_OK;
 }
 
-static void probe_rival_shift(const rot_page *page, const uint8_t *curr_mask, double base_eq, double band, int32_t dx,
-                              int32_t dy, periodic_lag_set *out, double *io_best_rival_eq) {
+static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double base_eq,
+                              double band, int32_t dx, int32_t dy, periodic_lag_set *out, double *io_best_rival_eq) {
     if (out->count >= sizeof out->dx / sizeof *out->dx) {
         return;
     }
@@ -462,7 +575,7 @@ static void probe_rival_shift(const rot_page *page, const uint8_t *curr_mask, do
     uint32_t min_tex = min_textured_blocks(page->width, page->height, 4U);
     uint64_t min_ov = min_overlap_pixels(page->width, page->height, 16U);
     double eq = 0.0;
-    rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, dx, dy);
+    rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, dx, dy);
     if (agr.overlap >= min_ov && agr.textured >= min_tex) {
         eq = (double)agr.equal / (double)agr.textured;
     }
@@ -485,37 +598,33 @@ static void probe_rival_shift(const rot_page *page, const uint8_t *curr_mask, do
 }
 
 /* Finds periodic shifts (dx, dy) in the current ref_plane where exact pixel agreement ties base_eq. */
-static rot_status find_exact_rivals(const rot_page *page, const uint8_t *curr_mask, double base_eq,
+static rot_status find_exact_rivals(rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double base_eq,
                                     periodic_lag_set *out, double *out_best_rival_eq) {
     *out = (periodic_lag_set){0};
     double best_riv = 0.0;
-    uint32_t xlags[4] = {0};
-    uint32_t ylags[4] = {0};
-    size_t xn = 0U;
-    size_t yn = 0U;
-    rot_status st = discover_self_periods(&page->curr_plane, curr_mask, xlags, &xn, ylags, &yn);
+    rot_status st = ensure_curr_periods(page, curr_mask);
     if (st != ROT_OK) {
         return st;
     }
     double band = 0.015;
-    for (size_t i = 0U; i < yn; ++i) {
-        int32_t d = (int32_t)ylags[i];
-        probe_rival_shift(page, curr_mask, base_eq, band, 0, d, out, &best_riv);
-        probe_rival_shift(page, curr_mask, base_eq, band, 0, -d, out, &best_riv);
+    for (size_t i = 0U; i < page->curr_yn; ++i) {
+        int32_t d = (int32_t)page->curr_ylags[i];
+        probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, 0, d, out, &best_riv);
+        probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, 0, -d, out, &best_riv);
     }
-    for (size_t i = 0U; i < xn; ++i) {
-        int32_t d = (int32_t)xlags[i];
-        probe_rival_shift(page, curr_mask, base_eq, band, d, 0, out, &best_riv);
-        probe_rival_shift(page, curr_mask, base_eq, band, -d, 0, out, &best_riv);
+    for (size_t i = 0U; i < page->curr_xn; ++i) {
+        int32_t d = (int32_t)page->curr_xlags[i];
+        probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, d, 0, out, &best_riv);
+        probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, -d, 0, out, &best_riv);
     }
-    for (size_t ix = 0U; ix < xn && ix < 2U; ++ix) {
-        for (size_t iy = 0U; iy < yn && iy < 2U; ++iy) {
-            int32_t dx = (int32_t)xlags[ix];
-            int32_t dy = (int32_t)ylags[iy];
-            probe_rival_shift(page, curr_mask, base_eq, band, dx, dy, out, &best_riv);
-            probe_rival_shift(page, curr_mask, base_eq, band, dx, -dy, out, &best_riv);
-            probe_rival_shift(page, curr_mask, base_eq, band, -dx, dy, out, &best_riv);
-            probe_rival_shift(page, curr_mask, base_eq, band, -dx, -dy, out, &best_riv);
+    for (size_t ix = 0U; ix < page->curr_xn && ix < 2U; ++ix) {
+        for (size_t iy = 0U; iy < page->curr_yn && iy < 2U; ++iy) {
+            int32_t dx = (int32_t)page->curr_xlags[ix];
+            int32_t dy = (int32_t)page->curr_ylags[iy];
+            probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, dx, dy, out, &best_riv);
+            probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, dx, -dy, out, &best_riv);
+            probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, -dx, dy, out, &best_riv);
+            probe_rival_shift(page, ref_mask, curr_mask, base_eq, band, -dx, -dy, out, &best_riv);
         }
     }
     if (out_best_rival_eq != NULL) {
@@ -593,13 +702,10 @@ static bool continuity_settles_periodic(const rot_page *page, uint32_t part_id, 
 }
 
 static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y,
-                                               double eq_ratio, const uint8_t *curr_mask, bool *out_found) {
+                                               double eq_ratio, const uint8_t *base_ref_mask, const uint8_t *curr_mask,
+                                               bool *out_found) {
     *out_found = false;
-    uint32_t xlags[4] = {0};
-    uint32_t ylags[4] = {0};
-    size_t xn = 0U;
-    size_t yn = 0U;
-    rot_status st = discover_self_periods(&page->curr_plane, curr_mask, xlags, &xn, ylags, &yn);
+    rot_status st = ensure_curr_periods(page, curr_mask);
     if (st != ROT_OK) {
         return st;
     }
@@ -608,21 +714,21 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
     int32_t sdx[20];
     int32_t sdy[20];
     size_t sc = 0U;
-    for (size_t i = 0U; i < yn && i < 4U; ++i) {
+    for (size_t i = 0U; i < page->curr_yn && i < 4U; ++i) {
         sdx[sc] = 0;
-        sdy[sc++] = (int32_t)ylags[i];
+        sdy[sc++] = (int32_t)page->curr_ylags[i];
         sdx[sc] = 0;
-        sdy[sc++] = -(int32_t)ylags[i];
+        sdy[sc++] = -(int32_t)page->curr_ylags[i];
     }
-    for (size_t i = 0U; i < xn && i < 4U; ++i) {
-        sdx[sc] = (int32_t)xlags[i];
+    for (size_t i = 0U; i < page->curr_xn && i < 4U; ++i) {
+        sdx[sc] = (int32_t)page->curr_xlags[i];
         sdy[sc++] = 0;
-        sdx[sc] = -(int32_t)xlags[i];
+        sdx[sc] = -(int32_t)page->curr_xlags[i];
         sdy[sc++] = 0;
     }
-    if (xn > 0U && yn > 0U) {
-        int32_t dx = (int32_t)xlags[0];
-        int32_t dy = (int32_t)ylags[0];
+    if (page->curr_xn > 0U && page->curr_yn > 0U) {
+        int32_t dx = (int32_t)page->curr_xlags[0];
+        int32_t dy = (int32_t)page->curr_ylags[0];
         sdx[sc] = dx;
         sdy[sc++] = dy;
         sdx[sc] = dx;
@@ -632,13 +738,24 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         sdx[sc] = -dx;
         sdy[sc++] = -dy;
     }
+
     size_t pixels = (size_t)page->width * (size_t)page->height;
-    uint8_t *foot_mask = malloc(pixels);
-    if (foot_mask == NULL) {
-        return ROT_ERR_NO_MEMORY;
-    }
-    for (size_t i = 0U; i < pixels; ++i) {
-        foot_mask[i] = (page->ref_mask[i] != 0U || (curr_mask != NULL && curr_mask[i] != 0U)) ? 1U : 0U;
+    const uint8_t *foot_mask = curr_mask;
+    if (base_ref_mask != NULL) {
+        if (page->foot_mask == NULL) {
+            page->foot_mask = malloc(pixels);
+            if (page->foot_mask == NULL) {
+                return ROT_ERR_NO_MEMORY;
+            }
+        }
+        if (curr_mask == NULL) {
+            memcpy(page->foot_mask, base_ref_mask, pixels);
+        } else {
+            for (size_t i = 0U; i < pixels; ++i) {
+                page->foot_mask[i] = (base_ref_mask[i] != 0U || curr_mask[i] != 0U) ? 1U : 0U;
+            }
+        }
+        foot_mask = page->foot_mask;
     }
     for (size_t i = 0U; i < sc; ++i) {
         /* If the matched overlap strip itself repeats verbatim elsewhere in curr, edge alignment is ambiguous. */
@@ -647,7 +764,6 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         if (fself.overlap >= min_ov && fself.textured >= min_tex &&
             (double)fself.equal / (double)fself.textured >= eq_ratio - 0.015) {
             *out_found = true;
-            free(foot_mask);
             return ROT_OK;
         }
         int64_t rx = (int64_t)x + (int64_t)sdx[i];
@@ -657,21 +773,18 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         }
         st = rot_page_read_ref(page, canvas, (int32_t)rx, (int32_t)ry);
         if (st != ROT_OK) {
-            free(foot_mask);
             return st;
         }
-        rot_page_qual_to_mask(page->ref_mask, pixels);
-        rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, foot_mask, 0, 0);
+        const uint8_t *probe_mask = get_ref_mask(page);
+        rot_agreement agr = rot_plane_compare(&page->ref_plane, probe_mask, &page->curr_plane, foot_mask, 0, 0);
         if (agr.overlap >= min_ov && agr.textured >= min_tex) {
             double req = (double)agr.equal / (double)agr.textured;
             if (req >= eq_ratio - 0.015 || (eq_ratio < 0.9999 && req >= 0.65)) {
                 *out_found = true;
-                free(foot_mask);
                 return ROT_OK;
             }
         }
     }
-    free(foot_mask);
     return ROT_OK;
 }
 
@@ -703,11 +816,11 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
+    const uint8_t *ref_mask = get_ref_mask(page);
 
     bool near_active = is_near_active(page, part_id, x, y);
     if (!near_active) {
-        rot_agreement base = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+        rot_agreement base = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
         if (base.overlap < min_overlap_pixels(page->width, page->height, 8U)) {
             *out_unique = false;
             return ROT_OK;
@@ -716,7 +829,7 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
 
     periodic_lag_set rivals = {0};
     double best_rival_eq = 0.0;
-    st = find_exact_rivals(page, curr_mask, eq_ratio, &rivals, &best_rival_eq);
+    st = find_exact_rivals(page, ref_mask, curr_mask, eq_ratio, &rivals, &best_rival_eq);
     if (st != ROT_OK) {
         return st;
     }
@@ -736,10 +849,14 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
         *out_ambiguous = true;
         return ROT_OK;
     }
-    /* On a jump or lost recovery, also probe shifted canvas positions that fell outside the cropped ref box. */
-    if (!near_active) {
+    /* Probe shifted canvas positions whenever a jump, lost recovery, or off-velocity periodic candidate occurs. */
+    const rot_part_rec *ap = part_id < page->part_count ? &page->parts[part_id] : NULL;
+    bool on_vel = ap != NULL && page->state == ROT_STATE_TRACKING && part_id == page->active_part && ap->has_vel &&
+                  hypot((double)x - (ap->last_fx + ap->vel_x), (double)y - (ap->last_fy + ap->vel_y)) <= 12.0;
+    if (!near_active || (ap != NULL && ap->has_vel && !on_vel)) {
         bool canvas_rival = false;
-        st = check_canvas_periodic_rivals(page, page->parts[part_id].canvas, x, y, eq_ratio, curr_mask, &canvas_rival);
+        st = check_canvas_periodic_rivals(page, page->parts[part_id].canvas, x, y, eq_ratio, ref_mask, curr_mask,
+                                          &canvas_rival);
         if (st != ROT_OK) {
             return st;
         }
@@ -764,15 +881,42 @@ static const exact_eval *pick_dominant_eval(const exact_eval *near_ratio, size_t
     return dom_count == 1U ? &near_ratio[dom_idx] : NULL;
 }
 
+static bool has_trusted_active_votes(const rot_page *page, const exact_eval *ev) {
+    if (ev->votes >= 20U) {
+        return true;
+    }
+    if (ev->eq_ratio < 0.998 || ev->agr.equal < 32U) {
+        return false;
+    }
+    uint32_t level = rot_anchor_index_level(page->index);
+    uint32_t shift = level > 3U ? 3U : level;
+    uint32_t min_votes = 20U >> shift;
+    if (min_votes < 4U) {
+        min_votes = 4U;
+    }
+    return ev->votes >= min_votes;
+}
+
+static bool is_trusted_active_eval(const rot_page *page, uint32_t part_id, const exact_eval *ev) {
+    if (page->state != ROT_STATE_TRACKING || part_id != page->active_part || ev->eq_ratio < 0.995) {
+        return false;
+    }
+    const rot_part_rec *ap = &page->parts[part_id];
+    bool on_vel = ap->has_vel &&
+                  hypot((double)ev->x - (ap->last_fx + ap->vel_x), (double)ev->y - (ap->last_fy + ap->vel_y)) <= 12.0;
+    return (is_near_active(page, part_id, ev->x, ev->y) || on_vel) && has_trusted_active_votes(page, ev);
+}
+
 static bool select_part_winner(const rot_page *page, uint32_t part_id, const exact_eval *evals, size_t eval_count,
                                rot_match_hit *out_hit, bool *out_ambiguous, bool *out_needs_rival_check) {
     *out_needs_rival_check = false;
+    assert(eval_count <= ROT_VERIFY_LIMIT + 3U);
     exact_eval passed[ROT_VERIFY_LIMIT + 3];
     size_t pass_count = 0;
     double best_eq = 0.0;
     double second_eq = 0.0;
 
-    for (size_t i = 0; i < eval_count; ++i) {
+    for (size_t i = 0; i < eval_count && pass_count < sizeof passed / sizeof *passed; ++i) {
         if (!evals[i].valid || evals[i].part != part_id) {
             continue;
         }
@@ -833,16 +977,21 @@ static bool select_part_winner(const rot_page *page, uint32_t part_id, const exa
         return false;
     }
 
-    /* Verify exact non-periodicity on jumps, cross-part joins, sparse votes, or imperfect matches. */
-    bool trusted_cont = false;
-    if (page->state == ROT_STATE_TRACKING && part_id == page->active_part) {
-        const rot_part_rec *ap = &page->parts[part_id];
-        bool on_vel = ap->has_vel && hypot((double)winner->x - (ap->last_fx + ap->vel_x),
-                                           (double)winner->y - (ap->last_fy + ap->vel_y)) <= 12.0;
-        trusted_cont = (is_near_active(page, part_id, winner->x, winner->y) || on_vel) && winner->eq_ratio >= 0.995 &&
-                       winner->votes >= 20U;
+    /* Verify exact non-periodicity on jumps, cross-part joins, sparse votes, rival signals, or imperfect matches. */
+    bool has_rival_signal = second_eq >= 0.40;
+    if (!has_rival_signal) {
+        for (size_t i = 0; i < eval_count; ++i) {
+            if (!evals[i].valid || evals[i].part != part_id ||
+                same_spot(evals[i].x, evals[i].y, winner->x, winner->y)) {
+                continue;
+            }
+            if (evals[i].votes * 2U >= winner->votes && evals[i].eq_ratio >= 0.25) {
+                has_rival_signal = true;
+                break;
+            }
+        }
     }
-    if (!trusted_cont) {
+    if (!is_trusted_active_eval(page, part_id, winner) || has_rival_signal) {
         *out_needs_rival_check = true;
     }
     *out_hit = (rot_match_hit){
@@ -883,11 +1032,15 @@ static rot_status evaluate_raw_offsets(rot_page *page, const uint8_t *curr_mask,
     size_t eval_count = 0U;
     for (size_t i = 0; i < raw_count && eval_count < ROT_VERIFY_LIMIT; ++i) {
         bool dup = false;
+        bool part_trusted = false;
         uint32_t part_top_votes = 0U;
         for (size_t j = 0; j < eval_count; ++j) {
             if (evals[j].part == raw[i].part) {
                 if (evals[j].votes > part_top_votes) {
                     part_top_votes = evals[j].votes;
+                }
+                if (is_trusted_active_eval(page, evals[j].part, &evals[j])) {
+                    part_trusted = true;
                 }
                 if (same_spot(evals[j].x, evals[j].y, raw[i].x, raw[i].y)) {
                     dup = true;
@@ -898,7 +1051,7 @@ static rot_status evaluate_raw_offsets(rot_page *page, const uint8_t *curr_mask,
         if (dup || raw[i].votes < 2U) {
             continue;
         }
-        uint32_t part_floor = part_top_votes / 8U;
+        uint32_t part_floor = part_trusted ? (part_top_votes / 2U) : (part_top_votes / 8U);
         if (part_floor < 3U) {
             part_floor = 2U;
         }
@@ -920,13 +1073,19 @@ static rot_status evaluate_raw_offsets(rot_page *page, const uint8_t *curr_mask,
 
 static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, rot_match_result *out) {
     *out = (rot_match_result){.kind = ROT_MATCH_NONE};
-    rot_status st = rot_anchors_find(&page->curr_plane, curr_mask, &page->curr_anchors);
+    uint32_t level_mask = rot_anchor_index_level_mask(page->index);
+    rot_status st = rot_anchors_find_level(&page->curr_plane, curr_mask, level_mask, &page->curr_anchors);
     if (st != ROT_OK) {
         return st;
     }
+    page->curr_anchors_level_mask = level_mask;
 
     rot_offset raw[ROT_EXACT_CAND_MAX];
-    size_t raw_count = rot_anchor_index_locate(page->index, &page->curr_anchors, raw, ROT_EXACT_CAND_MAX);
+    size_t raw_count = 0U;
+    st = rot_anchor_index_locate_min(page->index, &page->curr_anchors, 2U, raw, ROT_EXACT_CAND_MAX, &raw_count);
+    if (st != ROT_OK) {
+        return st;
+    }
     exact_eval evals[ROT_VERIFY_LIMIT + 3];
     size_t eval_count = 0U;
     st = evaluate_raw_offsets(page, curr_mask, raw, raw_count, evals, &eval_count);
@@ -934,21 +1093,34 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, rot_
         return st;
     }
 
-    /* Probe stationary and predicted positions on the active part for in-place changes and saturated grids. */
+    /* Probe stationary and predicted positions unless anchors already found a strong continuous match. */
     if (page->state == ROT_STATE_TRACKING && page->active_part < page->part_count &&
         page->parts[page->active_part].alive) {
-        const rot_part_rec *ap = &page->parts[page->active_part];
-        st = maybe_append_active_probe(page, curr_mask, ap->last_x, ap->last_y, evals, &eval_count,
-                                       ROT_VERIFY_LIMIT + 3U);
-        if (st != ROT_OK) {
-            return st;
+        bool have_strong_active = false;
+        for (size_t i = 0U; i < eval_count; ++i) {
+            if (evals[i].valid && is_trusted_active_eval(page, evals[i].part, &evals[i])) {
+                have_strong_active = true;
+                break;
+            }
         }
-        if (ap->has_vel) {
-            int32_t pred_x = (int32_t)llround(ap->last_fx + ap->vel_x);
-            int32_t pred_y = (int32_t)llround(ap->last_fy + ap->vel_y);
-            st = maybe_append_active_probe(page, curr_mask, pred_x, pred_y, evals, &eval_count, ROT_VERIFY_LIMIT + 3U);
+        if (!have_strong_active) {
+            const rot_part_rec *ap = &page->parts[page->active_part];
+            st = maybe_append_active_probe(page, curr_mask, ap->last_x, ap->last_y, evals, &eval_count,
+                                           ROT_VERIFY_LIMIT + 3U);
             if (st != ROT_OK) {
                 return st;
+            }
+            if (ap->has_vel) {
+                int32_t pred_x = 0;
+                int32_t pred_y = 0;
+                if (round_coord_in_bounds(ap->last_fx + ap->vel_x, &pred_x) &&
+                    round_coord_in_bounds(ap->last_fy + ap->vel_y, &pred_y)) {
+                    st = maybe_append_active_probe(page, curr_mask, pred_x, pred_y, evals, &eval_count,
+                                                   ROT_VERIFY_LIMIT + 3U);
+                    if (st != ROT_OK) {
+                        return st;
+                    }
+                }
             }
         }
     }
@@ -976,8 +1148,9 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, rot_
                     continue;
                 }
             }
-            if (out->hit_count < sizeof out->hits / sizeof *out->hits) {
-                out->hits[out->hit_count++] = hit;
+            st = match_result_push(out, hit);
+            if (st != ROT_OK) {
+                return st;
             }
         } else if (amb) {
             any_ambiguous = true;
@@ -985,6 +1158,7 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, rot_
     }
 
     if (any_ambiguous && out->hit_count == 0U) {
+        rot_page_match_result_free(out);
         *out = (rot_match_result){.kind = ROT_MATCH_AMBIGUOUS};
         return ROT_OK;
     }
@@ -1037,48 +1211,239 @@ static rot_status ensure_motion_work(rot_page *page) {
     return rot_motion_open(page->width, page->height, &page->motion);
 }
 
-static bool near_identical_planes(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
-                                  uint32_t tol) {
+static rot_status ensure_motion_target_prepared(rot_page *page, const uint8_t *curr_mask) {
+    rot_status st = ensure_motion_work(page);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (!page->motion_target_prepared) {
+        rot_motion_prepare_target(page->motion, &page->curr_plane, curr_mask);
+        page->motion_target_prepared = true;
+    }
+    return ROT_OK;
+}
+
+static int best_hist_shift(const uint32_t hist[511], double mean, uint32_t tol, int max_shift) {
+    int best_s = 0;
+    uint64_t best_close = 0U;
+    double best_dist = 1e30;
+    for (int s = -max_shift; s <= max_shift; ++s) {
+        uint64_t close = 0U;
+        for (int k = -(int)tol; k <= (int)tol; ++k) {
+            int idx = 255 + s + k;
+            if (idx >= 0 && idx < 511) {
+                close += hist[idx];
+            }
+        }
+        double dist = fabs((double)s - mean);
+        if (close > best_close || (close == best_close && dist < best_dist)) {
+            best_close = close;
+            best_s = s;
+            best_dist = dist;
+        }
+    }
+    return best_s;
+}
+
+static bool score_diff_hist(const uint32_t hist[511], uint64_t usable, int shift, uint32_t tol, uint32_t min_pct,
+                            double *out_l1) {
+    if (usable == 0U) {
+        return false;
+    }
+    uint64_t close = 0U;
+    uint64_t sum_abs = 0U;
+    for (int i = 0; i < 511; ++i) {
+        uint32_t c = hist[i];
+        if (c == 0U) {
+            continue;
+        }
+        int d = (i - 255) - shift;
+        int ad = d < 0 ? -d : d;
+        if ((uint32_t)ad <= tol) {
+            close += c;
+        }
+        sum_abs += (uint64_t)ad * (uint64_t)c;
+    }
+    if (close * 100U < usable * min_pct) {
+        return false;
+    }
+    if (out_l1 != NULL) {
+        *out_l1 = (double)sum_abs / (double)usable;
+    }
+    return true;
+}
+
+static bool eval_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
+                               int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step, double *out_edge_l1,
+                               double *out_total_l1) {
     uint32_t w = a->width;
     uint32_t h = a->height;
+    uint32_t y0 = oy < 0 ? (uint32_t)(-oy) : 0U;
+    uint32_t y1 = oy > 0 ? (h > (uint32_t)oy ? h - (uint32_t)oy : 0U) : h;
+    uint32_t x0 = ox < 0 ? (uint32_t)(-ox) : 0U;
+    uint32_t x1 = ox > 0 ? (w > (uint32_t)ox ? w - (uint32_t)ox : 0U) : w;
+    if (x0 >= x1 || y0 >= y1) {
+        return false;
+    }
+
+    uint32_t diff_hist[511] = {0};
+    uint32_t strong_hist[511] = {0};
+    uint32_t soft_hist[511] = {0};
     uint64_t usable = 0U;
-    uint64_t close = 0U;
-    uint64_t edge_usable = 0U;
-    uint64_t edge_close = 0U;
-    for (uint32_t y = 0U; y < h; ++y) {
-        size_t off = (size_t)y * w;
-        const uint8_t *ra = a->luma + off;
-        const uint8_t *rb = b->luma + off;
-        const uint8_t *ma = a_mask != NULL ? a_mask + off : NULL;
-        const uint8_t *mb = b_mask != NULL ? b_mask + off : NULL;
-        for (uint32_t x = 0U; x < w; ++x) {
-            if ((ma != NULL && ma[x] != 0U) || (mb != NULL && mb[x] != 0U)) {
+    int64_t sum_diff = 0;
+    uint64_t strong_usable = 0U;
+    uint64_t soft_usable = 0U;
+
+    for (uint32_t y = y0; y < y1; y += y_step) {
+        uint32_t ay = (uint32_t)((int32_t)y + oy);
+        size_t aoff = (size_t)ay * w;
+        size_t boff = (size_t)y * w;
+        const uint8_t *ra = a->luma + aoff;
+        const uint8_t *rb = b->luma + boff;
+        const uint8_t *ma = a_mask != NULL ? a_mask + aoff : NULL;
+        const uint8_t *mb = b_mask != NULL ? b_mask + boff : NULL;
+        for (uint32_t x = x0; x < x1; ++x) {
+            uint32_t ax = (uint32_t)((int32_t)x + ox);
+            if ((ma != NULL && ma[ax] != 0U) || (mb != NULL && mb[x] != 0U)) {
                 continue;
             }
-            usable++;
-            uint32_t va = ra[x];
+            uint32_t va = ra[ax];
             uint32_t vb = rb[x];
-            uint32_t d = va > vb ? va - vb : vb - va;
-            if (d <= tol) {
-                close++;
-            }
-            if (x > 0U && y > 0U) {
-                uint32_t gx = va > ra[x - 1U] ? va - ra[x - 1U] : ra[x - 1U] - va;
-                uint32_t gy = va > a->luma[off - w + x] ? va - a->luma[off - w + x] : a->luma[off - w + x] - va;
+            int diff = (int)vb - (int)va;
+            int bin = diff + 255;
+            usable++;
+            sum_diff += diff;
+            diff_hist[bin]++;
+            if (y_step == 1U && ax > 0U && ay > 0U) {
+                uint32_t gx = va > ra[ax - 1U] ? va - ra[ax - 1U] : ra[ax - 1U] - va;
+                uint32_t up = a->luma[aoff - w + ax];
+                uint32_t gy = va > up ? va - up : up - va;
                 if (gx >= 16U || gy >= 16U) {
-                    edge_usable++;
-                    if (d <= tol) {
-                        edge_close++;
-                    }
+                    strong_usable++;
+                    strong_hist[bin]++;
+                } else if (gx >= 6U || gy >= 6U) {
+                    soft_usable++;
+                    soft_hist[bin]++;
                 }
             }
         }
     }
-    if (usable < min_overlap_pixels(w, h, 16U) || close * 100U < usable * 95U) {
+
+    uint64_t min_ov = min_overlap_pixels(w, h, 16U);
+    if (y_step > 1U) {
+        min_ov = (min_ov + y_step - 1U) / y_step;
+    }
+    if (usable < min_ov) {
         return false;
     }
-    /* High-gradient edges must also agree within tol so sub-pixel shifts never snap to integer. */
-    return edge_usable < 32U || edge_close * 100U >= edge_usable * 95U;
+    double mean = (double)sum_diff / (double)usable;
+    int max_shift = y_step > 1U ? 5 : 4;
+    if (mean < -(double)max_shift - 0.5 || mean > (double)max_shift + 0.5) {
+        return false;
+    }
+    int shift = best_hist_shift(diff_hist, mean, tol, max_shift);
+    if (y_step > 1U) {
+        return score_diff_hist(diff_hist, usable, shift, tol, 80U, NULL);
+    }
+    if (!score_diff_hist(diff_hist, usable, shift, tol, 95U, out_total_l1)) {
+        return false;
+    }
+    /* Never bypass the edge guard; fall back to >= 6 gradient pixels when strong edges are sparse. */
+    if (strong_usable >= 32U) {
+        return score_diff_hist(strong_hist, strong_usable, shift, tol, 95U, out_edge_l1);
+    }
+    uint64_t edge_usable = strong_usable + soft_usable;
+    if (edge_usable == 0U) {
+        return false;
+    }
+    for (int i = 0; i < 511; ++i) {
+        strong_hist[i] += soft_hist[i];
+    }
+    return score_diff_hist(strong_hist, edge_usable, shift, tol, 95U, out_edge_l1);
+}
+
+static bool try_upgrade_integer_or_flicker(rot_page *page, rot_canvas *canvas, int32_t ix, int32_t iy, bool near_int,
+                                           const uint8_t *curr_mask, int32_t *out_x, int32_t *out_y,
+                                           rot_status *out_st) {
+    *out_st = rot_page_read_ref(page, canvas, ix, iy);
+    if (*out_st != ROT_OK) {
+        return false;
+    }
+    const uint8_t *ref_mask = get_ref_mask(page);
+    if (near_int) {
+        rot_agreement agr0 = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
+        if (exact_passes_strict(page, &agr0, false)) {
+            *out_x = ix;
+            *out_y = iy;
+            return true;
+        }
+    }
+
+    uint32_t pre_step = page->height >= 64U ? 8U : 1U;
+    static const int32_t PRE_X[5] = {0, 1, -1, 0, 0};
+    static const int32_t PRE_Y[5] = {0, 0, 0, 1, -1};
+    bool maybe_flicker = false;
+    for (size_t i = 0U; i < 5U; ++i) {
+        if (eval_flicker_shift(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, PRE_X[i], PRE_Y[i], 2U,
+                               pre_step, NULL, NULL)) {
+            maybe_flicker = true;
+            break;
+        }
+    }
+    if (!maybe_flicker) {
+        return false;
+    }
+
+    bool found = false;
+    int32_t best_ox = 0;
+    int32_t best_oy = 0;
+    double best_edge_l1 = 1e30;
+    double best_total_l1 = 1e30;
+    for (int32_t oy = -1; oy <= 1; ++oy) {
+        for (int32_t ox = -1; ox <= 1; ++ox) {
+            if (!coords_in_bounds((int64_t)ix + ox, (int64_t)iy + oy)) {
+                continue;
+            }
+            double edge_l1 = 0.0;
+            double total_l1 = 0.0;
+            if (!eval_flicker_shift(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, ox, oy, 2U, 1U, &edge_l1,
+                                    &total_l1)) {
+                continue;
+            }
+            if (!found || edge_l1 < best_edge_l1 - 1e-6 ||
+                (fabs(edge_l1 - best_edge_l1) <= 1e-6 && total_l1 < best_total_l1)) {
+                found = true;
+                best_ox = ox;
+                best_oy = oy;
+                best_edge_l1 = edge_l1;
+                best_total_l1 = total_l1;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+
+    rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, best_ox, best_oy);
+    double al = agr.textured > 0U ? (double)agr.alike / (double)agr.textured : 0.0;
+    if (agr.textured >= min_textured_blocks(page->width, page->height, 4U) && al >= 0.96) {
+        *out_x = ix + best_ox;
+        *out_y = iy + best_oy;
+        return true;
+    }
+    return false;
+}
+
+static bool held_periodic_step_ok(double best_d, double sec_d, const periodic_lag_set *rivals) {
+    double min_period = 1e30;
+    for (size_t i = 0U; i < rivals->count; ++i) {
+        double p = hypot((double)rivals->dx[i], (double)rivals->dy[i]);
+        if (p > 0.0 && p < min_period) {
+            min_period = p;
+        }
+    }
+    double max_step = min_period < 1e20 ? fmin(48.0, 0.35 * min_period) : 48.0;
+    return best_d >= 4.0 && best_d <= max_step && sec_d >= 2.2 * best_d;
 }
 
 static rot_status settle_recovered_periodic(rot_page *page, rot_canvas *canvas, uint32_t part_id, bool is_held,
@@ -1104,7 +1469,7 @@ static rot_status settle_recovered_periodic(rot_page *page, rot_canvas *canvas, 
                 sec_d = d;
             }
         }
-        if (best_d < 4.0 || best_d > 48.0 || sec_d < 80.0 || sec_d < 2.5 * best_d) {
+        if (!held_periodic_step_ok(best_d, sec_d, rivals)) {
             return ROT_OK;
         }
         if (out_periodic != NULL) {
@@ -1123,8 +1488,8 @@ static rot_status settle_recovered_periodic(rot_page *page, rot_canvas *canvas, 
         if (st != ROT_OK) {
             return st;
         }
-        rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-        rot_agreement vagr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+        const uint8_t *ref_mask = get_ref_mask(page);
+        rot_agreement vagr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
         if (vagr.overlap < min_overlap_pixels(page->width, page->height, 16U) ||
             vagr.textured < min_textured_blocks(page->width, page->height, 4U) ||
             (double)vagr.equal / (double)vagr.textured < 0.995) {
@@ -1145,34 +1510,39 @@ static rot_status recover_exact_from_motion(rot_page *page, rot_canvas *canvas, 
     if (out_periodic != NULL) {
         *out_periodic = false;
     }
+    if (!isfinite(est->x) || !isfinite(est->y) || !isfinite(est->agreement)) {
+        return ROT_OK;
+    }
     if (est->agreement < 0.90 || est->blocks < min_textured_blocks(page->width, page->height, 8U)) {
         return ROT_OK;
     }
     double fx = (double)ax + est->x;
     double fy = (double)ay + est->y;
-    int64_t ix = (int64_t)llround(fx);
-    int64_t iy = (int64_t)llround(fy);
-    if (!coords_in_bounds(ix, iy) || fabs(fx - (double)ix) > 0.15 || fabs(fy - (double)iy) > 0.15) {
+    int32_t ix = 0;
+    int32_t iy = 0;
+    if (!round_coord_in_bounds(fx, &ix) || !round_coord_in_bounds(fy, &iy) || fabs(fx - (double)ix) > 0.15 ||
+        fabs(fy - (double)iy) > 0.15) {
         return ROT_OK;
     }
 
-    rot_status st = rot_page_read_ref(page, canvas, (int32_t)ix, (int32_t)iy);
+    rot_status st = rot_page_read_ref(page, canvas, ix, iy);
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-    rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+    const uint8_t *ref_mask = get_ref_mask(page);
+    rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
     if (!is_held && page->state == ROT_STATE_TRACKING && page->prev_same_part && part_id == page->active_part &&
         (agr.textured == 0U || (double)agr.equal / (double)agr.textured < 0.995)) {
         const rot_part_rec *ap = &page->parts[part_id];
-        int64_t dx64 = ix - (int64_t)ap->last_x;
-        int64_t dy64 = iy - (int64_t)ap->last_y;
+        int64_t dx64 = (int64_t)ix - (int64_t)ap->last_x;
+        int64_t dy64 = (int64_t)iy - (int64_t)ap->last_y;
         int64_t adx = dx64 < 0 ? -dx64 : dx64;
         int64_t ady = dy64 < 0 ? -dy64 : dy64;
         if ((adx >= 4 || ady >= 4) && adx < (int64_t)page->width && ady < (int64_t)page->height) {
             mask_stationary_contradictions(page, (int32_t)dx64, (int32_t)dy64);
-            rot_agreement masked =
-                rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+            page->ref_mask_valid = false;
+            ref_mask = page->ref_mask;
+            rot_agreement masked = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
             if (masked.overlap >= min_overlap_pixels(page->width, page->height, 16U) &&
                 masked.textured >= min_textured_blocks(page->width, page->height, 4U)) {
                 agr = masked;
@@ -1189,16 +1559,16 @@ static rot_status recover_exact_from_motion(rot_page *page, rot_canvas *canvas, 
     }
 
     periodic_lag_set rivals = {0};
-    st = find_exact_rivals(page, curr_mask, eq, &rivals, NULL);
+    st = find_exact_rivals(page, ref_mask, curr_mask, eq, &rivals, NULL);
     if (st != ROT_OK) {
         return st;
     }
-    int32_t chosen_x = (int32_t)ix;
-    int32_t chosen_y = (int32_t)iy;
+    int32_t chosen_x = ix;
+    int32_t chosen_y = iy;
     if (rivals.count > 0U) {
         bool settled = false;
-        st = settle_recovered_periodic(page, canvas, part_id, is_held, (int32_t)ix, (int32_t)iy, &rivals, curr_mask,
-                                       &chosen_x, &chosen_y, &settled, out_periodic);
+        st = settle_recovered_periodic(page, canvas, part_id, is_held, ix, iy, &rivals, curr_mask, &chosen_x, &chosen_y,
+                                       &settled, out_periodic);
         if (st != ROT_OK || !settled) {
             return st;
         }
@@ -1227,7 +1597,7 @@ static rot_status estimate_against_canvas(rot_page *page, rot_canvas *canvas, ui
     if (!coords_in_bounds(ax, ay)) {
         return ROT_OK;
     }
-    rot_status st = ensure_motion_work(page);
+    rot_status st = ensure_motion_target_prepared(page, curr_mask);
     if (st != ROT_OK) {
         return st;
     }
@@ -1235,10 +1605,10 @@ static rot_status estimate_against_canvas(rot_page *page, rot_canvas *canvas, ui
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
+    const uint8_t *ref_mask = get_ref_mask(page);
 
     rot_motion est = {0};
-    st = rot_motion_estimate(page->motion, &page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, hint, &est);
+    st = rot_motion_estimate(page->motion, &page->ref_plane, ref_mask, &page->curr_plane, curr_mask, hint, &est);
     if (st == ROT_ERR_EMPTY) {
         return ROT_OK;
     }
@@ -1255,51 +1625,33 @@ static rot_status estimate_against_canvas(rot_page *page, rot_canvas *canvas, ui
 
     double fx = (double)ax + est.x;
     double fy = (double)ay + est.y;
-    int64_t ix = (int64_t)llround(fx);
-    int64_t iy = (int64_t)llround(fy);
-    if (!coords_in_bounds(ix, iy)) {
+    int32_t ix = 0;
+    int32_t iy = 0;
+    if (!round_coord_in_bounds(fx, &ix) || !round_coord_in_bounds(fy, &iy)) {
         return ROT_OK;
     }
 
     bool upgraded_exact = false;
-    bool near_int = fabs(fx - (double)ix) <= 0.15 && fabs(fy - (double)iy) <= 0.15;
-    if (fabs(fx - (double)ix) <= 0.65 && fabs(fy - (double)iy) <= 0.65) {
-        static const int32_t OFF_X[5] = {0, 1, -1, 0, 0};
-        static const int32_t OFF_Y[5] = {0, 0, 0, 1, -1};
-        size_t tries = est.agreement >= 0.68 ? 5U : (near_int ? 1U : 0U);
-        for (size_t t = 0U; t < tries; ++t) {
-            int64_t nx = ix + OFF_X[t];
-            int64_t ny = iy + OFF_Y[t];
-            if (!coords_in_bounds(nx, ny)) {
-                continue;
-            }
-            st = rot_page_read_ref(page, canvas, (int32_t)nx, (int32_t)ny);
-            if (st != ROT_OK) {
-                return st;
-            }
-            rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-            rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
-            double al = agr.textured > 0U ? (double)agr.alike / (double)agr.textured : 0.0;
-            bool exact_at_center = (t == 0U && near_int && exact_passes_strict(page, &agr, false));
-            /* Integer-aligned flicker (+-2 luma) is lossless per pixel and should paint rather than blur. */
-            bool flicker_match =
-                agr.textured >= min_textured_blocks(page->width, page->height, 4U) && al >= 0.96 &&
-                near_identical_planes(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 2U);
-            if (exact_at_center || flicker_match) {
-                upgraded_exact = true;
-                ix = nx;
-                iy = ny;
-                fx = (double)nx;
-                fy = (double)ny;
-                break;
-            }
+    bool near_int = fabs(fx - (double)ix) <= 0.25 && fabs(fy - (double)iy) <= 0.25;
+    if (near_int || est.agreement >= 0.85) {
+        int32_t ux = ix;
+        int32_t uy = iy;
+        rot_status ust = ROT_OK;
+        if (try_upgrade_integer_or_flicker(page, canvas, ix, iy, near_int, curr_mask, &ux, &uy, &ust)) {
+            upgraded_exact = true;
+            ix = ux;
+            iy = uy;
+            fx = (double)ux;
+            fy = (double)uy;
+        } else if (ust != ROT_OK) {
+            return ust;
         }
     }
 
     *out = (rot_match_hit){
         .part = part_id,
-        .x = (int32_t)ix,
-        .y = (int32_t)iy,
+        .x = ix,
+        .y = iy,
         .fx = fx,
         .fy = fy,
         .exact = upgraded_exact,
@@ -1350,32 +1702,36 @@ static rot_status try_approx_part(rot_page *page, uint32_t part_id, const uint8_
     if (use_pred && part->has_vel) {
         double pred_x = part->last_fx + part->vel_x;
         double pred_y = part->last_fy + part->vel_y;
-        ax = (int32_t)llround(pred_x);
-        ay = (int32_t)llround(pred_y);
-        clamp_anchor_to_bounds(&bounds, page->width, page->height, &ax, &ay);
-        /* Keep a tight full-resolution hint radius when velocity is steady to avoid coarse-pyramid bias. */
-        if (part->steady_moves >= 2U && part->jitter <= 3.5) {
-            double tight_r = 4.0 + 1.5 * part->jitter;
-            if (tight_r > 6.0) {
-                tight_r = 6.0;
+        int32_t px = 0;
+        int32_t py = 0;
+        if (round_coord_in_bounds(pred_x, &px) && round_coord_in_bounds(pred_y, &py)) {
+            ax = px;
+            ay = py;
+            clamp_anchor_to_bounds(&bounds, page->width, page->height, &ax, &ay);
+            /* Keep a tight full-resolution hint radius when velocity is steady to avoid coarse-pyramid bias. */
+            if (part->steady_moves >= 2U && part->jitter <= 3.5) {
+                double tight_r = 4.0 + 1.5 * part->jitter;
+                if (tight_r > 6.0) {
+                    tight_r = 6.0;
+                }
+                rot_motion_hint tight = {.x = pred_x - (double)ax, .y = pred_y - (double)ay, .radius = tight_r};
+                rot_status st = estimate_against_canvas(page, part->canvas, part_id, ax, ay, &tight, curr_mask,
+                                                        allow_rec, false, out_hit, out_found, NULL);
+                if (st != ROT_OK || *out_found) {
+                    return st;
+                }
             }
-            rot_motion_hint tight = {.x = pred_x - (double)ax, .y = pred_y - (double)ay, .radius = tight_r};
-            rot_status st = estimate_against_canvas(page, part->canvas, part_id, ax, ay, &tight, curr_mask, allow_rec,
-                                                    false, out_hit, out_found, NULL);
-            if (st != ROT_OK || *out_found) {
-                return st;
+            double rad = 32.0 + 0.5 * hypot(part->vel_x, part->vel_y);
+            if (rad > 160.0) {
+                rad = 160.0;
             }
+            hint = (rot_motion_hint){
+                .x = pred_x - (double)ax,
+                .y = pred_y - (double)ay,
+                .radius = rad,
+            };
+            hint_ptr = &hint;
         }
-        double rad = 32.0 + 0.5 * hypot(part->vel_x, part->vel_y);
-        if (rad > 160.0) {
-            rad = 160.0;
-        }
-        hint = (rot_motion_hint){
-            .x = pred_x - (double)ax,
-            .y = pred_y - (double)ay,
-            .radius = rad,
-        };
-        hint_ptr = &hint;
     }
 
     rot_status st = estimate_against_canvas(page, part->canvas, part_id, ax, ay, hint_ptr, curr_mask, allow_rec, false,
@@ -1394,8 +1750,16 @@ static rot_status try_approx_part(rot_page *page, uint32_t part_id, const uint8_
 static rot_status try_approx_match(rot_page *page, const uint8_t *curr_mask, rot_match_result *out) {
     *out = (rot_match_result){.kind = ROT_MATCH_NONE};
 
+    bool has_other_alive = false;
+    for (size_t p = 0U; p < page->part_count; ++p) {
+        if (page->parts[p].alive && p != page->active_part) {
+            has_other_alive = true;
+            break;
+        }
+    }
+
     /* Try active part first, then check other parts when lost or when extending the active part's edge. */
-    bool check_others = (page->state == ROT_STATE_LOST);
+    bool check_others = (page->state == ROT_STATE_LOST) && has_other_alive;
     if (page->active_part < page->part_count && page->parts[page->active_part].alive) {
         rot_match_hit hit = {0};
         bool found = false;
@@ -1405,9 +1769,12 @@ static rot_status try_approx_match(rot_page *page, const uint8_t *curr_mask, rot
             return st;
         }
         if (found) {
-            out->hits[out->hit_count++] = hit;
+            st = match_result_push(out, hit);
+            if (st != ROT_OK) {
+                return st;
+            }
             const rot_part_rec *ap = &page->parts[page->active_part];
-            if (hit.x < ap->min_x || hit.x > ap->max_x || hit.y < ap->min_y || hit.y > ap->max_y) {
+            if (has_other_alive && (hit.x < ap->min_x || hit.x > ap->max_x || hit.y < ap->min_y || hit.y > ap->max_y)) {
                 check_others = true;
             }
         }
@@ -1440,8 +1807,11 @@ static rot_status try_approx_match(rot_page *page, const uint8_t *curr_mask, rot
                     }
                 }
             }
-            if (found && out->hit_count < sizeof out->hits / sizeof *out->hits) {
-                out->hits[out->hit_count++] = hit;
+            if (found) {
+                st = match_result_push(out, hit);
+                if (st != ROT_OK) {
+                    return st;
+                }
             }
         }
     }
@@ -1457,15 +1827,20 @@ static rot_status try_approx_match(rot_page *page, const uint8_t *curr_mask, rot
 rot_status rot_page_match_parts(rot_page *page, const uint8_t *curr_mask, rot_match_result *out) {
     rot_status st = try_exact_match(page, curr_mask, out);
     if (st != ROT_OK) {
+        rot_page_match_result_free(out);
         return st;
     }
     if (out->kind != ROT_MATCH_NONE) {
         return ROT_OK;
     }
-    if (rot_page_plane_is_blank(&page->curr_plane, curr_mask)) {
+    if (rot_page_curr_is_blank(page, curr_mask)) {
         return ROT_OK;
     }
-    return try_approx_match(page, curr_mask, out);
+    st = try_approx_match(page, curr_mask, out);
+    if (st != ROT_OK) {
+        rot_page_match_result_free(out);
+    }
+    return st;
 }
 
 static rot_status verify_held_exact(rot_page *page, const uint8_t *curr_mask, int32_t hx, int32_t hy, double heq,
@@ -1474,10 +1849,10 @@ static rot_status verify_held_exact(rot_page *page, const uint8_t *curr_mask, in
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
+    const uint8_t *ref_mask = get_ref_mask(page);
     periodic_lag_set rivals = {0};
     double best_riv = 0.0;
-    st = find_exact_rivals(page, curr_mask, heq, &rivals, &best_riv);
+    st = find_exact_rivals(page, ref_mask, curr_mask, heq, &rivals, &best_riv);
     if (st != ROT_OK) {
         return st;
     }
@@ -1496,7 +1871,7 @@ static rot_status verify_held_exact(rot_page *page, const uint8_t *curr_mask, in
                 sec_d = d;
             }
         }
-        if (best_d < 4.0 || best_d > 48.0 || sec_d < 80.0 || sec_d < 2.5 * best_d) {
+        if (!held_periodic_step_ok(best_d, sec_d, &rivals)) {
             return ROT_OK;
         }
         *out_periodic = true;
@@ -1515,17 +1890,18 @@ static rot_status verify_held_exact(rot_page *page, const uint8_t *curr_mask, in
 
 static rot_status try_held_predicted(rot_page *page, const uint8_t *curr_mask, rot_match_hit *out_hit, bool *out_found,
                                      bool *out_periodic) {
-    int32_t px = (int32_t)llround(page->held_fx + page->held_vx);
-    int32_t py = (int32_t)llround(page->held_fy + page->held_vy);
-    if (!coords_in_bounds(px, py)) {
+    int32_t px = 0;
+    int32_t py = 0;
+    if (!round_coord_in_bounds(page->held_fx + page->held_vx, &px) ||
+        !round_coord_in_bounds(page->held_fy + page->held_vy, &py)) {
         return ROT_OK;
     }
     rot_status st = rot_page_read_ref(page, page->held_canvas, px, py);
     if (st != ROT_OK) {
         return st;
     }
-    rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-    rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+    const uint8_t *ref_mask = get_ref_mask(page);
+    rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
     if (agr.overlap >= min_overlap_pixels(page->width, page->height, 16U) &&
         agr.textured >= min_textured_blocks(page->width, page->height, 4U) &&
         (double)agr.equal / (double)agr.textured >= 0.995) {
@@ -1551,8 +1927,20 @@ rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_mat
         return ROT_OK;
     }
 
+    if (page->curr_anchors_level_mask != 0U) {
+        rot_status ast = rot_anchors_find_level(&page->curr_plane, curr_mask, 0U, &page->curr_anchors);
+        if (ast != ROT_OK) {
+            return ast;
+        }
+        page->curr_anchors_level_mask = 0U;
+    }
+
     rot_offset raw[8];
-    size_t raw_count = rot_anchor_index_locate(page->held_index, &page->curr_anchors, raw, 8);
+    size_t raw_count = 0U;
+    rot_status st = rot_anchor_index_locate_min(page->held_index, &page->curr_anchors, 2U, raw, 8U, &raw_count);
+    if (st != ROT_OK) {
+        return st;
+    }
     exact_eval passed[8];
     size_t pass_count = 0U;
     double best_eq = 0.0;
@@ -1571,12 +1959,12 @@ rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_mat
         if (dup) {
             continue;
         }
-        rot_status st = rot_page_read_ref(page, page->held_canvas, raw[i].x, raw[i].y);
+        st = rot_page_read_ref(page, page->held_canvas, raw[i].x, raw[i].y);
         if (st != ROT_OK) {
             return st;
         }
-        rot_page_qual_to_mask(page->ref_mask, (size_t)page->width * (size_t)page->height);
-        rot_agreement agr = rot_plane_compare(&page->ref_plane, page->ref_mask, &page->curr_plane, curr_mask, 0, 0);
+        const uint8_t *ref_mask = get_ref_mask(page);
+        rot_agreement agr = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
         if (exact_passes_strict(page, &agr, false) || exact_passes_partial(page, &agr)) {
             double eq = (double)agr.equal / (double)agr.textured;
             if (eq > best_eq) {
@@ -1604,7 +1992,7 @@ rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_mat
     }
 
     if (page->held_has_vel) {
-        rot_status st = try_held_predicted(page, curr_mask, out_hit, out_found, out_periodic);
+        st = try_held_predicted(page, curr_mask, out_hit, out_found, out_periodic);
         if (st != ROT_OK || *out_found) {
             return st;
         }
@@ -1649,26 +2037,29 @@ rot_status rot_page_verify_join_overlap(rot_page *page, rot_part_rec *keep, rot_
         return ROT_ERR_NO_MEMORY;
     }
 
+    rot_page_invalidate_ref_cache(page);
     int32_t sxs[3] = {(int32_t)ox0, (int32_t)(ox0 + (ow - sw) / 2), (int32_t)(ox1 - sw)};
     int32_t sys[3] = {(int32_t)oy0, (int32_t)(oy0 + (oh - sh) / 2), (int32_t)(oy1 - sh)};
     bool lossless = !keep->averaged && !drop->averaged;
+    size_t slice_px = (size_t)sw * (size_t)sh;
     for (int s = 0; s < 3 && *out_ok; ++s) {
         if (s > 0 && sxs[s] == sxs[s - 1] && sys[s] == sys[s - 1]) {
             continue;
         }
         rot_box kbox = {sxs[s], sys[s], sxs[s] + sw, sys[s] + sh};
         rot_box dbox = {sxs[s] - dx, sys[s] - dy, sxs[s] - dx + sw, sys[s] - dy + sh};
-        st = rot_canvas_read_luma(keep->canvas, kbox, page->ref_plane.luma, page->ref_mask, (size_t)sw);
+        st = rot_canvas_read_luma(keep->canvas, kbox, page->ref_plane.luma, page->ref_qual, (size_t)sw);
         if (st == ROT_OK) {
             st = rot_canvas_read_luma(drop->canvas, dbox, tmp.luma, tmp_mask, (size_t)sw);
         }
         if (st != ROT_OK) {
             break;
         }
-        rot_page_qual_to_mask(page->ref_mask, (size_t)sw * (size_t)sh);
-        rot_page_qual_to_mask(tmp_mask, (size_t)sw * (size_t)sh);
+        bool k_any = qual_to_mask(page->ref_qual, page->ref_mask, slice_px);
+        bool d_any = qual_to_mask_inplace(tmp_mask, slice_px);
         rot_plane kview = {.width = (uint32_t)sw, .height = (uint32_t)sh, .luma = page->ref_plane.luma};
-        rot_agreement agr = rot_plane_compare(&kview, page->ref_mask, &tmp, tmp_mask, 0, 0);
+        rot_agreement agr =
+            rot_plane_compare(&kview, k_any ? page->ref_mask : NULL, &tmp, d_any ? tmp_mask : NULL, 0, 0);
         if (agr.textured >= 8U) {
             double al = (double)agr.alike / (double)agr.textured;
             double eq = (double)agr.equal / (double)agr.textured;
