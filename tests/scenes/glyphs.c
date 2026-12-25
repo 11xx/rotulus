@@ -256,19 +256,6 @@ uint32_t sc_font_measure(const sc_font *font, const char *text) {
     return w;
 }
 
-float sc_glyph_measure_f(float size, bool mono, const char *text) {
-    if (text == NULL) {
-        return 0.0f;
-    }
-    float scale = size / 12.0f;
-    float w = 0.0f;
-    for (const unsigned char *p = (const unsigned char *)text; *p != '\0'; ++p) {
-        int idx = (*p >= 32 && *p <= 126) ? (int)(*p - 32) : 0;
-        w += (float)glyph_advance_units(idx, mono) * scale;
-    }
-    return w;
-}
-
 static inline void blend_pixel(uint8_t *dst, sc_rgba c, uint32_t cov) {
     uint32_t a = (cov * c.a + 127U) / 255U;
     if (a == 0U) {

@@ -291,6 +291,72 @@ static size_t build_1d_random_steps(sc_rng *rng, const sc_spec *sp, bool sideway
     return n;
 }
 
+static double rect_periodic_frac(const sc_spec *sp, double x0, double y0, double x1, double y1) {
+    double area = (x1 - x0) * (y1 - y0);
+    if (area <= 0.0) {
+        return 0.0;
+    }
+    if (sp->doc_kind == SC_DOC_IDENTICAL_TABLE) {
+        double h1 = (y1 < 41.0 * 28.0 ? y1 : 41.0 * 28.0) - (y0 > 16.0 * 28.0 ? y0 : 16.0 * 28.0);
+        double h2 = (y1 < 83.0 * 28.0 ? y1 : 83.0 * 28.0) - (y0 > 58.0 * 28.0 ? y0 : 58.0 * 28.0);
+        double ph = (h1 > 0.0 ? h1 : 0.0) + (h2 > 0.0 ? h2 : 0.0);
+        return ph / (y1 - y0);
+    }
+    if (sp->doc_kind == SC_DOC_CALENDAR_GRID) {
+        int32_t cols = (int32_t)(sp->doc_w / 120U) + 1;
+        int32_t rows = (int32_t)(sp->doc_h / 100U) + 1;
+        double ix0 = 120.0;
+        double iy0 = 100.0;
+        double ix1 = (double)((cols - 2) * 120);
+        double iy1 = (double)((rows - 2) * 100);
+        double pw = (x1 < ix1 ? x1 : ix1) - (x0 > ix0 ? x0 : ix0);
+        double ph = (y1 < iy1 ? y1 : iy1) - (y0 > iy0 ? y0 : iy0);
+        if (pw <= 0.0 || ph <= 0.0) {
+            return 0.0;
+        }
+        return (pw * ph) / area;
+    }
+    return 0.0;
+}
+
+static uint32_t count_erratic_periodic_steps(const sc_spec *sp, const sc_step_truth *steps, size_t n, uint32_t top_trim,
+                                             uint32_t bot_trim, uint32_t *out_periodic_frames) {
+    *out_periodic_frames = 0U;
+    if (sp->doc_kind != SC_DOC_IDENTICAL_TABLE && sp->doc_kind != SC_DOC_CALENDAR_GRID) {
+        return 0U;
+    }
+    double vh = (double)(sp->view_h > top_trim + bot_trim ? sp->view_h - top_trim - bot_trim : 1U);
+    double vw = (double)sp->view_w;
+    uint32_t erratic = 0U;
+    for (size_t i = 1U; i < n; ++i) {
+        double ox0 = steps[i - 1U].x > steps[i].x ? steps[i - 1U].x : steps[i].x;
+        double ox1 = (steps[i - 1U].x + vw) < (steps[i].x + vw) ? (steps[i - 1U].x + vw) : (steps[i].x + vw);
+        double oy0 = (steps[i - 1U].y + (double)top_trim) > (steps[i].y + (double)top_trim)
+                         ? (steps[i - 1U].y + (double)top_trim)
+                         : (steps[i].y + (double)top_trim);
+        double oy1 = (steps[i - 1U].y + (double)top_trim + vh) < (steps[i].y + (double)top_trim + vh)
+                         ? (steps[i - 1U].y + (double)top_trim + vh)
+                         : (steps[i].y + (double)top_trim + vh);
+        double ov_frac = (ox1 > ox0 && oy1 > oy0) ? rect_periodic_frac(sp, ox0, oy0, ox1, oy1) : 0.0;
+        double view_frac = rect_periodic_frac(sp, steps[i].x, steps[i].y + (double)top_trim, steps[i].x + vw,
+                                              steps[i].y + (double)top_trim + vh);
+        if (ov_frac < 0.65 && view_frac < 0.65) {
+            continue;
+        }
+        *out_periodic_frames += 1U;
+        double dx = steps[i].x - steps[i - 1U].x;
+        double dy = steps[i].y - steps[i - 1U].y;
+        bool vel_changed = (i < 2U) || fabs(dx - (steps[i - 1U].x - steps[i - 2U].x)) > 1e-6 ||
+                           fabs(dy - (steps[i - 1U].y - steps[i - 2U].y)) > 1e-6;
+        bool large_step =
+            (sp->doc_kind == SC_DOC_IDENTICAL_TABLE) ? (fabs(dy) >= 14.0) : (fabs(dx) >= 60.0 || fabs(dy) >= 50.0);
+        if (vel_changed || large_step) {
+            erratic += 1U;
+        }
+    }
+    return erratic;
+}
+
 static void derive_truth_expectations(sc_spec *sp, sc_step_truth *steps, size_t n, uint32_t blank_y0,
                                       uint32_t blank_y1) {
     uint32_t top_trim = 0;
@@ -309,6 +375,7 @@ static void derive_truth_expectations(sc_spec *sp, sc_step_truth *steps, size_t 
         parent[i] = i;
     }
     uint32_t blank_frames = 0;
+    double min_ov = (sp->doc_kind == SC_DOC_BLANK_STRETCH) ? 0.01 : 0.15;
     for (size_t i = 0; i < n; ++i) {
         if (steps[i].blank_view) {
             blank_frames += 1U;
@@ -318,7 +385,7 @@ static void derive_truth_expectations(sc_spec *sp, sc_step_truth *steps, size_t 
             if (steps[j].blank_view) {
                 continue;
             }
-            if (textured_overlap_frac(sp, steps[i], steps[j], top_trim, bot_trim, blank_y0, blank_y1) >= 0.15) {
+            if (textured_overlap_frac(sp, steps[i], steps[j], top_trim, bot_trim, blank_y0, blank_y1) >= min_ov) {
                 dsu_union(parent, i, j);
             }
         }
@@ -354,16 +421,29 @@ static void derive_truth_expectations(sc_spec *sp, sc_step_truth *steps, size_t 
 
     bool frac = (sp->effects & SC_EFF_FRACTIONAL) != 0U;
     bool flk = (sp->effects & SC_EFF_FLICKER) != 0U;
+    uint32_t periodic_frames = 0U;
+    uint32_t erratic_periodic = count_erratic_periodic_steps(sp, steps, n, top_trim, bot_trim, &periodic_frames);
+    uint32_t max_lost = blank_frames + transitions * 3U;
+    uint32_t max_parts = 0U;
+    double min_seen = blank_frames > 0U ? 0.72 : (groups > 1U ? 0.88 : (frac ? 0.98 : 1.0));
+    if (erratic_periodic > 0U) {
+        /* Erratic walks through pixel-identical periodic bands may honestly hold LOST or split. */
+        max_lost = n > 0U ? (uint32_t)(n - 1U) : 0U;
+        max_parts = groups + periodic_frames;
+        min_seen = 0.20;
+    }
+
     sp->req = (sc_requirement){
         .expected_parts = groups,
         .expected_breaks = groups - 1U,
+        .max_parts = max_parts,
         .max_place_err_px = frac ? 1.0 : 0.0,
         .pixel_tol = frac ? 36U : (flk ? 1U : 0U),
         .max_diff_row_frac = frac ? 0.05 : 0.0,
         .max_diff_px_frac = frac ? 0.02 : 0.0,
-        .min_seen_frac = blank_frames > 0U ? 0.72 : (groups > 1U ? 0.88 : (frac ? 0.98 : 1.0)),
+        .min_seen_frac = min_seen,
         .max_false_joins = 0U,
-        .max_lost_frames = blank_frames + transitions * 3U,
+        .max_lost_frames = max_lost,
         .max_peak_rss_mb = 100.0,
         .require_exact_pixels = !frac,
         .uses_ffmpeg = false,
@@ -395,7 +475,10 @@ bool sc_random_open(uint64_t case_seed, char *name_buf, size_t name_cap, sc_scen
     uint32_t blank_y0 = doc_h / 3U;
     uint32_t blank_y1 = blank_y0 + vh + 220U;
 
-    snprintf(name_buf, name_cap, "rnd_%016llx", (unsigned long long)case_seed);
+    int name_n = snprintf(name_buf, name_cap, "rnd_%016llx", (unsigned long long)case_seed);
+    if (name_n < 0 || (size_t)name_n >= name_cap) {
+        return false;
+    }
     sc_spec sp = {
         .name = name_buf,
         .summary = "seeded random scene",
@@ -410,26 +493,20 @@ bool sc_random_open(uint64_t case_seed, char *name_buf, size_t name_cap, sc_scen
         .crf = 0U,
     };
 
+    /* Pick effects once before generating steps so SC_EFF_FRACTIONAL matches step coordinates. */
+    sp.effects = pick_effects(&rng, &sp, is_2d, is_sideways, true);
+
     sc_step_truth steps[RAND_MAX_STEPS];
     bool has_rev = false;
     size_t n = 0;
     if (is_2d) {
         n = build_2d_random_steps(&rng, &sp, steps);
     } else {
-        /* Peek fractional choice before step generation so fractional paths use sub-pixel steps. */
-        sc_rng eff_rng = rng;
-        uint32_t preview_eff = pick_effects(&eff_rng, &sp, false, is_sideways, true);
-        bool frac = (preview_eff & SC_EFF_FRACTIONAL) != 0U;
+        bool frac = (sp.effects & SC_EFF_FRACTIONAL) != 0U;
         n = build_1d_random_steps(&rng, &sp, is_sideways, two_docs, frac, blank_y0, blank_y1, steps, &has_rev);
     }
-    sp.effects = pick_effects(&rng, &sp, is_2d, is_sideways, has_rev);
-    if ((sp.effects & SC_EFF_FRACTIONAL) != 0U) {
-        for (size_t i = 1U; i < n; ++i) {
-            steps[i].y += 0.25 * (double)(i % 4U);
-            if (steps[i].y > (double)(sp.doc_h - sp.view_h)) {
-                steps[i].y = (double)(sp.doc_h - sp.view_h);
-            }
-        }
+    if (!has_rev) {
+        sp.effects &= ~(uint32_t)SC_EFF_AUTOHIDE_HEADER;
     }
     derive_truth_expectations(&sp, steps, n, blank_y0, blank_y1);
     return sc_scene_open_custom(&sp, steps, n, two_docs, out);

@@ -5,7 +5,9 @@
 #include "score.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,10 +21,10 @@ enum {
 };
 
 typedef struct child_job {
-    size_t scene_idx;
     pid_t pid;
     int fd;
     char line[768];
+    size_t line_len;
     int exit_code;
     bool done;
 } child_job;
@@ -33,14 +35,63 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static void default_spill_dir(char *buf, size_t cap) {
+static bool set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+static bool make_cloexec_pipe(int pfd[2]) {
+    if (pipe(pfd) != 0) {
+        return false;
+    }
+    if (!set_cloexec(pfd[0]) || !set_cloexec(pfd[1])) {
+        close(pfd[0]);
+        close(pfd[1]);
+        pfd[0] = -1;
+        pfd[1] = -1;
+        return false;
+    }
+    return true;
+}
+
+static bool default_spill_dir(char *buf, size_t cap) {
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *home = getenv("HOME");
+    int n = 0;
     if (xdg != NULL && xdg[0] != '\0') {
-        snprintf(buf, cap, "%s/rotulus/scenes", xdg);
+        n = snprintf(buf, cap, "%s/rotulus/scenes", xdg);
     } else {
-        snprintf(buf, cap, "%s/.local/cache/rotulus/scenes", home != NULL ? home : ".");
+        n = snprintf(buf, cap, "%s/.cache/rotulus/scenes", home != NULL ? home : ".");
     }
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool parse_u64(const char *s, uint64_t *out) {
+    if (s == NULL || s[0] == '\0' || s[0] == '-') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)val;
+    return true;
+}
+
+static bool parse_double_val(const char *s, double *out) {
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    double val = strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || val < 0.0) {
+        return false;
+    }
+    *out = val;
+    return true;
 }
 
 static int run_single_scene(const char *name, const char *spill_dir, const char *pictures_dir) {
@@ -90,7 +141,7 @@ static int run_gen_bench(void) {
         }
         total_ms += ms;
         if (skipped) {
-            printf("SKIP %-24s ffmpeg not found\n", sp->name);
+            printf("SKIP %-24s ffmpeg with libx264 not available\n", sp->name);
         } else {
             printf("GEN  %-24s %4ux%-4u  %4zu frames  %7.1f ms (%.2f ms/f)\n", sp->name, sp->view_w, sp->view_h, frames,
                    ms, frames > 0U ? ms / (double)frames : 0.0);
@@ -100,55 +151,156 @@ static int run_gen_bench(void) {
     return 0;
 }
 
+/* Forks one child per random scene so VmHWM measures per-scene peak RSS without cross-scene poisoning. */
+static bool run_random_case_isolated(uint64_t case_seed, const char *spill_dir, const char *pictures_dir,
+                                     char *fail_line, size_t fail_cap) {
+    int pfd[2] = {-1, -1};
+    if (!make_cloexec_pipe(pfd)) {
+        snprintf(fail_line, fail_cap, "FAIL seed=0x%016llx [pipe failed]", (unsigned long long)case_seed);
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        snprintf(fail_line, fail_cap, "FAIL seed=0x%016llx [fork failed]", (unsigned long long)case_seed);
+        return false;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        char name[64];
+        sc_scene *sc = NULL;
+        if (!sc_random_open(case_seed, name, sizeof name, &sc)) {
+            char msg[128];
+            int n = snprintf(msg, sizeof msg, "FAIL seed=0x%016llx [failed to open]", (unsigned long long)case_seed);
+            if (n > 0) {
+                (void)write(pfd[1], msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1U);
+            }
+            close(pfd[1]);
+            _exit(1);
+        }
+        sc_run_opts opts = {.spill_dir = spill_dir, .pictures_dir = pictures_dir, .ops = NULL};
+        sc_result res = sc_run_scene_open(sc, &opts);
+        bool ok = res.passed;
+        if (!ok) {
+            char line[768];
+            sc_format_result_line(&res, line, sizeof line);
+            char msg[832];
+            int n = snprintf(msg, sizeof msg, "%s seed=0x%016llx", line, (unsigned long long)case_seed);
+            if (n > 0) {
+                (void)write(pfd[1], msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1U);
+            }
+        }
+        sc_scene_close(sc);
+        close(pfd[1]);
+        _exit(ok ? 0 : 1);
+    }
+    close(pfd[1]);
+    size_t pos = 0U;
+    char discard[256];
+    for (;;) {
+        ssize_t r = (pos + 1U < fail_cap) ? read(pfd[0], fail_line + pos, fail_cap - 1U - pos)
+                                          : read(pfd[0], discard, sizeof discard);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            break;
+        }
+        if (pos + 1U < fail_cap) {
+            pos += (size_t)r;
+        }
+    }
+    fail_line[pos] = '\0';
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        return true;
+    }
+    if (fail_line[0] == '\0') {
+        snprintf(fail_line, fail_cap, "FAIL seed=0x%016llx [child exited abnormally]", (unsigned long long)case_seed);
+    }
+    return false;
+}
+
 static void random_worker_main(int worker_id, uint64_t count, uint64_t base_seed, double deadline,
                                const char *spill_dir, const char *pictures_dir, int out_fd) {
     FILE *out = fdopen(out_fd, "w");
     if (out == NULL) {
+        close(out_fd);
         _exit(2);
     }
     uint64_t ran = 0;
     uint64_t passed = 0;
     uint64_t failed = 0;
     int printed_fails = 0;
-    sc_run_opts opts = {.spill_dir = spill_dir, .pictures_dir = pictures_dir, .ops = NULL};
 
     for (uint64_t idx = (uint64_t)worker_id; count == 0U || idx < count; idx += MAX_WORKERS) {
         if (deadline > 0.0 && now_s() >= deadline) {
             break;
         }
         uint64_t case_seed = sc_random_case_seed(base_seed, idx);
-        char name[64];
-        sc_scene *sc = NULL;
-        if (!sc_random_open(case_seed, name, sizeof name, &sc)) {
-            failed += 1U;
-            ran += 1U;
-            if (printed_fails < MAX_FAIL_PRINT_PER_WORKER) {
-                fprintf(out, "FAIL seed=0x%016llx [failed to open]\n", (unsigned long long)case_seed);
-                fflush(out);
-                printed_fails += 1;
-            }
-            continue;
-        }
-        sc_result res = sc_run_scene_open(sc, &opts);
+        char fail_line[832];
+        bool ok = run_random_case_isolated(case_seed, spill_dir, pictures_dir, fail_line, sizeof fail_line);
         ran += 1U;
-        if (res.passed) {
+        if (ok) {
             passed += 1U;
         } else {
             failed += 1U;
             if (printed_fails < MAX_FAIL_PRINT_PER_WORKER) {
-                char line[768];
-                sc_format_result_line(&res, line, sizeof line);
-                fprintf(out, "%s seed=0x%016llx\n", line, (unsigned long long)case_seed);
+                fprintf(out, "%s\n", fail_line);
                 fflush(out);
                 printed_fails += 1;
             }
         }
-        sc_scene_close(sc);
     }
     fprintf(out, "DONE %llu %llu %llu\n", (unsigned long long)ran, (unsigned long long)passed,
             (unsigned long long)failed);
     fclose(out);
     _exit(0);
+}
+
+static void cleanup_random_workers(pid_t pids[MAX_WORKERS], int fds[MAX_WORKERS], int spawned, bool kill_children) {
+    for (int k = 0; k < spawned; ++k) {
+        if (fds[k] >= 0) {
+            close(fds[k]);
+            fds[k] = -1;
+        }
+        if (kill_children && pids[k] > 0) {
+            kill(pids[k], SIGTERM);
+        }
+    }
+    for (int k = 0; k < spawned; ++k) {
+        if (pids[k] > 0) {
+            int st = 0;
+            while (waitpid(pids[k], &st, 0) < 0 && errno == EINTR) {
+            }
+            pids[k] = -1;
+        }
+    }
+}
+
+static void consume_worker_lines(char *buf, size_t *blen, uint64_t *tot_ran, uint64_t *tot_pass, uint64_t *tot_fail) {
+    char *nl = NULL;
+    while ((nl = strchr(buf, '\n')) != NULL) {
+        *nl = '\0';
+        unsigned long long rr = 0;
+        unsigned long long pp = 0;
+        unsigned long long ff = 0;
+        if (sscanf(buf, "DONE %llu %llu %llu", &rr, &pp, &ff) == 3) {
+            *tot_ran += rr;
+            *tot_pass += pp;
+            *tot_fail += ff;
+        } else {
+            puts(buf);
+        }
+        size_t rem = *blen - (size_t)(nl - buf + 1);
+        memmove(buf, nl + 1, rem);
+        *blen = rem;
+        buf[*blen] = '\0';
+    }
 }
 
 static int run_random_parallel(uint64_t count, uint64_t base_seed, double seconds, const char *spill_dir,
@@ -162,13 +314,15 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
 
     for (int w = 0; w < MAX_WORKERS; ++w) {
         int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
+        if (!make_cloexec_pipe(pfd)) {
+            cleanup_random_workers(pids, fds, w, true);
             return 1;
         }
         pid_t pid = fork();
         if (pid < 0) {
             close(pfd[0]);
             close(pfd[1]);
+            cleanup_random_workers(pids, fds, w, true);
             return 1;
         }
         if (pid == 0) {
@@ -211,28 +365,16 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
             }
             blens[w] += (size_t)r;
             bufs[w][blens[w]] = '\0';
-            char *nl = NULL;
-            while ((nl = strchr(bufs[w], '\n')) != NULL) {
-                *nl = '\0';
-                unsigned long long rr = 0;
-                unsigned long long pp = 0;
-                unsigned long long ff = 0;
-                if (sscanf(bufs[w], "DONE %llu %llu %llu", &rr, &pp, &ff) == 3) {
-                    tot_ran += rr;
-                    tot_pass += pp;
-                    tot_fail += ff;
-                } else {
-                    puts(bufs[w]);
-                }
-                size_t rem = blens[w] - (size_t)(nl - bufs[w] + 1);
-                memmove(bufs[w], nl + 1, rem);
-                blens[w] = rem;
-                bufs[w][blens[w]] = '\0';
-            }
+            consume_worker_lines(bufs[w], &blens[w], &tot_ran, &tot_pass, &tot_fail);
         }
     }
+
     int crashed = 0;
     for (int w = 0; w < MAX_WORKERS; ++w) {
+        if (fds[w] >= 0) {
+            close(fds[w]);
+            fds[w] = -1;
+        }
         int st = 0;
         while (waitpid(pids[w], &st, 0) < 0 && errno == EINTR) {
         }
@@ -250,7 +392,7 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
 static bool spawn_scene_child(const char *self_path, const char *scene_name, const char *spill_dir,
                               const char *pictures_dir, child_job *job) {
     int pfd[2] = {-1, -1};
-    if (pipe(pfd) != 0) {
+    if (!make_cloexec_pipe(pfd)) {
         return false;
     }
     pid_t pid = fork();
@@ -260,9 +402,15 @@ static bool spawn_scene_child(const char *self_path, const char *scene_name, con
         return false;
     }
     if (pid == 0) {
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[0]);
-        close(pfd[1]);
+        if (pfd[1] != STDOUT_FILENO) {
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+        } else {
+            (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+        }
+        if (pfd[0] != STDOUT_FILENO) {
+            close(pfd[0]);
+        }
         const char *argv[10];
         int argc = 0;
         argv[argc++] = self_path;
@@ -286,26 +434,58 @@ static bool spawn_scene_child(const char *self_path, const char *scene_name, con
     return true;
 }
 
-static void collect_child(child_job *job, int wstatus) {
-    size_t pos = 0;
-    while (pos + 1U < sizeof job->line) {
-        ssize_t r = read(job->fd, job->line + pos, sizeof job->line - 1U - pos);
-        if (r < 0 && errno == EINTR) {
-            continue;
-        }
-        if (r <= 0) {
-            break;
-        }
-        pos += (size_t)r;
-    }
-    job->line[pos] = '\0';
-    while (pos > 0U && (job->line[pos - 1U] == '\n' || job->line[pos - 1U] == '\r')) {
-        job->line[--pos] = '\0';
+static void finish_child_job(child_job *job) {
+    while (job->line_len > 0U && (job->line[job->line_len - 1U] == '\n' || job->line[job->line_len - 1U] == '\r')) {
+        job->line[--job->line_len] = '\0';
     }
     close(job->fd);
     job->fd = -1;
-    job->exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 128;
+    int st = 0;
+    while (waitpid(job->pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    job->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
     job->done = true;
+}
+
+static bool drain_child_job(child_job *job) {
+    char discard[256];
+    ssize_t r = (job->line_len + 1U < sizeof job->line)
+                    ? read(job->fd, job->line + job->line_len, sizeof job->line - 1U - job->line_len)
+                    : read(job->fd, discard, sizeof discard);
+    if (r < 0 && errno == EINTR) {
+        return false;
+    }
+    if (r <= 0) {
+        finish_child_job(job);
+        return true;
+    }
+    if (job->line_len + 1U < sizeof job->line) {
+        job->line_len += (size_t)r;
+        job->line[job->line_len] = '\0';
+    }
+    return false;
+}
+
+static void abort_active_jobs(child_job *jobs, size_t launched) {
+    for (size_t i = 0; i < launched; ++i) {
+        if (!jobs[i].done) {
+            if (jobs[i].fd >= 0) {
+                close(jobs[i].fd);
+                jobs[i].fd = -1;
+            }
+            if (jobs[i].pid > 0) {
+                kill(jobs[i].pid, SIGTERM);
+            }
+        }
+    }
+    for (size_t i = 0; i < launched; ++i) {
+        if (!jobs[i].done && jobs[i].pid > 0) {
+            int st = 0;
+            while (waitpid(jobs[i].pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            jobs[i].done = true;
+        }
+    }
 }
 
 static int run_all_parallel(const char *self_path, const char *spill_dir, const char *pictures_dir) {
@@ -313,6 +493,9 @@ static int run_all_parallel(const char *self_path, const char *spill_dir, const 
     child_job *jobs = calloc(count, sizeof *jobs);
     if (jobs == NULL) {
         return 1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        jobs[i].fd = -1;
     }
     double t0 = now_s();
     size_t launched = 0;
@@ -325,28 +508,40 @@ static int run_all_parallel(const char *self_path, const char *spill_dir, const 
     while (launched < count || active > 0U) {
         while (launched < count && active < MAX_WORKERS) {
             const sc_spec *sp = sc_scene_spec_at(launched);
-            jobs[launched].scene_idx = launched;
             if (!spawn_scene_child(self_path, sp->name, spill_dir, pictures_dir, &jobs[launched])) {
                 fprintf(stderr, "failed to fork scene %s\n", sp->name);
+                abort_active_jobs(jobs, launched);
                 free(jobs);
                 return 1;
             }
             launched += 1U;
             active += 1U;
         }
-        int st = 0;
-        pid_t done_pid = waitpid(-1, &st, 0);
-        if (done_pid < 0) {
+
+        struct pollfd pfds[MAX_WORKERS];
+        size_t job_idx[MAX_WORKERS];
+        nfds_t nfds = 0;
+        for (size_t i = next_print; i < launched && nfds < MAX_WORKERS; ++i) {
+            if (!jobs[i].done && jobs[i].fd >= 0) {
+                pfds[nfds] = (struct pollfd){.fd = jobs[i].fd, .events = POLLIN};
+                job_idx[nfds] = i;
+                nfds += 1U;
+            }
+        }
+        if (nfds == 0U) {
+            break;
+        }
+        if (poll(pfds, nfds, 250) < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            break;
+            abort_active_jobs(jobs, launched);
+            free(jobs);
+            return 1;
         }
-        for (size_t i = 0; i < launched; ++i) {
-            if (!jobs[i].done && jobs[i].pid == done_pid) {
-                collect_child(&jobs[i], st);
+        for (nfds_t k = 0; k < nfds; ++k) {
+            if ((pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) != 0 && drain_child_job(&jobs[job_idx[k]])) {
                 active -= 1U;
-                break;
             }
         }
         while (next_print < launched && jobs[next_print].done) {
@@ -372,7 +567,10 @@ int main(int argc, char **argv) {
     const char *scene_name = NULL;
     const char *pictures_dir = NULL;
     char spill_buf[1024];
-    default_spill_dir(spill_buf, sizeof spill_buf);
+    if (!default_spill_dir(spill_buf, sizeof spill_buf)) {
+        fprintf(stderr, "spill dir path too long\n");
+        return 2;
+    }
     const char *spill_dir = spill_buf;
     bool gen_only = false;
     bool random_mode = false;
@@ -396,16 +594,16 @@ int main(int argc, char **argv) {
             pictures_dir = argv[++i];
         } else if (strcmp(argv[i], "--spill-dir") == 0 && i + 1 < argc) {
             spill_dir = argv[++i];
-        } else if (strcmp(argv[i], "--random") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--random") == 0 && i + 1 < argc && parse_u64(argv[i + 1], &random_count)) {
             random_mode = true;
-            random_count = strtoull(argv[++i], NULL, 0);
-        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
-            seed = strtoull(argv[++i], NULL, 0);
-        } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            seconds = strtod(argv[++i], NULL);
-        } else if (strcmp(argv[i], "--replay-seed") == 0 && i + 1 < argc) {
+            i += 1;
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc && parse_u64(argv[i + 1], &seed)) {
+            i += 1;
+        } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc && parse_double_val(argv[i + 1], &seconds)) {
+            i += 1;
+        } else if (strcmp(argv[i], "--replay-seed") == 0 && i + 1 < argc && parse_u64(argv[i + 1], &seed)) {
             replay_mode = true;
-            seed = strtoull(argv[++i], NULL, 0);
+            i += 1;
         } else {
             fprintf(stderr,
                     "usage: %s [--list] [--gen-only] [--scene NAME] [--random N --seed S --seconds T] "

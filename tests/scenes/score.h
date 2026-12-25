@@ -15,10 +15,9 @@
  */
 
 typedef struct sc_page_ops {
-    rot_status (*open)(const rot_page_config *cfg, rot_page **out);
+    rot_status (*open)(void *ctx, const rot_page_config *cfg, rot_page **out);
     void (*close)(rot_page *page);
     rot_status (*add)(rot_page *page, const rot_frame *frame, rot_page_step *out);
-    rot_page_stats (*statistics)(const rot_page *page);
     rot_status (*finish)(rot_page *page, bool marks, double scale, rot_row_source *out_source);
     const rot_page_part *(*parts)(const rot_page *page, size_t *out_count);
 } sc_page_ops;
@@ -27,6 +26,7 @@ typedef struct sc_run_opts {
     const char *spill_dir;
     const char *pictures_dir;
     const sc_page_ops *ops; /* NULL uses linked rot_page_* functions */
+    void *ops_ctx;
     bool ignore_rss_limit; /* for sanitizer runs whose own shadow/quarantine exceeds 100 MB */
 } sc_run_opts;
 
@@ -51,7 +51,6 @@ typedef struct sc_result {
     uint32_t parts;
     uint32_t breaks;
     double max_place_err_px;
-    double mean_place_err_px;
     uint64_t diff_rows;
     uint64_t total_rows;
     uint64_t diff_pixels;
@@ -62,7 +61,6 @@ typedef struct sc_result {
     uint32_t lost_frames;
     double avg_ms;
     double worst_ms;
-    double gen_ms;
     double peak_rss_mb;
     sc_first_wrong first_wrong;
     char reason[160];

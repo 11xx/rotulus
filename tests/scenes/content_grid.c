@@ -15,11 +15,14 @@ static bool is_identical_table_row(int32_t r) {
 
 void sc_draw_identical_table_rect(const sc_font *body, uint32_t doc_h, int32_t ox, int32_t oy, uint32_t w, uint32_t h,
                                   uint8_t *rgba, size_t stride) {
-    (void)doc_h;
+    int32_t max_r = (int32_t)((doc_h + (uint32_t)ID_ROW_H - 1U) / (uint32_t)ID_ROW_H);
     int32_t r0 = oy / ID_ROW_H - 1;
     int32_t r1 = (oy + (int32_t)h) / ID_ROW_H + 1;
     if (r0 < 0) {
         r0 = 0;
+    }
+    if (r1 > max_r) {
+        r1 = max_r;
     }
     sc_rgba ink = {42, 44, 52, 255};
     for (int32_t r = r0; r <= r1; ++r) {

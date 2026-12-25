@@ -188,13 +188,32 @@ void sc_effect_draw_floating_ui(uint8_t *rgba, uint32_t w, uint32_t h, size_t st
     }
 }
 
+static const char *const POINTER_SHAPE[20] = {
+    "W               ", "WW              ", "WBW             ", "WBBW            ", "WBBBW           ",
+    "WBBBBW          ", "WBBBBBW         ", "WBBBBBBW        ", "WBBBBBBBW       ", "WBBBBBBBBW      ",
+    "WBBBBBBBBBW     ", "WBBBBBBBBBBW    ", "WBBBBBBWWWWW    ", "WBBBWBBW        ", "WBBW WBBW       ",
+    "WBW  WBBW       ", "WW    WBBW      ", "W     WBBW      ", "       WW       ", "                ",
+};
+
+bool sc_effect_pointer_pixel(int32_t vx, int32_t vy, int32_t px, int32_t py, uint8_t out_rgba[4]) {
+    int32_t r = vy - py;
+    int32_t c = vx - px;
+    if (r < 0 || r >= 20 || c < 0 || c >= 16) {
+        return false;
+    }
+    char ch = POINTER_SHAPE[r][c];
+    if (ch == ' ') {
+        return false;
+    }
+    uint8_t v = (ch == 'W') ? 255U : 16U;
+    out_rgba[0] = v;
+    out_rgba[1] = v;
+    out_rgba[2] = v;
+    out_rgba[3] = 255U;
+    return true;
+}
+
 void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int32_t px, int32_t py) {
-    static const char *const SHAPE[20] = {
-        "W               ", "WW              ", "WBW             ", "WBBW            ", "WBBBW           ",
-        "WBBBBW          ", "WBBBBBW         ", "WBBBBBBW        ", "WBBBBBBBW       ", "WBBBBBBBBW      ",
-        "WBBBBBBBBBW     ", "WBBBBBBBBBBW    ", "WBBBBBBWWWWW    ", "WBBBWBBW        ", "WBBW WBBW       ",
-        "WBW  WBBW       ", "WW    WBBW      ", "W     WBBW      ", "       WW       ", "                ",
-    };
     for (int r = 0; r < 20; ++r) {
         int32_t dy = py + r;
         if (dy < 0 || dy >= (int32_t)h) {
@@ -202,7 +221,7 @@ void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride
         }
         uint8_t *row = rgba + (size_t)dy * stride;
         for (int c = 0; c < 16; ++c) {
-            char ch = SHAPE[r][c];
+            char ch = POINTER_SHAPE[r][c];
             if (ch == ' ') {
                 continue;
             }
@@ -220,13 +239,7 @@ void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride
     }
 }
 
-void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, double frac) {
-    if (w <= SC_SCROLLBAR_W) {
-        return;
-    }
-    int32_t sx = (int32_t)(w - SC_SCROLLBAR_W);
-    sc_fill_rect(rgba, w, h, stride, sx, 0, SC_SCROLLBAR_W, (int32_t)h, (sc_rgba){232, 234, 240, 255});
-    sc_fill_rect(rgba, w, h, stride, sx, 0, 1, (int32_t)h, (sc_rgba){204, 208, 218, 255});
+static void scrollbar_thumb_geom(uint32_t h, double frac, int32_t *out_ty, int32_t *out_th) {
     int32_t thumb_h = 84;
     if (thumb_h > (int32_t)h / 2) {
         thumb_h = (int32_t)h / 2;
@@ -238,8 +251,48 @@ void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stri
         frac = 1.0;
     }
     int32_t travel = (int32_t)h - thumb_h - 8;
-    int32_t ty = 4 + (int32_t)(frac * (double)(travel > 0 ? travel : 0) + 0.5);
+    *out_ty = 4 + (int32_t)(frac * (double)(travel > 0 ? travel : 0) + 0.5);
+    *out_th = thumb_h;
+}
+
+void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, double frac) {
+    if (w <= SC_SCROLLBAR_W) {
+        return;
+    }
+    int32_t sx = (int32_t)(w - SC_SCROLLBAR_W);
+    sc_fill_rect(rgba, w, h, stride, sx, 0, SC_SCROLLBAR_W, (int32_t)h, (sc_rgba){232, 234, 240, 255});
+    sc_fill_rect(rgba, w, h, stride, sx, 0, 1, (int32_t)h, (sc_rgba){204, 208, 218, 255});
+    int32_t ty = 0;
+    int32_t thumb_h = 0;
+    scrollbar_thumb_geom(h, frac, &ty, &thumb_h);
     sc_fill_rrect(rgba, w, h, stride, sx + 3, ty, SC_SCROLLBAR_W - 6, thumb_h, 4, (sc_rgba){138, 144, 158, 255});
+}
+
+bool sc_effect_scrollbar_pixel(uint32_t w, uint32_t h, double frac, int32_t vx, int32_t vy, uint8_t out_rgba[4]) {
+    if (w <= SC_SCROLLBAR_W) {
+        return false;
+    }
+    int32_t sx = (int32_t)(w - SC_SCROLLBAR_W);
+    if (vx < sx || vx >= (int32_t)w || vy < 0 || vy >= (int32_t)h) {
+        return false;
+    }
+    if (vx == sx) {
+        out_rgba[0] = 204U;
+        out_rgba[1] = 208U;
+        out_rgba[2] = 218U;
+        out_rgba[3] = 255U;
+        return true;
+    }
+    out_rgba[0] = 232U;
+    out_rgba[1] = 234U;
+    out_rgba[2] = 240U;
+    out_rgba[3] = 255U;
+    int32_t ty = 0;
+    int32_t thumb_h = 0;
+    scrollbar_thumb_geom(h, frac, &ty, &thumb_h);
+    sc_fill_rrect(out_rgba, 1U, 1U, 4U, (sx + 3) - vx, ty - vy, SC_SCROLLBAR_W - 6, thumb_h, 4,
+                  (sc_rgba){138, 144, 158, 255});
+    return true;
 }
 
 void sc_effect_draw_carousel(uint8_t *rgba, uint32_t vw, uint32_t vh, size_t stride, const sc_font *font, int32_t doc_x,

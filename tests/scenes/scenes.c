@@ -207,6 +207,7 @@ struct sc_scene {
     int32_t anim_pic_idx;
     sc_block_info anim_box;
     uint8_t *overlay_ref;
+    uint8_t *shrink_small_ref;
     uint8_t *floating_white;
     uint8_t *glass_ref;
     uint32_t hdr_h;
@@ -347,6 +348,12 @@ static bool init_overlay_refs(sc_scene *sc) {
         }
         if ((sp->effects & SC_EFF_SHRINK_HEADER) != 0U) {
             sc_effect_draw_shrink_header(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font, true);
+            sc->shrink_small_ref = calloc((size_t)sp->view_w * SC_SHRINK_SMALL_H, 4U);
+            if (sc->shrink_small_ref == NULL) {
+                return false;
+            }
+            sc_effect_draw_shrink_header(sc->shrink_small_ref, sp->view_w, SC_SHRINK_SMALL_H, stride, &sc->ui_font,
+                                         false);
         }
     }
     if ((sp->effects & SC_EFF_GLASS_HEADER) != 0U) {
@@ -455,6 +462,7 @@ void sc_scene_close(sc_scene *sc) {
     free(sc->scratch_pic_pending);
     free(sc->video_scratch);
     free(sc->overlay_ref);
+    free(sc->shrink_small_ref);
     free(sc->floating_white);
     free(sc->glass_ref);
     free(sc);
@@ -470,6 +478,19 @@ size_t sc_scene_frame_count(const sc_scene *scene) {
 
 sc_step_truth sc_scene_step(const sc_scene *scene, size_t index) {
     return scene->steps[index];
+}
+
+static void pointer_pos_for_frame(const sc_spec *sp, size_t index, int32_t *out_px, int32_t *out_py) {
+    if ((sp->effects & SC_EFF_POINTER_MOVING) != 0U) {
+        double t = (double)index * 0.35;
+        int32_t rx = (int32_t)(sp->view_w / 3U);
+        int32_t ry = (int32_t)(sp->view_h / 3U);
+        *out_px = (int32_t)(sp->view_w / 2U) + (int32_t)(cos(t) * (double)rx);
+        *out_py = (int32_t)(sp->view_h / 2U) + (int32_t)(sin(t * 1.4) * (double)ry);
+        return;
+    }
+    *out_px = (int32_t)(sp->view_w / 2U);
+    *out_py = (int32_t)(sp->view_h / 2U);
 }
 
 static void apply_post_effects(sc_scene *sc, size_t index, int32_t ix, int32_t iy, sc_rgba bg, uint8_t *rgba,
@@ -508,16 +529,11 @@ static void apply_post_effects(sc_scene *sc, size_t index, int32_t ix, int32_t i
     if ((eff & SC_EFF_FLOATING_UI) != 0U) {
         sc_effect_draw_floating_ui(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
     }
-    if ((eff & SC_EFF_POINTER_STILL) != 0U) {
-        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride, (int32_t)sp->view_w / 2, (int32_t)sp->view_h / 2);
-    }
-    if ((eff & SC_EFF_POINTER_MOVING) != 0U) {
-        double t = (double)index * 0.35;
-        int32_t rx = (int32_t)(sp->view_w / 3U);
-        int32_t ry = (int32_t)(sp->view_h / 3U);
-        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride,
-                               (int32_t)(sp->view_w / 2U) + (int32_t)(cos(t) * (double)rx),
-                               (int32_t)(sp->view_h / 2U) + (int32_t)(sin(t * 1.4) * (double)ry));
+    if ((eff & (SC_EFF_POINTER_STILL | SC_EFF_POINTER_MOVING)) != 0U) {
+        int32_t px = 0;
+        int32_t py = 0;
+        pointer_pos_for_frame(sp, index, &px, &py);
+        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride, px, py);
     }
     if ((eff & SC_EFF_SCROLLBAR) != 0U) {
         double denom = (double)(sp->doc_h - sp->view_h);
@@ -667,6 +683,9 @@ void sc_scene_truth_band(const sc_scene *sc, uint32_t doc_index, int32_t x, int3
 }
 
 static bool px_within_tol(const uint8_t a[4], const uint8_t b[4], uint8_t tol) {
+    if (a[3] != 255U) {
+        return false;
+    }
     for (int c = 0; c < 3; ++c) {
         int d = (int)a[c] - (int)b[c];
         if (d < 0) {
@@ -677,6 +696,146 @@ static bool px_within_tol(const uint8_t a[4], const uint8_t b[4], uint8_t tol) {
         }
     }
     return true;
+}
+
+static void apply_fade_pixel(uint8_t px[4], const sc_scene *sc, int32_t iy, int32_t vy, sc_rgba bg) {
+    const sc_spec *sp = sc->spec;
+    uint32_t eff = sp->effects;
+    if ((eff & (SC_EFF_FADE_TOP | SC_EFF_FADE_BOTTOM)) == 0U) {
+        return;
+    }
+    uint32_t top_off = (eff & SC_EFF_FIXED_HEADER) != 0U ? sc->hdr_h : 0U;
+    uint32_t usable = sp->view_h > top_off ? sp->view_h - top_off : 0U;
+    uint32_t band = 70U;
+    if (band > usable / 3U) {
+        band = usable / 3U;
+    }
+    if (band <= 1U) {
+        return;
+    }
+    if ((eff & SC_EFF_FADE_TOP) != 0U && iy > 0 && vy >= (int32_t)top_off && vy < (int32_t)(top_off + band)) {
+        float a = (float)(vy - (int32_t)top_off) / (float)(band - 1U);
+        float inv = 1.0f - a;
+        px[0] = (uint8_t)((float)px[0] * a + (float)bg.r * inv + 0.5f);
+        px[1] = (uint8_t)((float)px[1] * a + (float)bg.g * inv + 0.5f);
+        px[2] = (uint8_t)((float)px[2] * a + (float)bg.b * inv + 0.5f);
+    }
+    if ((eff & SC_EFF_FADE_BOTTOM) != 0U && (uint32_t)iy + sp->view_h < sp->doc_h &&
+        vy >= (int32_t)(sp->view_h - band) && vy < (int32_t)sp->view_h) {
+        float a = (float)(sp->view_h - 1U - (uint32_t)vy) / (float)(band - 1U);
+        float inv = 1.0f - a;
+        px[0] = (uint8_t)((float)px[0] * a + (float)bg.r * inv + 0.5f);
+        px[1] = (uint8_t)((float)px[1] * a + (float)bg.g * inv + 0.5f);
+        px[2] = (uint8_t)((float)px[2] * a + (float)bg.b * inv + 0.5f);
+    }
+}
+
+static bool scrollbar_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy,
+                                    const uint8_t got[4], uint8_t tol) {
+    const sc_spec *sp = sc->spec;
+    double denom = (double)(sp->doc_h - sp->view_h);
+    for (size_t i = 0; i < sc->step_count; ++i) {
+        if (sc->steps[i].doc_index != doc_index) {
+            continue;
+        }
+        int32_t vx = gx - (int32_t)floor(sc->steps[i].x + 0.5);
+        int32_t vy = gy - (int32_t)floor(sc->steps[i].y + 0.5);
+        if (vx < (int32_t)(sp->view_w - SC_SCROLLBAR_W) || vx >= (int32_t)sp->view_w || vy < 0 ||
+            vy >= (int32_t)sp->view_h) {
+            continue;
+        }
+        double frac = denom > 0.0 ? sc->steps[i].y / denom : 0.0;
+        uint8_t cand[4] = {0};
+        if (sc_effect_scrollbar_pixel(sp->view_w, sp->view_h, frac, vx, vy, cand) && px_within_tol(got, cand, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool anim_picture_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy,
+                                       const uint8_t got[4], uint8_t tol) {
+    const sc_spec *sp = sc->spec;
+    const sc_doc *doc = sc->docs[doc_index < sc->doc_count ? doc_index : 0U];
+    sc_rgba bg = sc_doc_background(doc);
+    for (size_t i = 0; i < sc->step_count; ++i) {
+        if (sc->steps[i].doc_index != doc_index) {
+            continue;
+        }
+        int32_t ix = (int32_t)floor(sc->steps[i].x + 0.5);
+        int32_t iy = (int32_t)floor(sc->steps[i].y + 0.5);
+        int32_t vx = gx - ix;
+        int32_t vy = gy - iy;
+        if (vx < 0 || vy < 0 || vx >= (int32_t)sp->view_w || vy >= (int32_t)sp->view_h) {
+            continue;
+        }
+        sc_render_opts opts = {.anim_picture_idx = sc->anim_pic_idx, .anim_frame = (uint32_t)i};
+        uint8_t cand[4] = {0};
+        sc_doc_render_rect(doc, gx, gy, 1U, 1U, cand, 4U, &opts);
+        apply_fade_pixel(cand, sc, iy, vy, bg);
+        if (px_within_tol(got, cand, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool carousel_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, const uint8_t got[4],
+                                   const uint8_t truth[4], uint8_t tol) {
+    const sc_spec *sp = sc->spec;
+    const sc_doc *doc = sc->docs[doc_index < sc->doc_count ? doc_index : 0U];
+    sc_rgba bg = sc_doc_background(doc);
+    int32_t cw = sp->doc_w > 44U ? (int32_t)sp->doc_w - 44 : (int32_t)sp->doc_w - 8;
+    for (size_t i = 0; i < sc->step_count; ++i) {
+        if (sc->steps[i].doc_index != doc_index) {
+            continue;
+        }
+        int32_t ix = (int32_t)floor(sc->steps[i].x + 0.5);
+        int32_t iy = (int32_t)floor(sc->steps[i].y + 0.5);
+        int32_t vx = gx - ix;
+        int32_t vy = gy - iy;
+        if (vx < 0 || vy < 0 || vx >= (int32_t)sp->view_w || vy >= (int32_t)sp->view_h) {
+            continue;
+        }
+        uint8_t cand[4];
+        memcpy(cand, truth, 4U);
+        sc_effect_draw_carousel(cand, 1U, 1U, 4U, &sc->ui_font, gx, gy, 22, sc->carousel_y, cw, sc->carousel_h,
+                                (uint32_t)i);
+        apply_fade_pixel(cand, sc, iy, vy, bg);
+        if (px_within_tol(got, cand, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pointer_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy,
+                                              const uint8_t got[4], uint8_t tol) {
+    const sc_spec *sp = sc->spec;
+    bool seen_under = false;
+    bool matched = false;
+    for (size_t i = 0; i < sc->step_count; ++i) {
+        if (sc->steps[i].doc_index != doc_index) {
+            continue;
+        }
+        int32_t vx = gx - (int32_t)floor(sc->steps[i].x + 0.5);
+        int32_t vy = gy - (int32_t)floor(sc->steps[i].y + 0.5);
+        if (vx < 0 || vy < 0 || vx >= (int32_t)sp->view_w || vy >= (int32_t)sp->view_h) {
+            continue;
+        }
+        int32_t px = 0;
+        int32_t py = 0;
+        pointer_pos_for_frame(sp, i, &px, &py);
+        uint8_t ptr_rgba[4] = {0};
+        if (!sc_effect_pointer_pixel(vx, vy, px, py, ptr_rgba)) {
+            return false;
+        }
+        seen_under = true;
+        if (!matched && px_within_tol(got, ptr_rgba, tol)) {
+            matched = true;
+        }
+    }
+    return seen_under && matched;
 }
 
 static bool floating_px_matches_bg(const uint8_t got[4], const uint8_t ov_b[4], const uint8_t ov_w[4],
@@ -746,19 +905,21 @@ static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_in
             continue;
         }
         bool covered = false;
-        bool gs = false;
+        bool glass = false;
+        bool shrink_small = false;
         if ((eff & SC_EFF_FIXED_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
             covered = true;
         }
         if ((eff & SC_EFF_GLASS_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
             covered = true;
-            gs = true;
+            glass = true;
         }
         if ((eff & SC_EFF_SHRINK_HEADER) != 0U) {
-            int32_t hh = (i == 0U || (int32_t)floor(sc->steps[i].y + 0.5) == 0) ? SC_SHRINK_BIG_H : SC_SHRINK_SMALL_H;
+            bool expanded = (i == 0U || (int32_t)floor(sc->steps[i].y + 0.5) == 0);
+            int32_t hh = expanded ? SC_SHRINK_BIG_H : SC_SHRINK_SMALL_H;
             if (vy < hh) {
                 covered = true;
-                gs = true;
+                shrink_small = !expanded;
             }
         }
         if ((eff & SC_EFF_AUTOHIDE_HEADER) != 0U) {
@@ -775,8 +936,11 @@ static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_in
         }
         seen_under = true;
         if (!matched) {
-            if (gs) {
+            if (glass) {
                 matched = (got[3] == 255U);
+            } else if (shrink_small && sc->shrink_small_ref != NULL && vy < SC_SHRINK_SMALL_H) {
+                const uint8_t *ov = sc->shrink_small_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
+                matched = px_within_tol(got, ov, tol);
             } else if (sc->overlay_ref != NULL) {
                 const uint8_t *ov = sc->overlay_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
                 matched = px_within_tol(got, ov, tol);
@@ -788,22 +952,28 @@ static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_in
 
 bool sc_scene_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, const uint8_t got[4],
                             const uint8_t truth[4], uint8_t tol) {
+    if (got[3] != 255U) {
+        return false;
+    }
     if (px_within_tol(got, truth, tol)) {
         return true;
     }
     const sc_spec *sp = sc->spec;
     uint32_t eff = sp->effects;
-    if ((eff & SC_EFF_SCROLLBAR) != 0U && gx >= (int32_t)(sp->view_w - SC_SCROLLBAR_W)) {
-        return got[3] == 255U;
+    if ((eff & SC_EFF_SCROLLBAR) != 0U && gx >= (int32_t)(sp->view_w - SC_SCROLLBAR_W) &&
+        scrollbar_pixel_matches(sc, doc_index, gx, gy, got, tol)) {
+        return true;
     }
     if ((eff & SC_EFF_ANIM_PICTURE) != 0U && sc->anim_pic_idx >= 0 && gx >= (int32_t)sc->anim_box.x0 &&
-        gx < (int32_t)sc->anim_box.x1 && gy >= (int32_t)sc->anim_box.y0 && gy < (int32_t)sc->anim_box.y1) {
-        return got[3] == 255U;
+        gx < (int32_t)sc->anim_box.x1 && gy >= (int32_t)sc->anim_box.y0 && gy < (int32_t)sc->anim_box.y1 &&
+        anim_picture_pixel_matches(sc, doc_index, gx, gy, got, tol)) {
+        return true;
     }
     if ((eff & SC_EFF_CAROUSEL) != 0U) {
         int32_t cw = sp->doc_w > 44U ? (int32_t)sp->doc_w - 44 : (int32_t)sp->doc_w - 8;
-        if (gx >= 22 && gx < 22 + cw && gy >= sc->carousel_y && gy < sc->carousel_y + sc->carousel_h) {
-            return got[3] == 255U;
+        if (gx >= 22 && gx < 22 + cw && gy >= sc->carousel_y && gy < sc->carousel_y + sc->carousel_h &&
+            carousel_pixel_matches(sc, doc_index, gx, gy, got, truth, tol)) {
+            return true;
         }
     }
     uint32_t chrome =
@@ -813,6 +983,10 @@ bool sc_scene_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, 
     }
     if ((eff & SC_EFF_FLOATING_UI) != 0U && sc->overlay_ref != NULL && sc->floating_white != NULL &&
         floating_pixel_never_clean_matches(sc, gx, gy, got, truth, tol)) {
+        return true;
+    }
+    if ((eff & (SC_EFF_POINTER_STILL | SC_EFF_POINTER_MOVING)) != 0U &&
+        pointer_pixel_never_clean_matches(sc, doc_index, gx, gy, got, tol)) {
         return true;
     }
     return false;

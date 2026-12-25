@@ -221,8 +221,10 @@ static void frac_scale_cb(void *data, struct wp_fractional_scale_v1 *fs, uint32_
     app->scale_120 = scale;
     app->got_scale = true;
     if (app->configured) {
+        uint32_t old_w = app->phys_w;
+        uint32_t old_h = app->phys_h;
         update_phys_size(app);
-        if (!app->ready_sent) {
+        if (!app->ready_sent || app->phys_w != old_w || app->phys_h != old_h) {
             render_view(app, false);
         }
     }

@@ -22,21 +22,33 @@ typedef enum mock_mode {
     MOCK_ORACLE_BLEND,
     MOCK_FALSE_JOIN,
     MOCK_BAD_PIXEL,
+    MOCK_BAD_ALPHA,
+    MOCK_BAD_MARK,
     MOCK_BAD_PLACE,
     MOCK_NO_JOIN,
     MOCK_DROP_FRAMES,
     MOCK_SNAP_REPEAT,
+    MOCK_JOIN_LOWER_KEPT,
 } mock_mode;
 
 typedef struct mock_part_buf {
     int32_t x0, y0, x1, y1;
     uint32_t w, h;
     uint8_t *rgba;
+    uint8_t *mark_rgba;
+    uint32_t mark_w;
+    uint32_t mark_h;
     float *accum;
     float *weight;
     uint32_t truth_group;
     uint32_t doc_index;
 } mock_part_buf;
+
+typedef struct mock_cfg {
+    const sc_spec *spec;
+    sc_scene *borrowed_sc;
+    mock_mode mode;
+} mock_cfg;
 
 typedef struct mock_page_state {
     const sc_spec *spec;
@@ -49,14 +61,7 @@ typedef struct mock_page_state {
     size_t part_count;
     uint32_t width;
     uint32_t total_h;
-    rot_page_stats stats;
 } mock_page_state;
-
-static struct {
-    const sc_spec *spec;
-    sc_scene *borrowed_sc;
-    mock_mode mode;
-} MOCK_CFG;
 
 static bool running_under_asan(void) {
 #if defined(__SANITIZE_ADDRESS__)
@@ -72,16 +77,17 @@ static bool running_under_asan(void) {
 #endif
 }
 
-static rot_status mock_open(const rot_page_config *cfg, rot_page **out) {
+static rot_status mock_open(void *ctx, const rot_page_config *cfg, rot_page **out) {
     (void)cfg;
+    const mock_cfg *mc = ctx;
     mock_page_state *m = calloc(1, sizeof *m);
     if (m == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
-    m->spec = MOCK_CFG.spec;
-    m->mode = MOCK_CFG.mode;
-    if (MOCK_CFG.borrowed_sc != NULL) {
-        m->oracle_sc = MOCK_CFG.borrowed_sc;
+    m->spec = mc->spec;
+    m->mode = mc->mode;
+    if (mc->borrowed_sc != NULL) {
+        m->oracle_sc = mc->borrowed_sc;
         m->owns_sc = false;
     } else {
         if (!sc_scene_open(m->spec, &m->oracle_sc)) {
@@ -101,6 +107,7 @@ static void mock_close(rot_page *page) {
     }
     for (size_t i = 0; i < m->part_count; ++i) {
         free(m->parts[i].rgba);
+        free(m->parts[i].mark_rgba);
         free(m->parts[i].accum);
         free(m->parts[i].weight);
     }
@@ -212,19 +219,40 @@ static int32_t find_or_open_mock_part(mock_page_state *m, sc_step_truth st, int3
     return (int32_t)p;
 }
 
+static uint32_t mock_add_join_lower_kept(mock_page_state *m, size_t i, sc_step_truth st, int32_t ix, int32_t iy,
+                                         uint32_t vw, uint32_t vh, rot_page_event *out_ev) {
+    if (i < 3U) {
+        m->part_count = i + 1U;
+        m->parts[i].truth_group = st.truth_group;
+        m->parts[i].doc_index = st.doc_index;
+        mock_record_box(&m->parts[i], ix, iy, vw, vh, true);
+        *out_ev = (i == 0U) ? ROT_PAGE_FOLLOWED : ROT_PAGE_BROKEN;
+        return (uint32_t)i;
+    }
+    if (i == 3U) {
+        mock_record_box(&m->parts[0], ix, iy, vw, vh, false);
+        *out_ev = ROT_PAGE_FOLLOWED;
+        return 0U;
+    }
+    mock_record_box(&m->parts[0], ix, iy, vw, vh, false);
+    mock_record_box(&m->parts[0], m->parts[1].x0, m->parts[1].y0, (uint32_t)(m->parts[1].x1 - m->parts[1].x0),
+                    (uint32_t)(m->parts[1].y1 - m->parts[1].y0), false);
+    m->parts[1] = m->parts[2];
+    m->part_count = 2U;
+    *out_ev = ROT_PAGE_JOINED;
+    return 0U;
+}
+
 static rot_status mock_add(rot_page *page, const rot_frame *frame, rot_page_step *out) {
     mock_page_state *m = (mock_page_state *)page;
     size_t i = m->frame_idx++;
     sc_step_truth st = sc_scene_step(m->oracle_sc, i);
-    m->stats.frames += 1U;
 
     if (m->mode == MOCK_DROP_FRAMES && i >= 2U && i < 6U) {
-        m->stats.lost += 1U;
         *out = (rot_page_step){.event = ROT_PAGE_LOST, .part = 0U, .x = 0, .y = 0, .exact = false};
         return ROT_OK;
     }
     if (m->mode == MOCK_ORACLE && st.blank_view) {
-        m->stats.lost += 1U;
         *out = (rot_page_step){.event = ROT_PAGE_LOST, .part = 0U, .x = 0, .y = 0, .exact = false};
         return ROT_OK;
     }
@@ -266,6 +294,8 @@ static rot_status mock_add(rot_page *page, const rot_frame *frame, rot_page_step
             part_idx = (uint32_t)(m->part_count - 1U);
             mock_record_box(&m->parts[part_idx], ix, iy, frame->width, frame->height, false);
         }
+    } else if (m->mode == MOCK_JOIN_LOWER_KEPT) {
+        part_idx = mock_add_join_lower_kept(m, i, st, ix, iy, frame->width, frame->height, &ev);
     } else {
         part_idx = (uint32_t)find_or_open_mock_part(m, st, ix, iy, frame->width, frame->height, &ev);
         if (i > 0U && m->spec->path_kind == SC_PATH_STILL) {
@@ -276,10 +306,6 @@ static rot_status mock_add(rot_page *page, const rot_frame *frame, rot_page_step
     return ROT_OK;
 }
 
-static rot_page_stats mock_stats(const rot_page *page) {
-    return ((const mock_page_state *)page)->stats;
-}
-
 static rot_status mock_read(void *ctx, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
     mock_page_state *m = ctx;
     for (uint32_t r = 0; r < rows; ++r) {
@@ -288,6 +314,12 @@ static rot_status mock_read(void *ctx, uint32_t y, uint32_t rows, uint8_t *rgba,
         memset(dst, 0, (size_t)m->width * 4U);
         for (size_t k = 0; k < m->part_count; ++k) {
             const rot_page_part *op = &m->out_parts[k];
+            if (op->mark_height > 0U && cy >= op->mark_y && cy < op->mark_y + op->mark_height &&
+                m->parts[k].mark_rgba != NULL) {
+                memcpy(dst, m->parts[k].mark_rgba + (size_t)(cy - op->mark_y) * m->parts[k].mark_w * 4U,
+                       (size_t)m->parts[k].mark_w * 4U);
+                break;
+            }
             uint32_t ph = m->parts[k].h;
             if (cy >= op->y_start && cy < op->y_start + ph) {
                 memcpy(dst, m->parts[k].rgba + (size_t)(cy - op->y_start) * m->parts[k].w * 4U,
@@ -335,17 +367,22 @@ static void mask_unshown_2d_pixels(mock_page_state *m, mock_part_buf *pb) {
 }
 
 static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_source *out_source) {
-    (void)scale;
     mock_page_state *m = (mock_page_state *)page;
     uint32_t max_w = 0;
+    for (size_t k = 0; k < m->part_count; ++k) {
+        uint32_t pw = (uint32_t)(m->parts[k].x1 - m->parts[k].x0);
+        if (pw > max_w) {
+            max_w = pw;
+        }
+    }
     uint32_t cur_y = 0;
+    uint32_t rows_above = 0;
+    uint32_t break_count = m->part_count > 1U ? (uint32_t)(m->part_count - 1U) : 0U;
+    uint32_t bar_h = (marks && break_count > 0U) ? rot_mark_height(max_w, scale) : 0U;
     for (size_t k = 0; k < m->part_count; ++k) {
         mock_part_buf *pb = &m->parts[k];
         pb->w = (uint32_t)(pb->x1 - pb->x0);
         pb->h = (uint32_t)(pb->y1 - pb->y0);
-        if (pb->w > max_w) {
-            max_w = pb->w;
-        }
         pb->rgba = calloc((size_t)pb->w * pb->h, 4U);
         if (pb->rgba == NULL) {
             return ROT_ERR_NO_MEMORY;
@@ -369,8 +406,32 @@ static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_
         if (m->mode == MOCK_BAD_PIXEL && k == 0U) {
             pb->rgba[10 * pb->w * 4U + 10 * 4U] ^= 1U;
         }
-        uint32_t mh = (marks && k > 0U) ? 24U : 0U;
+        if (m->mode == MOCK_BAD_ALPHA && k == 0U) {
+            pb->rgba[10 * pb->w * 4U + 10 * 4U + 3U] = 128U;
+        }
+        uint32_t mh = (k > 0U) ? bar_h : 0U;
         uint32_t my = cur_y;
+        if (mh > 0U) {
+            pb->mark_w = max_w;
+            pb->mark_h = mh;
+            pb->mark_rgba = calloc((size_t)max_w * mh, 4U);
+            if (pb->mark_rgba == NULL) {
+                return ROT_ERR_NO_MEMORY;
+            }
+            rot_mark mk = {
+                .break_number = (uint32_t)k,
+                .break_count = break_count,
+                .lost_frames = 0U,
+                .rows_above = rows_above,
+            };
+            rot_status mst = rot_mark_draw(&mk, max_w, scale, pb->mark_rgba, (size_t)max_w * 4U);
+            if (mst != ROT_OK) {
+                return mst;
+            }
+            if (m->mode == MOCK_BAD_MARK) {
+                memset(pb->mark_rgba, 0, (size_t)max_w * mh * 4U);
+            }
+        }
         cur_y += mh;
         m->out_parts[k] = (rot_page_part){
             .bounds = {.x0 = pb->x0, .y0 = pb->y0, .x1 = pb->x1, .y1 = pb->y1},
@@ -379,6 +440,7 @@ static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_
             .mark_height = mh,
         };
         cur_y += pb->h;
+        rows_above += pb->h;
     }
     m->width = max_w;
     m->total_h = cur_y;
@@ -402,7 +464,6 @@ static const sc_page_ops MOCK_OPS = {
     .open = mock_open,
     .close = mock_close,
     .add = mock_add,
-    .statistics = mock_stats,
     .finish = mock_finish,
     .parts = mock_parts,
 };
@@ -412,10 +473,12 @@ static sc_result run_mock_named(const char *name, mock_mode mode, const char *pi
     assert(sp != NULL);
     sc_scene *sc = NULL;
     assert(sc_scene_open(sp, &sc));
-    MOCK_CFG.spec = sc_scene_spec(sc);
-    MOCK_CFG.borrowed_sc = sc;
-    MOCK_CFG.mode = mode;
-    sc_run_opts opts = {.pictures_dir = pic_dir, .ops = &MOCK_OPS, .ignore_rss_limit = true};
+    mock_cfg mc = {
+        .spec = sc_scene_spec(sc),
+        .borrowed_sc = sc,
+        .mode = mode,
+    };
+    sc_run_opts opts = {.pictures_dir = pic_dir, .ops = &MOCK_OPS, .ops_ctx = &mc, .ignore_rss_limit = true};
     sc_result res = sc_run_scene_open(sc, &opts);
     res.spec = sp;
     sc_scene_close(sc);
@@ -522,10 +585,12 @@ static void test_oracle_random_scenes(void) {
                     _exit(1);
                 }
                 const sc_spec *sp = sc_scene_spec(sc);
-                MOCK_CFG.spec = sp;
-                MOCK_CFG.borrowed_sc = sc;
-                MOCK_CFG.mode = sp->req.require_exact_pixels ? MOCK_ORACLE : MOCK_ORACLE_BLEND;
-                sc_run_opts opts = {.ops = &MOCK_OPS, .ignore_rss_limit = true};
+                mock_cfg mc = {
+                    .spec = sp,
+                    .borrowed_sc = sc,
+                    .mode = sp->req.require_exact_pixels ? MOCK_ORACLE : MOCK_ORACLE_BLEND,
+                };
+                sc_run_opts opts = {.ops = &MOCK_OPS, .ops_ctx = &mc, .ignore_rss_limit = true};
                 sc_result r = sc_run_scene_open(sc, &opts);
                 sc_scene_close(sc);
                 if (!r.passed || r.false_joins != 0U) {
@@ -557,20 +622,27 @@ static void test_scorer_failures_and_diagnostics(void) {
         assert(fj.first_wrong.valid && fj.first_wrong.overlap_prev_pct < 1.0);
     }
 
-    char pic_dir[256];
-    snprintf(pic_dir, sizeof pic_dir, "/tmp/rotulus-scene-test-%d", (int)getpid());
+    char pic_dir[] = "/tmp/rotulus-scene-test-XXXXXX";
+    assert(mkdtemp(pic_dir) != NULL);
     sc_result bp = run_mock_named("01_plain_down", MOCK_BAD_PIXEL, pic_dir);
     assert(!bp.passed && bp.diff_pixels == 1U && bp.diff_rows == 1U);
     static const char *const SUFFIXES[3] = {"truth", "result", "diff"};
     for (int k = 0; k < 3; ++k) {
         char path[512];
-        snprintf(path, sizeof path, "%s/01_plain_down_%s.png", pic_dir, SUFFIXES[k]);
+        int pn = snprintf(path, sizeof path, "%s/01_plain_down_%s.png", pic_dir, SUFFIXES[k]);
+        assert(pn > 0 && (size_t)pn < sizeof path);
         rot_image img = {0};
         assert(rot_png_read(path, &img) == ROT_OK && img.width == 480U && img.height == 2600U);
         rot_image_free(&img);
         unlink(path);
     }
     rmdir(pic_dir);
+
+    sc_result ba = run_mock_named("01_plain_down", MOCK_BAD_ALPHA, NULL);
+    assert(!ba.passed && ba.diff_pixels == 1U && ba.diff_rows == 1U);
+
+    sc_result bm = run_mock_named("14_jump_no_overlap", MOCK_BAD_MARK, NULL);
+    assert(!bm.passed && strstr(bm.reason, "break marks") != NULL);
 
     sc_result bpl = run_mock_named("01_plain_down", MOCK_BAD_PLACE, NULL);
     assert(!bpl.passed && fabs(bpl.max_place_err_px - 2.0) < 1e-6);
@@ -586,6 +658,97 @@ static void test_scorer_failures_and_diagnostics(void) {
 
     sc_result sr = run_mock_named("25_repeated_chat", MOCK_SNAP_REPEAT, NULL);
     assert(!sr.passed && sr.false_joins > 0U && sr.first_wrong.valid && sr.first_wrong.frame == 25U);
+}
+
+static void test_random_consistency_and_pointer_rules(void) {
+    /* Every non-fractional random scene must emit strictly integer coordinates. */
+    for (uint64_t i = 0; i < 80U; ++i) {
+        uint64_t seed = sc_random_case_seed(1337U, i);
+        char name[64];
+        sc_scene *sc = NULL;
+        assert(sc_random_open(seed, name, sizeof name, &sc));
+        const sc_spec *sp = sc_scene_spec(sc);
+        bool frac = (sp->effects & SC_EFF_FRACTIONAL) != 0U;
+        size_t n = sc_scene_frame_count(sc);
+        for (size_t f = 0; f < n; ++f) {
+            sc_step_truth st = sc_scene_step(sc, f);
+            if (!frac) {
+                assert(fabs(st.x - floor(st.x + 0.5)) < 1e-9);
+                assert(fabs(st.y - floor(st.y + 0.5)) < 1e-9);
+            }
+        }
+        sc_scene_close(sc);
+    }
+
+    /* Pointer pixel is exempt only when never uncovered by any frame. */
+    sc_spec still_ptr = {
+        .name = "still_ptr_test",
+        .summary = "still pointer test",
+        .seed = 77,
+        .doc_kind = SC_DOC_ARTICLE,
+        .doc_w = 240,
+        .doc_h = 240,
+        .view_w = 240,
+        .view_h = 240,
+        .path_kind = SC_PATH_CUSTOM,
+        .effects = SC_EFF_POINTER_STILL,
+    };
+    sc_step_truth still_steps[4] = {0};
+    sc_scene *sc_still = NULL;
+    assert(sc_scene_open_custom(&still_ptr, still_steps, 4U, false, &sc_still));
+    uint8_t white_px[4] = {255, 255, 255, 255};
+    uint8_t bad_px[4] = {12, 200, 34, 255};
+    uint8_t truth_px[4] = {40, 40, 40, 255};
+    assert(sc_scene_pixel_matches(sc_still, 0U, 120, 120, white_px, truth_px, 0U));
+    assert(!sc_scene_pixel_matches(sc_still, 0U, 120, 120, bad_px, truth_px, 0U));
+    sc_scene_close(sc_still);
+
+    const sc_spec *moving_sp = sc_scene_spec_find("09a_pointer_still");
+    assert(moving_sp != NULL);
+    sc_scene *sc_scroll = NULL;
+    assert(sc_scene_open(moving_sp, &sc_scroll));
+    assert(!sc_scene_pixel_matches(sc_scroll, 0U, 240, 280, white_px, truth_px, 0U));
+    sc_scene_close(sc_scroll);
+
+    /* Lower-ID kept part bridging a higher-ID part in a 3-to-2 join must not misalign part 2. */
+    sc_spec join_spec = {
+        .name = "join_lower_kept_test",
+        .summary = "3-to-2 join with lower-ID kept part",
+        .seed = 88,
+        .doc_kind = SC_DOC_ARTICLE,
+        .doc_w = 240,
+        .doc_h = 1400,
+        .view_w = 240,
+        .view_h = 240,
+        .path_kind = SC_PATH_CUSTOM,
+        .effects = SC_EFF_NONE,
+        .req =
+            {
+                .expected_parts = 2U,
+                .expected_breaks = 1U,
+                .max_place_err_px = 0.0,
+                .pixel_tol = 0U,
+                .min_seen_frac = 1.0,
+                .max_false_joins = 0U,
+                .max_lost_frames = 0U,
+                .max_peak_rss_mb = 100.0,
+                .require_exact_pixels = true,
+            },
+    };
+    sc_step_truth join_steps[5] = {
+        {.x = 0.0, .y = 0.0, .doc_index = 0U, .truth_group = 0U},
+        {.x = 0.0, .y = 300.0, .doc_index = 0U, .truth_group = 0U},
+        {.x = 0.0, .y = 900.0, .doc_index = 0U, .truth_group = 1U},
+        {.x = 0.0, .y = 20.0, .doc_index = 0U, .truth_group = 0U},
+        {.x = 0.0, .y = 140.0, .doc_index = 0U, .truth_group = 0U},
+    };
+    sc_scene *sc_join = NULL;
+    assert(sc_scene_open_custom(&join_spec, join_steps, 5U, false, &sc_join));
+    mock_cfg mc = {.spec = sc_scene_spec(sc_join), .borrowed_sc = sc_join, .mode = MOCK_JOIN_LOWER_KEPT};
+    sc_run_opts opts = {.ops = &MOCK_OPS, .ops_ctx = &mc, .ignore_rss_limit = true};
+    sc_result jr = sc_run_scene_open(sc_join, &opts);
+    sc_scene_close(sc_join);
+    assert(jr.passed && jr.parts == 2U && jr.breaks == 1U && jr.diff_pixels == 0U && jr.false_joins == 0U);
 }
 
 static void test_linked_page_smoke(void) {
@@ -604,6 +767,7 @@ int main(void) {
     test_specs_and_oracle_all();
     test_oracle_random_scenes();
     test_scorer_failures_and_diagnostics();
+    test_random_consistency_and_pointer_rules();
     test_linked_page_smoke();
     puts("test_scenes: OK");
     return 0;

@@ -33,7 +33,6 @@ bool sc_font_init(sc_font *font, float size, bool bold, bool mono);
 void sc_font_deinit(sc_font *font);
 
 uint32_t sc_font_measure(const sc_font *font, const char *text);
-float sc_glyph_measure_f(float size, bool mono, const char *text);
 
 /* Draws UTF-8/ASCII text clipped to [0, buf_w) x [0, buf_h) at integer pixel position (x, y). */
 void sc_font_draw(const sc_font *font, uint8_t *rgba, uint32_t buf_w, uint32_t buf_h, size_t stride, int32_t x,

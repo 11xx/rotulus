@@ -128,9 +128,13 @@ bool sc_write_diff_pngs(const char *dir, const sc_scene *sc, const rot_row_sourc
     char p_truth[2048];
     char p_res[2048];
     char p_diff[2048];
-    snprintf(p_truth, sizeof p_truth, "%s/%s_truth.png", dir, name);
-    snprintf(p_res, sizeof p_res, "%s/%s_result.png", dir, name);
-    snprintf(p_diff, sizeof p_diff, "%s/%s_diff.png", dir, name);
+    int n1 = snprintf(p_truth, sizeof p_truth, "%s/%s_truth.png", dir, name);
+    int n2 = snprintf(p_res, sizeof p_res, "%s/%s_result.png", dir, name);
+    int n3 = snprintf(p_diff, sizeof p_diff, "%s/%s_diff.png", dir, name);
+    if (n1 < 0 || (size_t)n1 >= sizeof p_truth || n2 < 0 || (size_t)n2 >= sizeof p_res || n3 < 0 ||
+        (size_t)n3 >= sizeof p_diff) {
+        return false;
+    }
 
     uint32_t w = src->width;
     uint32_t h = src->height > PNG_MAX_ROWS ? PNG_MAX_ROWS : src->height;

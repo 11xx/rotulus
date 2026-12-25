@@ -42,6 +42,28 @@ proc_hwm_kb() {
     awk '/^VmHWM:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0
 }
 
+wait_ready() {
+    local pid=$1
+    local ready_file=$2
+    local limit=${3:-300}
+    local i=0
+    while [ ! -e "$ready_file" ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "e2e: capture process $pid exited before creating $ready_file" >&2
+            wait "$pid" || true
+            return 1
+        fi
+        i=$((i + 1))
+        if [ "$i" -ge "$limit" ]; then
+            echo "e2e: timed out waiting for $ready_file (pid $pid)" >&2
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.05
+    done
+}
+
 region="160,120 480x360"
 
 # 2. Two simultaneous shots in the same second produce distinct files.
@@ -59,7 +81,7 @@ rm -f "$work/ready"
     --strips-dir "$work/vert-strips" --strip-max-height 420 \
     --result-json "$work/vertical.json" >"$work/vertical.out" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.2
 
 clk_tck=$(getconf CLK_TCK)
@@ -84,7 +106,7 @@ rm -f "$work/ready"
     --format png -o "$work/sideways.png" \
     --result-json "$work/sideways.json" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for x in 80 160 240 320 400 480; do
     scroll_to "$x" 0
@@ -107,7 +129,7 @@ rm -f "$work/ready"
     --strips-dir "$work/break-strips" --strip-max-height 400 \
     --result-json "$work/broken.json" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for y in 80 160; do
     scroll_to 0 "$y"
@@ -137,7 +159,7 @@ rm -f "$work/ready"
     --format png -o "$work/broken_nomarks.png" \
     --result-json "$work/broken_nomarks.json" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for y in 80 160 2400 2480 2560; do
     scroll_to 0 "$y"
@@ -158,7 +180,7 @@ rm -f "$work/ready"
     --format png -o "$work/broken_cfg_nomarks.png" \
     --result-json "$work/broken_cfg_nomarks.json" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for y in 80 160 2400 2480 2560; do
     scroll_to 0 "$y"
@@ -175,7 +197,7 @@ rm -f "$work/ready"
     --format png -o "$work/partial.png" \
     --result-json "$work/partial.json" 2>"$work/partial.err" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for y in 80 160; do
     scroll_to 0 "$y"
@@ -193,7 +215,7 @@ rm -f "$work/ready"
     --format png -o "$work/scaled_break.png" \
     --result-json "$work/scaled_break.json" &
 cap_pid=$!
-until [ -e "$work/ready" ]; do sleep 0.02; done
+wait_ready "$cap_pid" "$work/ready"
 sleep 0.15
 for y in 80 160 2400 2480 2560; do
     scroll_to 0 "$y"

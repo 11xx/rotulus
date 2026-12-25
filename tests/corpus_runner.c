@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 typedef struct corpus_case {
@@ -35,18 +36,72 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static bool verify_source_readable(const rot_row_source *src) {
+static bool verify_source_pixels(const rot_row_source *src) {
     if (src->width == 0U || src->height == 0U || src->read == NULL) {
         return false;
     }
-    uint8_t *row = malloc((size_t)src->width * 4U);
+    size_t stride = (size_t)src->width * 4U;
+    uint8_t *row = malloc(stride);
     if (row == NULL) {
         return false;
     }
-    rot_status st0 = src->read(src->context, 0U, 1U, row, (size_t)src->width * 4U);
-    rot_status st1 = src->read(src->context, src->height - 1U, 1U, row, (size_t)src->width * 4U);
+    uint32_t step = src->height > 64U ? (src->height / 64U) : 1U;
+    bool have_color = false;
+    uint8_t first_rgb[3] = {0};
+    bool non_blank = false;
+    bool ok = true;
+
+    for (uint32_t y = 0U; y < src->height;) {
+        if (src->read(src->context, y, 1U, row, stride) != ROT_OK) {
+            ok = false;
+            break;
+        }
+        for (uint32_t x = 0U; x < src->width; ++x) {
+            const uint8_t *p = row + (size_t)x * 4U;
+            if (p[3] != 255U && !(src->has_unseen && p[3] == 0U)) {
+                ok = false;
+                break;
+            }
+            if (p[3] == 255U) {
+                if (!have_color) {
+                    first_rgb[0] = p[0];
+                    first_rgb[1] = p[1];
+                    first_rgb[2] = p[2];
+                    have_color = true;
+                } else if (p[0] != first_rgb[0] || p[1] != first_rgb[1] || p[2] != first_rgb[2]) {
+                    non_blank = true;
+                }
+            }
+        }
+        if (!ok || y + 1U == src->height) {
+            break;
+        }
+        y = (y + step < src->height) ? (y + step) : (src->height - 1U);
+    }
     free(row);
-    return st0 == ROT_OK && st1 == ROT_OK;
+    return ok && have_color && non_blank;
+}
+
+static bool verify_marks(const rot_row_source *src, const rot_page_part *parts, size_t part_count,
+                         uint32_t expected_gaps) {
+    if (expected_gaps == 0U) {
+        return true;
+    }
+    rot_mark_found *found = NULL;
+    size_t found_count = 0U;
+    if (rot_marks_find(src, &found, &found_count) != ROT_OK) {
+        return false;
+    }
+    bool ok = (found_count == expected_gaps);
+    for (size_t k = 1U; ok && k < part_count; ++k) {
+        if (found[k - 1U].rows.y0 != parts[k].mark_y ||
+            found[k - 1U].rows.y1 != parts[k].mark_y + parts[k].mark_height ||
+            found[k - 1U].mark.break_number != (uint32_t)k || found[k - 1U].mark.break_count != expected_gaps) {
+            ok = false;
+        }
+    }
+    rot_marks_free(found);
+    return ok;
 }
 
 static bool run_case(const char *root, const corpus_case *tc) {
@@ -60,7 +115,12 @@ static bool run_case(const char *root, const corpus_case *tc) {
     double t0 = now_ms();
     for (uint32_t i = 0U; i < tc->frames; ++i) {
         char path[4096];
-        snprintf(path, sizeof path, "%s/%s/frame-%04u.png", root, tc->name, i);
+        int pn = snprintf(path, sizeof path, "%s/%s/frame-%04u.png", root, tc->name, i);
+        if (pn <= 0 || (size_t)pn >= sizeof path) {
+            fprintf(stderr, "FAIL %s: frame path too long\n", tc->name);
+            rot_page_close(page);
+            return false;
+        }
         rot_image img = {0};
         rot_status st = rot_png_read(path, &img);
         if (st != ROT_OK) {
@@ -86,23 +146,32 @@ static bool run_case(const char *root, const corpus_case *tc) {
     }
 
     rot_row_source src = {0};
-    rot_status st = rot_page_finish(page, false, 1.0, &src);
+    rot_status st = rot_page_finish(page, true, 1.0, &src);
     double elapsed = now_ms() - t0;
 
     size_t part_count = 0U;
-    (void)rot_page_parts(page, &part_count);
+    const rot_page_part *parts = rot_page_parts(page, &part_count);
     rot_page_stats stats = rot_page_statistics(page);
     size_t gaps = (part_count > 0U) ? (part_count - 1U) : 0U;
 
-    bool ok = (st == ROT_OK) && (gaps == tc->expected_gaps) && verify_source_readable(&src);
-    int err_px = (st == ROT_OK) ? ((int)src.height - (int)tc->expected_height) : 999999;
+    uint32_t mark_rows = 0U;
+    for (size_t k = 0U; k < part_count; ++k) {
+        mark_rows += parts[k].mark_height;
+    }
+    uint32_t content_h = (src.height >= mark_rows) ? (src.height - mark_rows) : 0U;
+
+    bool ok = (st == ROT_OK) && (gaps == tc->expected_gaps) && verify_source_pixels(&src) &&
+              verify_marks(&src, parts, part_count, tc->expected_gaps);
+    int err_px = (st == ROT_OK) ? ((int)content_h - (int)tc->expected_height) : 999999;
     if (abs(err_px) > (int)tc->tol_px) {
         ok = false;
     }
-    printf("%s  %-28s  frames=%2u  h=%4u (exp %4u, err=%+3d)  gaps=%zu (exp %u)  exact=%u approx=%u lost=%u fixed=%u  "
-           "%.1f ms (%.2f ms/f)\n",
-           ok ? "PASS" : "FAIL", tc->name, tc->frames, src.height, tc->expected_height, err_px, gaps, tc->expected_gaps,
-           stats.exact, stats.approximate, stats.lost, stats.fixed_cells, elapsed, elapsed / (double)tc->frames);
+    printf(
+        "%s  %-28s  frames=%2u  h=%4u (content %4u exp %4u, err=%+3d)  gaps=%zu (exp %u)  exact=%u approx=%u lost=%u "
+        "fixed=%u  %.1f ms (%.2f ms/f)\n",
+        ok ? "PASS" : "FAIL", tc->name, tc->frames, src.height, content_h, tc->expected_height, err_px, gaps,
+        tc->expected_gaps, stats.exact, stats.approximate, stats.lost, stats.fixed_cells, elapsed,
+        elapsed / (double)tc->frames);
     rot_page_close(page);
     return ok;
 }
@@ -110,11 +179,27 @@ static bool run_case(const char *root, const corpus_case *tc) {
 int main(void) {
     const char *cache = getenv("XDG_CACHE_HOME");
     char root[2048];
+    int rn = 0;
     if (cache != NULL && cache[0] != '\0') {
-        snprintf(root, sizeof root, "%s/scrollshot-corpus", cache);
+        rn = snprintf(root, sizeof root, "%s/scrollshot-corpus", cache);
     } else {
         const char *home = getenv("HOME");
-        snprintf(root, sizeof root, "%s/.cache/scrollshot-corpus", home != NULL ? home : ".");
+        rn = snprintf(root, sizeof root, "%s/.cache/scrollshot-corpus", home != NULL ? home : ".");
+    }
+    if (rn <= 0 || (size_t)rn >= sizeof root) {
+        fprintf(stderr, "corpus_runner: corpus path too long\n");
+        return 1;
+    }
+
+    struct stat st = {0};
+    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        const char *req = getenv("ROTULUS_CORPUS_REQUIRED");
+        if (req != NULL && req[0] != '\0' && strcmp(req, "0") != 0) {
+            fprintf(stderr, "corpus_runner: required corpus directory missing: %s\n", root);
+            return 1;
+        }
+        printf("corpus_runner: SKIP (%s not found; set ROTULUS_CORPUS_REQUIRED=1 to require)\n", root);
+        return 0;
     }
 
     int failures = 0;

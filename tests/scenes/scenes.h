@@ -74,6 +74,7 @@ typedef enum sc_path_kind {
 typedef struct sc_requirement {
     uint32_t expected_parts;
     uint32_t expected_breaks;
+    uint32_t max_parts; /* 0 means exact match with expected_parts */
     double max_place_err_px;
     uint8_t pixel_tol;
     double max_diff_row_frac;
@@ -154,7 +155,9 @@ void sc_effect_draw_shrink_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t 
                                   bool expanded);
 void sc_effect_draw_floating_ui(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font);
 void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int32_t px, int32_t py);
+bool sc_effect_pointer_pixel(int32_t vx, int32_t vy, int32_t px, int32_t py, uint8_t out_rgba[4]);
 void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, double frac);
+bool sc_effect_scrollbar_pixel(uint32_t w, uint32_t h, double frac, int32_t vx, int32_t vy, uint8_t out_rgba[4]);
 void sc_effect_draw_carousel(uint8_t *rgba, uint32_t vw, uint32_t vh, size_t stride, const sc_font *font, int32_t doc_x,
                              int32_t doc_y, int32_t box_x, int32_t box_y, int32_t box_w, int32_t box_h,
                              uint32_t frame_idx);
