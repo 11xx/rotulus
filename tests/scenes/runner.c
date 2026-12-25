@@ -357,6 +357,9 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
                 continue;
             }
             ssize_t r = read(fds[w], bufs[w] + blens[w], sizeof bufs[w] - 1U - blens[w]);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
             if (r <= 0) {
                 close(fds[w]);
                 fds[w] = -1;

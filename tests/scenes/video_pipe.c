@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -114,7 +115,9 @@ static bool find_ffmpeg_in_path(char *out_path, size_t cap) {
     char *saveptr = NULL;
     for (char *dir = strtok_r(copy, ":", &saveptr); dir != NULL; dir = strtok_r(NULL, ":", &saveptr)) {
         int n = snprintf(out_path, cap, "%s/ffmpeg", dir);
-        if (n > 0 && (size_t)n < cap && access(out_path, X_OK) == 0) {
+        struct stat sb = {0};
+        if (n > 0 && (size_t)n < cap && stat(out_path, &sb) == 0 && S_ISREG(sb.st_mode) &&
+            access(out_path, X_OK) == 0) {
             found = true;
             break;
         }
@@ -142,7 +145,9 @@ bool sc_ffmpeg_available(void) {
                 close(devnull);
             }
         }
-        execl(ffmpeg_path, "ffmpeg", "-hide_banner", "-loglevel", "error", "-h", "encoder=libx264", (char *)NULL);
+        execl(ffmpeg_path, "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+              "16x16", "-r", "30", "-i", "/dev/zero", "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f",
+              "null", "-", (char *)NULL);
         _exit(127);
     }
     return reap_pid(pid);
