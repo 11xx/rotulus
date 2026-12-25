@@ -1,0 +1,45 @@
+#ifndef ROTULUS_CLI_OPTS_H
+#define ROTULUS_CLI_OPTS_H
+
+#include "config.h"
+#include "rotulus/rotulus.h"
+
+typedef struct rot_cli_opts {
+    const char *cmd;
+    const char *positional;
+    const char *config_path;
+    const char *geometry;
+    const char *output;
+    const char *format_str;
+    const char *strips_dir;
+    const char *result_json;
+    const char *ready_file;
+    const char *overlay_color_str;
+    const char *overlay_width_str;
+    uint32_t strip_max_height;
+    double duration;
+    double fps;
+    bool help;
+    bool has_duration;
+    bool foreground;
+    bool no_session;
+    bool print_json;
+    bool notify_set;
+    bool notify;
+    bool overlay_set;
+    bool overlay;
+    bool marks_set;
+    bool marks;
+    bool fps_set;
+} rot_cli_opts;
+
+void rot_cli_print_usage(void);
+int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out);
+bool rot_cli_parse_geometry(const char *s, rot_rect *out);
+bool rot_cli_parse_format(const char *s, rot_image_format *out);
+bool rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out);
+bool rot_cli_mkdir_p(const char *dir);
+bool rot_cli_ensure_parent_dir(const char *path);
+bool rot_cli_resolve_cache_dir(char *buf, size_t cap);
+
+#endif

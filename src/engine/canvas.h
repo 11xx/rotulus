@@ -22,11 +22,6 @@ typedef struct rot_canvas_config {
     const char *spill_dir; /* NULL selects $XDG_CACHE_HOME/rotulus, then ~/.cache/rotulus */
 } rot_canvas_config;
 
-typedef struct rot_box {
-    int32_t x0, y0;
-    int32_t x1, y1; /* exclusive */
-} rot_box;
-
 /* How good each part of a view is as a source. A pixel's quality is min(row[y], column[x]). */
 typedef struct rot_view_quality {
     const uint8_t *row; /* view height entries, 2..255 */

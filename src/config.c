@@ -4,15 +4,14 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 rot_config rot_config_default(void) {
     return (rot_config){
-        .fps = 15.0,
-        .confidence = 0.42f,
-        .min_shift = 10U,
+        .fps = 60.0,
         .overlay_enabled = true,
         .overlay_color_rgba = 0xF6C177FFU,
         .overlay_width = 4U,
@@ -20,6 +19,7 @@ rot_config rot_config_default(void) {
         .format = ROT_FMT_AUTO,
         .copy = ROT_COPY_PATH,
         .notify = true,
+        .marks = true,
     };
 }
 
@@ -45,11 +45,7 @@ bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba) {
     if (errno != 0 || end == NULL || *end != '\0') {
         return false;
     }
-    if (len == 6U) {
-        *out_rgba = ((uint32_t)val << 8U) | 0xFFU;
-    } else {
-        *out_rgba = (uint32_t)val;
-    }
+    *out_rgba = (len == 6U) ? (((uint32_t)val << 8U) | 0xFFU) : (uint32_t)val;
     return true;
 }
 
@@ -114,113 +110,126 @@ static void unquote_in_place(char *s) {
     }
 }
 
+static void set_err(char *err_buf, size_t err_cap, const char *prefix, const char *arg) {
+    if (err_buf != NULL && err_cap > 0U) {
+        snprintf(err_buf, err_cap, "%s: %s", prefix, arg);
+    }
+}
+
+static bool apply_capture_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
+    if (strcmp(key, "fps") == 0) {
+        errno = 0;
+        char *end = NULL;
+        double v = strtod(val, &end);
+        if (errno != 0 || end == val || *end != '\0' || !isfinite(v) || v < 0.0) {
+            set_err(err_buf, err_cap, "invalid capture.fps", val);
+            return false;
+        }
+        cfg->fps = v;
+        return true;
+    }
+    if (strcmp(key, "marks") == 0) {
+        if (!parse_bool_val(val, &cfg->marks)) {
+            set_err(err_buf, err_cap, "invalid capture.marks", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "confidence") == 0 || strcmp(key, "min_shift") == 0 || strcmp(key, "mask_cursor") == 0 ||
+        strcmp(key, "polarity") == 0 || strcmp(key, "storage") == 0 || strcmp(key, "memory_limit_mib") == 0) {
+        return true;
+    }
+    set_err(err_buf, err_cap, "unknown capture key", key);
+    return false;
+}
+
+static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
+    if (strcmp(key, "enabled") == 0) {
+        if (!parse_bool_val(val, &cfg->overlay_enabled)) {
+            set_err(err_buf, err_cap, "invalid overlay.enabled", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "color") == 0 || strcmp(key, "colour") == 0) {
+        if (!rot_parse_hex_rgba(val, &cfg->overlay_color_rgba)) {
+            set_err(err_buf, err_cap, "invalid overlay.color", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "width") == 0) {
+        if (!rot_parse_overlay_width(val, &cfg->overlay_width)) {
+            set_err(err_buf, err_cap, "invalid overlay.width", val);
+            return false;
+        }
+        return true;
+    }
+    set_err(err_buf, err_cap, "unknown overlay key", key);
+    return false;
+}
+
+static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
+    if (strcmp(key, "directory") == 0) {
+        snprintf(cfg->output_dir, sizeof cfg->output_dir, "%s", val);
+        return true;
+    }
+    if (strcmp(key, "format") == 0) {
+        if (strcmp(val, "auto") == 0) {
+            cfg->format = ROT_FMT_AUTO;
+        } else if (strcmp(val, "png") == 0) {
+            cfg->format = ROT_FMT_PNG;
+        } else if (strcmp(val, "jxl") == 0) {
+            cfg->format = ROT_FMT_JXL;
+        } else {
+            set_err(err_buf, err_cap, "unknown output.format", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "copy") == 0) {
+        if (strcmp(val, "none") == 0) {
+            cfg->copy = ROT_COPY_NONE;
+        } else if (strcmp(val, "path") == 0) {
+            cfg->copy = ROT_COPY_PATH;
+        } else if (strcmp(val, "image") == 0) {
+            cfg->copy = ROT_COPY_IMAGE;
+        } else {
+            set_err(err_buf, err_cap, "unknown output.copy", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "notify") == 0) {
+        if (!parse_bool_val(val, &cfg->notify)) {
+            set_err(err_buf, err_cap, "invalid output.notify", val);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(key, "marks") == 0) {
+        if (!parse_bool_val(val, &cfg->marks)) {
+            set_err(err_buf, err_cap, "invalid output.marks", val);
+            return false;
+        }
+        return true;
+    }
+    set_err(err_buf, err_cap, "unknown output key", key);
+    return false;
+}
+
 static bool apply_kv(rot_config *cfg, const char *section, const char *key, char *val, char *err_buf, size_t err_cap) {
     unquote_in_place(val);
     if (strcmp(section, "capture") == 0) {
-        if (strcmp(key, "fps") == 0) {
-            char *end = NULL;
-            double v = strtod(val, &end);
-            if (end == val || *end != '\0' || v <= 0.0) {
-                snprintf(err_buf, err_cap, "invalid capture.fps: %s", val);
-                return false;
-            }
-            cfg->fps = v;
-            return true;
-        }
-        if (strcmp(key, "confidence") == 0) {
-            char *end = NULL;
-            double v = strtod(val, &end);
-            if (end == val || *end != '\0' || v < 0.0 || v > 1.0) {
-                snprintf(err_buf, err_cap, "invalid capture.confidence: %s", val);
-                return false;
-            }
-            cfg->confidence = (float)v;
-            return true;
-        }
-        if (strcmp(key, "min_shift") == 0) {
-            char *end = NULL;
-            long v = strtol(val, &end, 10);
-            if (end == val || *end != '\0' || v < 1 || v > 10000) {
-                snprintf(err_buf, err_cap, "invalid capture.min_shift: %s", val);
-                return false;
-            }
-            cfg->min_shift = (uint32_t)v;
-            return true;
-        }
-        if (strcmp(key, "mask_cursor") == 0) {
-            bool ignored = true;
-            if (!parse_bool_val(val, &ignored)) {
-                snprintf(err_buf, err_cap, "invalid capture.mask_cursor: %s", val);
-                return false;
-            }
-            return true;
-        }
-        /* Accept legacy scrollshot capture keys gracefully without failing. */
-        if (strcmp(key, "polarity") == 0 || strcmp(key, "storage") == 0 || strcmp(key, "memory_limit_mib") == 0) {
-            return true;
-        }
-        snprintf(err_buf, err_cap, "unknown capture key: %s", key);
-        return false;
+        return apply_capture_kv(cfg, key, val, err_buf, err_cap);
     }
     if (strcmp(section, "overlay") == 0) {
-        if (strcmp(key, "enabled") == 0) {
-            return parse_bool_val(val, &cfg->overlay_enabled);
-        }
-        if (strcmp(key, "color") == 0) {
-            if (!rot_parse_hex_rgba(val, &cfg->overlay_color_rgba)) {
-                snprintf(err_buf, err_cap, "invalid overlay.color: %s", val);
-                return false;
-            }
-            return true;
-        }
-        if (strcmp(key, "width") == 0) {
-            if (!rot_parse_overlay_width(val, &cfg->overlay_width)) {
-                snprintf(err_buf, err_cap, "invalid overlay.width: %s", val);
-                return false;
-            }
-            return true;
-        }
-        snprintf(err_buf, err_cap, "unknown overlay key: %s", key);
-        return false;
+        return apply_overlay_kv(cfg, key, val, err_buf, err_cap);
     }
     if (strcmp(section, "output") == 0) {
-        if (strcmp(key, "directory") == 0) {
-            snprintf(cfg->output_dir, sizeof cfg->output_dir, "%s", val);
-            return true;
-        }
-        if (strcmp(key, "format") == 0) {
-            if (strcmp(val, "auto") == 0) {
-                cfg->format = ROT_FMT_AUTO;
-            } else if (strcmp(val, "png") == 0) {
-                cfg->format = ROT_FMT_PNG;
-            } else if (strcmp(val, "jxl") == 0) {
-                cfg->format = ROT_FMT_JXL;
-            } else {
-                snprintf(err_buf, err_cap, "unknown output.format: %s", val);
-                return false;
-            }
-            return true;
-        }
-        if (strcmp(key, "copy") == 0) {
-            if (strcmp(val, "none") == 0) {
-                cfg->copy = ROT_COPY_NONE;
-            } else if (strcmp(val, "path") == 0) {
-                cfg->copy = ROT_COPY_PATH;
-            } else if (strcmp(val, "image") == 0) {
-                cfg->copy = ROT_COPY_IMAGE;
-            } else {
-                snprintf(err_buf, err_cap, "unknown output.copy: %s", val);
-                return false;
-            }
-            return true;
-        }
-        if (strcmp(key, "notify") == 0) {
-            return parse_bool_val(val, &cfg->notify);
-        }
-        snprintf(err_buf, err_cap, "unknown output key: %s", key);
-        return false;
+        return apply_output_kv(cfg, key, val, err_buf, err_cap);
     }
-    snprintf(err_buf, err_cap, "unknown configuration section: %s", section);
+    set_err(err_buf, err_cap, "unknown configuration section", section);
     return false;
 }
 
@@ -257,15 +266,13 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
             *out = cfg;
             return ROT_OK;
         }
-        if (err_buf != NULL && err_cap > 0U) {
-            snprintf(err_buf, err_cap, "could not open %s", path);
-        }
+        set_err(err_buf, err_cap, "could not open", path);
         return ROT_ERR_IO;
     }
 
     char section[64] = "";
     char line[1024];
-    while (fgets(line, sizeof line, fp) != NULL) {
+    while (fgets(line, (int)sizeof line, fp) != NULL) {
         strip_comment(line);
         char *trimmed = trim_ws(line);
         if (trimmed[0] == '\0') {
@@ -280,9 +287,7 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
         char *eq = strchr(trimmed, '=');
         if (eq == NULL) {
             fclose(fp);
-            if (err_buf != NULL && err_cap > 0U) {
-                snprintf(err_buf, err_cap, "malformed config line: %s", trimmed);
-            }
+            set_err(err_buf, err_cap, "malformed config line", trimmed);
             return ROT_ERR_INVALID_ARG;
         }
         *eq = '\0';

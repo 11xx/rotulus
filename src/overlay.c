@@ -1,6 +1,7 @@
 #include "overlay.h"
 #include "overlay_geom.h"
 
+#include <poll.h>
 #include <stdlib.h>
 
 #include <umber-shell/layer.h>
@@ -13,6 +14,8 @@ struct rot_overlay {
     uint32_t locked_rgba;
     uint32_t lost_rgba;
     bool locked;
+    bool read_prepared;
+    bool failed;
 };
 
 static bool compute_border_specs(rot_rect region, uint32_t bw, uint32_t rgba,
@@ -107,7 +110,7 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
 }
 
 void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
-    if (ov == NULL || ov->locked == locked) {
+    if (ov == NULL || ov->failed || ov->locked == locked) {
         return;
     }
     ov->locked = locked;
@@ -128,9 +131,57 @@ void rot_overlay_poll(rot_overlay *ov) {
     ush_layer_dispatch(ov->layer);
 }
 
+int rot_overlay_prepare_poll(rot_overlay *ov, short *out_events) {
+    if (ov == NULL || ov->layer == NULL || ov->failed || out_events == NULL || ov->read_prepared) {
+        return -1;
+    }
+    while (ush_layer_prepare_read(ov->layer) == USH_ERR_BUSY) {
+        if (ush_layer_dispatch(ov->layer) != USH_OK) {
+            ov->failed = true;
+            return -1;
+        }
+    }
+    ush_status st = ush_layer_flush(ov->layer);
+    if (st == USH_ERR_IO) {
+        ush_layer_cancel_read(ov->layer);
+        ov->failed = true;
+        return -1;
+    }
+    *out_events = (st == USH_ERR_BUSY) ? (short)(POLLIN | POLLOUT) : (short)POLLIN;
+    ov->read_prepared = true;
+    return ush_layer_display_fd(ov->layer);
+}
+
+void rot_overlay_finish_poll(rot_overlay *ov, short revents) {
+    if (ov == NULL || ov->layer == NULL || !ov->read_prepared) {
+        return;
+    }
+    ov->read_prepared = false;
+    if ((revents & (POLLERR | POLLNVAL)) != 0) {
+        ush_layer_cancel_read(ov->layer);
+        ov->failed = true;
+        return;
+    }
+    if ((revents & (POLLIN | POLLHUP)) != 0) {
+        if (ush_layer_read_events(ov->layer) != USH_OK || ush_layer_dispatch(ov->layer) != USH_OK ||
+            (revents & POLLHUP) != 0) {
+            ov->failed = true;
+        }
+    } else {
+        ush_layer_cancel_read(ov->layer);
+        if ((revents & POLLOUT) != 0 && ush_layer_flush(ov->layer) == USH_ERR_IO) {
+            ov->failed = true;
+        }
+    }
+}
+
 void rot_overlay_close(rot_overlay *ov) {
     if (ov == NULL) {
         return;
+    }
+    if (ov->read_prepared && ov->layer != NULL) {
+        ush_layer_cancel_read(ov->layer);
+        ov->read_prepared = false;
     }
     for (size_t i = 0; i < ROT_OVERLAY_STRIP_COUNT; ++i) {
         ush_layer_strip_close(ov->strips[i]);

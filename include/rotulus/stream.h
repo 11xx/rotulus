@@ -1,0 +1,63 @@
+#ifndef ROTULUS_STREAM_H
+#define ROTULUS_STREAM_H
+
+#include <rotulus/rotulus.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Wayland output discovery and change-driven screen region streaming.
+ * A stream holds one capture session and one buffer per output for its whole life,
+ * delivering a frame only when the compositor reports that the output was redrawn.
+ */
+typedef struct rot_wl_capture rot_wl_capture;
+
+typedef struct rot_wl_caps {
+    bool has_ext_image_copy;
+    bool has_wlr_screencopy;
+    bool has_xdg_output;
+    uint32_t output_count;
+} rot_wl_caps;
+
+rot_status rot_wl_open(rot_wl_capture **out);
+void rot_wl_close(rot_wl_capture *cap);
+rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap);
+
+/* Finds the output name containing region; returns ROT_ERR_MIXED_SCALE if region spans different scales. */
+rot_status rot_wl_resolve_output(const rot_wl_capture *cap, rot_rect region, char *out_name, size_t out_name_cap,
+                                 rot_rect *out_local_rect);
+
+rot_status rot_wl_grab(rot_wl_capture *cap, rot_rect region, rot_image *out);
+
+typedef struct rot_screen_stream rot_screen_stream;
+
+typedef struct rot_screen_stream_config {
+    rot_rect region;
+    double max_fps; /* 0 for every redraw */
+} rot_screen_stream_config;
+
+rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stream_config *cfg,
+                                  rot_screen_stream **out);
+void rot_screen_stream_close(rot_screen_stream *stream);
+/* Output scale resolved for the stream's region (1.0 when unknown). */
+double rot_screen_stream_scale(const rot_screen_stream *stream);
+/*
+ * Waits at most timeout_ms. ROT_OK lends a frame until the next call; ROT_ERR_EMPTY means nothing changed
+ * in time and the request stays pending; ROT_ERR_CANCELLED means a signal arrived.
+ */
+rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot_frame *out);
+/*
+ * Integrates the stream with a caller's poll() loop. Every ROT_OK from prepare_poll must be paired with
+ * finish_poll before calling next, prepare_poll, or relying on Wayland events again.
+ */
+rot_status rot_screen_stream_prepare_poll(rot_screen_stream *stream, int *out_fd, short *out_events,
+                                          int *out_timeout_ms);
+rot_status rot_screen_stream_finish_poll(rot_screen_stream *stream, short revents, rot_frame *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

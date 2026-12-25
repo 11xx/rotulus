@@ -10,6 +10,9 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
                             uint32_t lost_rgba, rot_overlay **out);
 void rot_overlay_set_locked(rot_overlay *ov, bool locked);
 void rot_overlay_poll(rot_overlay *ov);
+/* Prepares the overlay Wayland fd for caller poll(); returns fd >= 0 or -1 when unavailable. */
+int rot_overlay_prepare_poll(rot_overlay *ov, short *out_events);
+void rot_overlay_finish_poll(rot_overlay *ov, short revents);
 void rot_overlay_close(rot_overlay *ov);
 
 #endif

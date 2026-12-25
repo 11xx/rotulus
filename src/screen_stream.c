@@ -111,6 +111,9 @@ struct rot_screen_stream {
     int64_t next_request_ns;
     uint64_t applied_topology_gen;
     bool delivered_first;
+    bool read_prepared;
+    int64_t first_fallback_ns;
+    int consecutive_failures;
 
     output_slot slots[ROT_WL_MAX_OUTPUTS];
     size_t slot_count;
@@ -1243,9 +1246,39 @@ void rot_screen_stream_close(rot_screen_stream *stream) {
     if (stream == NULL) {
         return;
     }
+    if (stream->read_prepared && stream->cap != NULL && stream->cap->display != NULL) {
+        wl_display_cancel_read(stream->cap->display);
+        stream->read_prepared = false;
+    }
     destroy_all_slots(stream);
     free(stream->conv_buf);
     free(stream);
+}
+
+double rot_screen_stream_scale(const rot_screen_stream *stream) {
+    if (stream == NULL || !isfinite(stream->scale) || stream->scale <= 0.0) {
+        return 1.0;
+    }
+    return stream->scale;
+}
+
+static bool stream_has_ready_work(const rot_screen_stream *stream) {
+    if (stream_needs_rebuild(stream)) {
+        return true;
+    }
+    for (size_t i = 0; i < stream->slot_count; ++i) {
+        const output_slot *s = &stream->slots[i];
+        if (s->frame_ready || s->frame_failed) {
+            return true;
+        }
+        if (stream->backend == BACKEND_WLR && s->pending && !s->wlr_copy_sent) {
+            bool ready_to_copy = (stream->cap->wlr_version >= 3U) ? s->wlr_buf_ready : (s->wlr_fmt_rank > 0);
+            if (ready_to_copy) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static rot_status submit_idle_slots(rot_screen_stream *stream) {
@@ -1362,4 +1395,139 @@ rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot
             return st;
         }
     }
+}
+
+rot_status rot_screen_stream_prepare_poll(rot_screen_stream *stream, int *out_fd, short *out_events,
+                                          int *out_timeout_ms) {
+    if (stream == NULL || out_fd == NULL || out_events == NULL || out_timeout_ms == NULL || stream->read_prepared) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    int64_t now = monotonic_ns();
+    if (!stream->delivered_first && stream->first_fallback_ns == 0 && stream->backend == BACKEND_EXT &&
+        stream->cap->wlr_mgr != NULL) {
+        stream->first_fallback_ns = now + (int64_t)FIRST_FRAME_FALLBACK_MS * NS_PER_MS;
+    }
+    bool pacing = stream->delivered_first && !any_slot_pending(stream) && stream->next_request_ns > 0 &&
+                  now < stream->next_request_ns;
+    if (!pacing) {
+        rot_status st = submit_idle_slots(stream);
+        if (st != ROT_OK) {
+            return st;
+        }
+    }
+
+    struct wl_display *dpy = stream->cap->display;
+    while (wl_display_prepare_read(dpy) != 0) {
+        if (wl_display_dispatch_pending(dpy) < 0) {
+            return ROT_ERR_WAYLAND;
+        }
+    }
+    short events = POLLIN;
+    if (wl_display_flush(dpy) < 0) {
+        if (errno == EAGAIN) {
+            events = POLLIN | POLLOUT;
+        } else {
+            wl_display_cancel_read(dpy);
+            return ROT_ERR_WAYLAND;
+        }
+    }
+
+    int timeout_ms = -1;
+    if (stream_has_ready_work(stream)) {
+        timeout_ms = 0;
+    } else if (pacing) {
+        timeout_ms = compute_wait_ms(-1, 0, stream->next_request_ns, now);
+    } else if (!stream->delivered_first && stream->first_fallback_ns > 0) {
+        timeout_ms = compute_wait_ms(-1, 0, stream->first_fallback_ns, now);
+    }
+
+    stream->read_prepared = true;
+    *out_fd = wl_display_get_fd(dpy);
+    *out_events = events;
+    *out_timeout_ms = timeout_ms;
+    return ROT_OK;
+}
+
+static rot_status finish_poll_step(rot_screen_stream *stream, rot_frame *out) {
+    if (stream_needs_rebuild(stream)) {
+        if (stream->consecutive_failures >= MAX_REBUILDS_PER_CALL) {
+            return ROT_ERR_WAYLAND;
+        }
+        stream->consecutive_failures += 1;
+        bool submit = !stream->delivered_first || any_slot_pending(stream) || stream->next_request_ns == 0 ||
+                      monotonic_ns() >= stream->next_request_ns;
+        rot_status st = rebuild_stream(stream, submit);
+        if (st != ROT_OK) {
+            return st;
+        }
+        return ROT_ERR_EMPTY;
+    }
+    if (stream->delivered_first && !any_slot_pending(stream) &&
+        (stream->next_request_ns == 0 || monotonic_ns() >= stream->next_request_ns)) {
+        rot_status st = submit_idle_slots(stream);
+        if (st != ROT_OK) {
+            return st;
+        }
+    }
+    rot_status st = advance_wlr_slots(stream);
+    if (st != ROT_OK) {
+        return st;
+    }
+    bool ready = false;
+    st = process_ready_slots(stream, &ready);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (ready) {
+        st = publish_frame(stream, out);
+        if (st != ROT_OK) {
+            return st;
+        }
+        stream->delivered_first = true;
+        stream->first_fallback_ns = 0;
+        stream->consecutive_failures = 0;
+        stream->next_request_ns = (stream->min_interval_ns > 0) ? (monotonic_ns() + stream->min_interval_ns) : 0;
+        return ROT_OK;
+    }
+    st = retry_failed_slots(stream, &stream->consecutive_failures);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (!stream->delivered_first && stream->first_fallback_ns > 0 && monotonic_ns() >= stream->first_fallback_ns) {
+        st = grab_first_frame_wlr(stream, out);
+        stream->first_fallback_ns = 0;
+        if (st == ROT_OK) {
+            stream->delivered_first = true;
+            stream->consecutive_failures = 0;
+            stream->next_request_ns = (stream->min_interval_ns > 0) ? (monotonic_ns() + stream->min_interval_ns) : 0;
+            return ROT_OK;
+        }
+    }
+    return ROT_ERR_EMPTY;
+}
+
+rot_status rot_screen_stream_finish_poll(rot_screen_stream *stream, short revents, rot_frame *out) {
+    if (stream == NULL || out == NULL || !stream->read_prepared) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    stream->read_prepared = false;
+    struct wl_display *dpy = stream->cap->display;
+    if ((revents & (POLLERR | POLLNVAL)) != 0) {
+        wl_display_cancel_read(dpy);
+        return ROT_ERR_WAYLAND;
+    }
+    if ((revents & (POLLIN | POLLHUP)) != 0) {
+        if (wl_display_read_events(dpy) < 0 || wl_display_dispatch_pending(dpy) < 0) {
+            return ROT_ERR_WAYLAND;
+        }
+    } else {
+        wl_display_cancel_read(dpy);
+        if ((revents & POLLOUT) != 0 && wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+            return ROT_ERR_WAYLAND;
+        }
+        if (wl_display_dispatch_pending(dpy) < 0) {
+            return ROT_ERR_WAYLAND;
+        }
+    }
+    return finish_poll_step(stream, out);
 }

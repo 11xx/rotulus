@@ -10,9 +10,7 @@ typedef enum rot_copy_mode {
 } rot_copy_mode;
 
 typedef struct rot_config {
-    double fps;
-    float confidence;
-    uint32_t min_shift;
+    double fps; /* upper frame-rate limit; 0 for every redraw */
     bool overlay_enabled;
     uint32_t overlay_color_rgba;
     uint32_t overlay_width;
@@ -20,6 +18,7 @@ typedef struct rot_config {
     rot_image_format format;
     rot_copy_mode copy;
     bool notify;
+    bool marks;
 } rot_config;
 
 rot_config rot_config_default(void);

@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+rotulus=${1:?usage: run.sh ROTULUS SCROLL_CLIENT}
+client=${2:?usage: run.sh ROTULUS SCROLL_CLIENT}
+
+work="/tmp/out/run"
+rm -rf "$work"
+mkdir -p "$work/cache" "$work/shots" "$work/vert-strips" "$work/break-strips"
+export XDG_CACHE_HOME="$work/cache"
+export ROTULUS_CONFIG="$work/config.toml"
+cat >"$ROTULUS_CONFIG" <<EOF
+[capture]
+fps = 60
+
+[output]
+directory = "$work/shots"
+EOF
+
+hyprctl dismissnotify -1 >/dev/null 2>&1 || true
+sleep 0.3
+
+# 1. Doctor check inside live compositor.
+"$rotulus" doctor >"$work/doctor.txt"
+
+# Launch scrolling client.
+coproc CLIENT { exec "$client"; }
+read -r ready_line <&"${CLIENT[0]}"
+echo "e2e: client $ready_line"
+sleep 0.25
+
+scroll_to() {
+    echo "VIEW $1 $2" >&"${CLIENT[1]}"
+    read -r _ <&"${CLIENT[0]}"
+}
+
+proc_cpu_ticks() {
+    awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0
+}
+
+proc_hwm_kb() {
+    awk '/^VmHWM:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0
+}
+
+region="160,120 480x360"
+
+# 2. Two simultaneous shots in the same second produce distinct files.
+"$rotulus" shot --geometry "$region" --format png >"$work/shot1.out" &
+p1=$!
+"$rotulus" shot --geometry "$region" --format png >"$work/shot2.out" &
+p2=$!
+wait "$p1"
+wait "$p2"
+
+# 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL).
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "$region" --ready-file "$work/ready" \
+    --strips-dir "$work/vert-strips" --strip-max-height 420 \
+    --result-json "$work/vertical.json" >"$work/vertical.out" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.2
+
+clk_tck=$(getconf CLK_TCK)
+ticks0=$(proc_cpu_ticks "$cap_pid")
+sleep 1.2
+ticks1=$(proc_cpu_ticks "$cap_pid")
+idle_ticks=$((ticks1 - ticks0))
+
+for y in 80 160 240 320 400 480 560 640 720 800 880 960; do
+    scroll_to 0 "$y"
+    sleep 0.04
+done
+sleep 0.15
+vert_hwm=$(proc_hwm_kb "$cap_pid")
+"$rotulus" finish
+wait "$cap_pid"
+
+# 4. Sideways + turn scroll (2D + unseen area).
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "$region" --ready-file "$work/ready" \
+    --format png -o "$work/sideways.png" \
+    --result-json "$work/sideways.json" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for x in 80 160 240 320 400 480; do
+    scroll_to "$x" 0
+    sleep 0.04
+done
+for y in 80 160; do
+    scroll_to 480 "$y"
+    sleep 0.04
+done
+sleep 0.15
+side_hwm=$(proc_hwm_kb "$cap_pid")
+"$rotulus" finish
+wait "$cap_pid"
+
+# 5a. Jump that breaks (default: bar shown) + strips (must never contain a bar) + unmark.
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "$region" --ready-file "$work/ready" \
+    --format png -o "$work/broken.png" \
+    --strips-dir "$work/break-strips" --strip-max-height 400 \
+    --result-json "$work/broken.json" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for y in 80 160; do
+    scroll_to 0 "$y"
+    sleep 0.04
+done
+for y in 2400 2480 2560; do
+    scroll_to 0 "$y"
+    sleep 0.05
+done
+sleep 0.15
+break_hwm=$(proc_hwm_kb "$cap_pid")
+"$rotulus" finish
+wait "$cap_pid"
+
+# Run unmark on the broken capture and verify overwrite refusal.
+"$rotulus" unmark "$work/broken.png" -o "$work/unmarked.png" >"$work/unmark.out"
+"$rotulus" unmark "$work/unmarked.png" -o "$work/unmarked2.png" >"$work/unmark2.out"
+if "$rotulus" unmark "$work/broken.png" -o "$work/broken.png" 2>"$work/unmark_same.err"; then
+    echo "FAIL: unmark allowed overwriting input" >&2
+    exit 1
+fi
+
+# 5b. Jump with --no-marks.
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --no-marks --geometry "$region" --ready-file "$work/ready" \
+    --format png -o "$work/broken_nomarks.png" \
+    --result-json "$work/broken_nomarks.json" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for y in 80 160 2400 2480 2560; do
+    scroll_to 0 "$y"
+    sleep 0.05
+done
+sleep 0.15
+"$rotulus" finish
+wait "$cap_pid"
+
+# 5c. Jump with config key marks = false.
+cat >"$work/nomarks.toml" <<EOF
+[output]
+marks = false
+EOF
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --config "$work/nomarks.toml" --foreground --geometry "$region" --ready-file "$work/ready" \
+    --format png -o "$work/broken_cfg_nomarks.png" \
+    --result-json "$work/broken_cfg_nomarks.json" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for y in 80 160 2400 2480 2560; do
+    scroll_to 0 "$y"
+    sleep 0.05
+done
+sleep 0.15
+"$rotulus" finish
+wait "$cap_pid"
+
+# 6. Late error preservation: output scale change mid-capture saves partial picture + JSON error + exit 4.
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "$region" --ready-file "$work/ready" \
+    --format png -o "$work/partial.png" \
+    --result-json "$work/partial.json" 2>"$work/partial.err" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for y in 80 160; do
+    scroll_to 0 "$y"
+    sleep 0.04
+done
+hyprctl eval "hl.monitor({output='', mode='1280x720@60', position='0x0', scale=2})" >/dev/null
+partial_rc=0
+wait "$cap_pid" || partial_rc=$?
+
+# 7. Scaled output (scale=2): break bar height scales with output scale.
+sleep 0.25
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "80,60 240x180" --ready-file "$work/ready" \
+    --format png -o "$work/scaled_break.png" \
+    --result-json "$work/scaled_break.json" &
+cap_pid=$!
+until [ -e "$work/ready" ]; do sleep 0.02; done
+sleep 0.15
+for y in 80 160 2400 2480 2560; do
+    scroll_to 0 "$y"
+    sleep 0.05
+done
+sleep 0.15
+"$rotulus" finish
+wait "$cap_pid"
+hyprctl eval "hl.monitor({output='', mode='1280x720@60', position='0x0', scale=1})" >/dev/null
+
+# Record metrics for host verification.
+cat >"$work/metrics.json" <<EOF
+{
+  "clk_tck": $clk_tck,
+  "idle_ticks_1200ms": $idle_ticks,
+  "vertical_hwm_kb": $vert_hwm,
+  "sideways_hwm_kb": $side_hwm,
+  "break_hwm_kb": $break_hwm,
+  "partial_rc": $partial_rc
+}
+EOF
+
+echo "QUIT" >&"${CLIENT[1]}" || true
+wait "$CLIENT_PID" 2>/dev/null || true
+echo "e2e: compositor run complete (idle_ticks=$idle_ticks vert_hwm=${vert_hwm}kB side_hwm=${side_hwm}kB break_hwm=${break_hwm}kB partial_rc=$partial_rc)"
