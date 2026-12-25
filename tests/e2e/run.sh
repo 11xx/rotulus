@@ -25,6 +25,7 @@ sleep 0.3
 
 # Launch scrolling client.
 coproc CLIENT { exec "$client"; }
+client_pid=$CLIENT_PID
 read -r ready_line <&"${CLIENT[0]}"
 echo "e2e: client $ready_line"
 sleep 0.25
@@ -238,6 +239,8 @@ cat >"$work/metrics.json" <<EOF
 }
 EOF
 
-echo "QUIT" >&"${CLIENT[1]}" || true
-wait "$CLIENT_PID" 2>/dev/null || true
+if [ -n "${CLIENT[1]:-}" ]; then
+    echo "QUIT" >&"${CLIENT[1]}" 2>/dev/null || true
+fi
+wait "$client_pid" 2>/dev/null || true
 echo "e2e: compositor run complete (idle_ticks=$idle_ticks vert_hwm=${vert_hwm}kB side_hwm=${side_hwm}kB break_hwm=${break_hwm}kB partial_rc=$partial_rc)"

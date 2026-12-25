@@ -47,14 +47,18 @@ capture_err=""
 
 open_reader() {
     coproc READER { exec ./reader article.txt "$1"; }
+    reader_pid=$READER_PID
     read -r last <&"${READER[0]}"
     sleep .3
     hyprctl dispatch 'hl.dsp.window.move({ x = 1632, y = 106 })'
     sleep .3
 }
 close_reader() {
-    kill "$READER_PID" 2>/dev/null || true
-    wait "$READER_PID" 2>/dev/null || true
+    if [ -n "${reader_pid:-}" ]; then
+        kill "$reader_pid" 2>/dev/null || true
+        wait "$reader_pid" 2>/dev/null || true
+        reader_pid=""
+    fi
 }
 scroll_to() {
     echo "$1" >&"${READER[1]}"
