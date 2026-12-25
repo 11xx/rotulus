@@ -1,6 +1,12 @@
+.DEFAULT_GOAL := all
+
 CC ?= gcc
+CXX ?= g++
 CLANG ?= clang
 AR ?= ar
+LD ?= ld
+OBJCOPY ?= objcopy
+WERROR ?= -Werror
 PREFIX ?= $(HOME)/.local
 DEPS_PREFIX ?= $(HOME)/.local
 PKG_CONFIG_SEARCH = $(PREFIX)/lib/pkgconfig:$(DEPS_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH),)
@@ -9,12 +15,15 @@ CFLAGS_BASE = -std=c11 -O2 -g -Iinclude -Isrc -isystem build/proto -isystem $(DE
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
     -Wstrict-prototypes -Wmissing-prototypes -Wmissing-variable-declarations \
     -Wvla -Wundef -Wcast-qual -Wwrite-strings -Wformat=2 -Wimplicit-fallthrough
-CFLAGS_STRICT = $(CFLAGS_BASE) -Werror
-CFLAGS_PROTO = -std=c11 -O2 -Ibuild/proto $(PKG_WL_CFLAGS)
+CFLAGS_STRICT = $(CFLAGS_BASE) $(WERROR)
+CFLAGS_LIB = $(CFLAGS_STRICT) -O3 -ffunction-sections -fdata-sections
+CFLAGS_PROTO = -std=c11 -O2 -ffunction-sections -fdata-sections -Ibuild/proto $(PKG_WL_CFLAGS)
 PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
 PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
 PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
+PKG_JXL_CFLAGS := $(shell pkg-config --cflags libjxl libjxl_threads)
+PKG_JXL_LIBS := $(shell pkg-config --libs libjxl libjxl_threads)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
@@ -23,19 +32,18 @@ ifeq ($(WL_PROTO_DIR),)
 WL_PROTO_DIR := /usr/share/wayland-protocols
 endif
 
-PROTO_XML_EXT_TOP = /usr/share/wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
-PROTO_XML_EXT_SRC = /usr/share/wayland-protocols/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
-PROTO_XML_EXT_COPY = /usr/share/wayland-protocols/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml
-PROTO_XML_XDG_OUT = /usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml
+PROTO_XML_EXT_TOP = $(WL_PROTO_DIR)/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
+PROTO_XML_EXT_SRC = $(WL_PROTO_DIR)/staging/ext-image-capture-source/ext-image-capture-source-v1.xml
+PROTO_XML_EXT_COPY = $(WL_PROTO_DIR)/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml
+PROTO_XML_XDG_OUT = $(WL_PROTO_DIR)/unstable/xdg-output/xdg-output-unstable-v1.xml
 PROTO_XML_WLR_SC = proto/wlr-screencopy-unstable-v1.xml
 PROTO_XML_COLOR_MGMT = $(WL_PROTO_DIR)/staging/color-management/color-management-v1.xml
-PROTO_XML_XDG_SHELL = /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
-PROTO_XML_VIEWPORTER = /usr/share/wayland-protocols/stable/viewporter/viewporter.xml
-PROTO_XML_FRAC_SCALE = /usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
-NESTED_HYPRLAND ?= /home/lobo/code/umber-gallery/tools/nested-hyprland/run.sh
+PROTO_XML_XDG_SHELL = $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml
+PROTO_XML_VIEWPORTER = $(WL_PROTO_DIR)/stable/viewporter/viewporter.xml
+PROTO_XML_FRAC_SCALE = $(WL_PROTO_DIR)/staging/fractional-scale/fractional-scale-v1.xml
+NESTED_HYPRLAND ?= $(HOME)/code/umber-gallery/tools/nested-hyprland/run.sh
 
 PROTO_HDRS = \
-	build/proto/ext-foreign-toplevel-list-v1-client-protocol.h \
 	build/proto/ext-image-capture-source-v1-client-protocol.h \
 	build/proto/ext-image-copy-capture-v1-client-protocol.h \
 	build/proto/xdg-output-unstable-v1-client-protocol.h \
@@ -53,8 +61,8 @@ PROTO_OBJS = \
 ENGINE_SRCS := $(wildcard src/engine/*.c)
 ENGINE_HDRS := $(wildcard src/engine/*.h)
 ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engine/test_*.c))
-ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 libjxl libjxl_threads)
-ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4 libjxl libjxl_threads)
+ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4) $(PKG_JXL_LIBS)
+ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4) $(PKG_JXL_CFLAGS)
 
 SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/content_map.c \
 	tests/scenes/content_grid.c tests/scenes/content.c tests/scenes/video_pipe.c \
@@ -65,29 +73,54 @@ SCENES_PAGE_SRCS := $(ENGINE_SRCS)
 SCENES_LIBS := $(ENGINE_LIBS)
 SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
-LIB_SRCS = $(ENGINE_SRCS) src/image.c src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c
-LIB_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_SRCS))
+LIB_BASE_SRCS = src/image.c
+LIB_IO_SRCS = src/engine/writer.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
+LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
+	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
+	src/engine/page_match.c
+LIB_STREAM_SRCS = src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c
+LIB_SRCS = $(LIB_BASE_SRCS) $(LIB_IO_SRCS) $(LIB_PAGE_SRCS) $(LIB_STREAM_SRCS)
+
+LIB_BASE_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_BASE_SRCS))
+LIB_IO_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_IO_SRCS))
+LIB_PAGE_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_PAGE_SRCS))
+LIB_STREAM_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_STREAM_SRCS))
+
+BASE_PUBLIC_SYMS = rot_status_name rot_cut_kind_name rot_image_alloc rot_image_free rot_png_read
+IO_PUBLIC_SYMS = rot_picture_format rot_picture_write rot_picture_write_cancel rot_strips_write rot_strips_free \
+	rot_picture_open rot_picture_close rot_mark_height rot_mark_draw rot_marks_find rot_marks_free \
+	rot_mark_encode rot_mark_decode
+PAGE_PUBLIC_SYMS = rot_page_open rot_page_close rot_page_add rot_page_statistics rot_page_finish rot_page_parts
+STREAM_PUBLIC_SYMS = rot_wl_open rot_wl_close rot_wl_capabilities rot_wl_resolve_output rot_wl_grab \
+	rot_screen_stream_open rot_screen_stream_close rot_screen_stream_scale rot_screen_stream_next \
+	rot_screen_stream_prepare_poll rot_screen_stream_finish_poll rot_screen_stream_cancel_poll
+ALL_PUBLIC_SYMS = $(BASE_PUBLIC_SYMS) $(IO_PUBLIC_SYMS) $(PAGE_PUBLIC_SYMS) $(STREAM_PUBLIC_SYMS)
 
 CLI_UNIT_SRCS = src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
 CLI_SRCS = $(CLI_UNIT_SRCS) src/overlay.c src/cli_capture.c src/main.c
 CLI_HDRS = src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
-	src/wayland_capture.h src/cli_signals.h src/cli_opts.h src/cli_output.h src/cli_unmark.h src/cli_capture.h
+	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
+	src/cli_unmark.h src/cli_capture.h
 
 PUBLIC_HDRS := $(wildcard include/rotulus/*.h)
+
+.PHONY: all check engine-test fmt-test stream-test scenes scenes-random e2e core-test sanitized corpus lib-abi-test install clean
+
+all: build/rotulus build/librotulus.a build/rotulus.pc
 
 # Every tests/engine/test_NAME.c is one program linked with the whole engine, plain and sanitized.
 build/engine:
 	mkdir -p build/engine
 
-build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c include/rotulus/rotulus.h | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c $(PUBLIC_HDRS) | build/engine
+	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
 
 build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp
 
-build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) src/image.c include/rotulus/rotulus.h | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread $(TEST_LDFLAGS)
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread $(TEST_LDFLAGS)
+build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) src/image.c $(PUBLIC_HDRS) | build/engine
+	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 
 engine-test: $(ENGINE_TESTS)
 	set -e; for t in $(ENGINE_TESTS); do echo "== $$t"; $$t; $$t.asan; done
@@ -95,8 +128,8 @@ engine-test: $(ENGINE_TESTS)
 build/scenes:
 	mkdir -p build/scenes
 
-build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c include/rotulus/rotulus.h | build/scenes
-	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c $(PUBLIC_HDRS) | build/scenes
+	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) -Itests/scenes tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
 
 scenes: build/scenes/runner
 	./build/scenes/runner
@@ -104,18 +137,12 @@ scenes: build/scenes/runner
 scenes-random: build/scenes/runner
 	./build/scenes/runner --random 0 --seconds 30 --seed 1
 
-.PHONY: engine-test fmt-test stream-test scenes scenes-random e2e all check core-test sanitized corpus install clean
-
-all: build/rotulus build/librotulus.a
-
 build/proto:
 	mkdir -p build/proto
 
-build/proto/ext-foreign-toplevel-list-v1-client-protocol.h: $(PROTO_XML_EXT_TOP) | build/proto
-	wayland-scanner client-header $< $@
 build/proto/ext-foreign-toplevel-list-v1.c: $(PROTO_XML_EXT_TOP) | build/proto
 	wayland-scanner private-code $< $@
-build/proto/ext-foreign-toplevel-list-v1.o: build/proto/ext-foreign-toplevel-list-v1.c build/proto/ext-foreign-toplevel-list-v1-client-protocol.h
+build/proto/ext-foreign-toplevel-list-v1.o: build/proto/ext-foreign-toplevel-list-v1.c
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
 build/proto/ext-image-capture-source-v1-client-protocol.h: $(PROTO_XML_EXT_SRC) | build/proto
@@ -186,14 +213,49 @@ STREAM_CLIENT_OBJS = \
 
 build/obj/%.o: %.c $(PROTO_HDRS) $(ENGINE_HDRS) $(CLI_HDRS) $(PUBLIC_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS_LIB) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) -c $< -o $@
 
-build/librotulus.a: $(LIB_OBJS) $(PROTO_OBJS)
+build/lib:
+	mkdir -p build/lib
+
+build/lib/rotulus_base.o: $(LIB_BASE_OBJS) | build/lib
+	printf '%s\n' $(BASE_PUBLIC_SYMS) > build/lib/base.syms
+	$(LD) -r $(LIB_BASE_OBJS) -o $@.raw
+	$(OBJCOPY) --keep-global-symbols=build/lib/base.syms $@.raw $@
+	rm -f $@.raw
+
+build/lib/rotulus_io.o: $(LIB_IO_OBJS) | build/lib
+	printf '%s\n' $(IO_PUBLIC_SYMS) > build/lib/io.syms
+	$(LD) -r $(LIB_IO_OBJS) -o $@.raw
+	$(OBJCOPY) --keep-global-symbols=build/lib/io.syms $@.raw $@
+	rm -f $@.raw
+
+build/lib/rotulus_page.o: $(LIB_PAGE_OBJS) | build/lib
+	printf '%s\n' $(PAGE_PUBLIC_SYMS) > build/lib/page.syms
+	$(LD) -r $(LIB_PAGE_OBJS) -o $@.raw
+	$(OBJCOPY) --keep-global-symbols=build/lib/page.syms $@.raw $@
+	rm -f $@.raw
+
+build/lib/rotulus_stream.o: $(LIB_STREAM_OBJS) $(PROTO_OBJS) | build/lib
+	printf '%s\n' $(STREAM_PUBLIC_SYMS) > build/lib/stream.syms
+	$(LD) -r $(LIB_STREAM_OBJS) $(PROTO_OBJS) -o $@.raw
+	$(OBJCOPY) --keep-global-symbols=build/lib/stream.syms $@.raw $@
+	rm -f $@.raw
+
+build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/rotulus_page.o build/lib/rotulus_stream.o
 	rm -f $@
-	$(AR) rcs $@ $(LIB_OBJS) $(PROTO_OBJS)
+	$(AR) rcs $@ $^
 
-build/rotulus: $(CLI_SRCS) $(CLI_HDRS) build/librotulus.a
+build/rotulus.pc: Makefile | build/lib
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: 0.2.0\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
+
+build/rotulus: $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_SRCS) build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+
+build/rotulus.asan: $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/stream:
@@ -229,35 +291,58 @@ e2e: build/rotulus build/e2e/scroll_client
 	python3 tests/e2e/verify.py build/rotulus build/e2e/run
 
 build/test_rotulus: $(CLI_UNIT_SRCS) $(CLI_HDRS) tests/test_rotulus.c build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_UNIT_SRCS) tests/test_rotulus.c build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_UNIT_SRCS) tests/test_rotulus.c build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) -lm -lpthread
 
-build/test_rotulus_asan: $(CLI_UNIT_SRCS) $(ENGINE_SRCS) $(LIB_PAGE_SRC) src/image.c $(CLI_HDRS) $(ENGINE_HDRS) tests/test_rotulus.c $(PUBLIC_HDRS) | build/proto
+build/test_rotulus_asan: $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c $(CLI_HDRS) $(ENGINE_HDRS) tests/test_rotulus.c $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_UNIT_SRCS) $(ENGINE_SRCS) $(LIB_PAGE_SRC) src/image.c tests/test_rotulus.c \
-		-o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+		$(ENGINE_CFLAGS) $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c tests/test_rotulus.c \
+		-o $@ $(ENGINE_LIBS) -lm -lpthread
 
 build/corpus_runner: tests/corpus_runner.c build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) tests/corpus_runner.c build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) tests/corpus_runner.c build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) -lm -lpthread
 
 core-test: build/test_rotulus build/rotulus
 	./build/test_rotulus
 
-sanitized: build/test_rotulus_asan build/rotulus
-	ASAN_OPTIONS=detect_leaks=1 ./build/test_rotulus_asan
+sanitized: build/test_rotulus_asan build/rotulus.asan
+	ROTULUS_BIN=./build/rotulus.asan ASAN_OPTIONS=detect_leaks=1 ./build/test_rotulus_asan
 
 corpus: build/corpus_runner
 	./build/corpus_runner
 
-check: build/rotulus build/librotulus.a fmt-test core-test sanitized corpus
+lib-abi-test: build/librotulus.a build/rotulus.pc $(PROTO_HDRS) $(PROTO_OBJS) $(PUBLIC_HDRS)
+	@mkdir -p build/abi
+	@set -e; \
+	printf '%s\n' $(ALL_PUBLIC_SYMS) | sort > build/abi/expected.syms; \
+	nm -g --defined-only build/librotulus.a | awk 'NF == 3 { print $$3 }' | sort > build/abi/actual.syms; \
+	diff -u build/abi/expected.syms build/abi/actual.syms; \
+	if grep -iE 'umber|sdl3' build/rotulus.pc; then echo "FAIL: rotulus.pc mentions umber or sdl3"; exit 1; fi; \
+	PKG_CONFIG_PATH=build pkg-config --validate rotulus; \
+	printf '#include <rotulus/rotulus.h>\n#include <rotulus/page.h>\n#include <rotulus/writer.h>\n#include <rotulus/mark.h>\n#include <rotulus/stream.h>\nint main(void) { rot_page *p = NULL; rot_page_close(p); rot_wl_close(NULL); rot_strips_free(NULL); rot_marks_free(NULL); return rot_status_name(ROT_OK) == NULL; }\n' > build/abi/c11_check.c; \
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Wstrict-prototypes -Werror -Iinclude build/abi/c11_check.c build/librotulus.a -o build/abi/c11_check $(ENGINE_LIBS) $(PKG_WL_LIBS) -lm -lpthread; \
+	./build/abi/c11_check; \
+	cp build/abi/c11_check.c build/abi/cpp26_check.cc; \
+	$(CXX) -std=c++26 -Wall -Wextra -Wpedantic -Werror -Iinclude build/abi/cpp26_check.cc build/librotulus.a -o build/abi/cpp26_check $(ENGINE_LIBS) $(PKG_WL_LIBS) -lm -lpthread; \
+	./build/abi/cpp26_check; \
+	printf '#include <rotulus/stream.h>\n#include <wayland-client.h>\n#include "xdg-output-unstable-v1-client-protocol.h"\n#include "wlr-screencopy-unstable-v1-client-protocol.h"\n#include "ext-image-copy-capture-v1-client-protocol.h"\n#include "color-management-v1-client-protocol.h"\nint main(void) { volatile const void *a = &zxdg_output_manager_v1_interface; volatile const void *b = &zwlr_screencopy_manager_v1_interface; volatile const void *c = &ext_image_copy_capture_manager_v1_interface; volatile const void *d = &wp_color_manager_v1_interface; rot_wl_close(NULL); rot_screen_stream_close(NULL); return (a && b && c && d) ? 0 : 1; }\n' > build/abi/wl_coexist.c; \
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -isystem build/proto $(PKG_WL_CFLAGS) build/abi/wl_coexist.c $(PROTO_OBJS) build/librotulus.a -o build/abi/wl_coexist $(ENGINE_LIBS) $(PKG_WL_LIBS) -lm -lpthread; \
+	./build/abi/wl_coexist; \
+	printf '#include <rotulus/rotulus.h>\n#include <rotulus/writer.h>\n#include <rotulus/mark.h>\nint main(void) { rot_picture *pic = NULL; rot_row_source src = {0}; if (rot_picture_open("/nonexistent-rotulus-abi-test.png", &pic, &src) == ROT_OK) { rot_picture_close(pic); } rot_marks_free(NULL); return rot_status_name(ROT_ERR_NO_SPACE) == NULL; }\n' > build/abi/headless_check.c; \
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Werror -Wl,--gc-sections -Iinclude build/abi/headless_check.c build/librotulus.a -o build/abi/headless_check $(PKG_PNG_LIBS) $(PKG_JXL_LIBS) -lm -lpthread; \
+	./build/abi/headless_check; \
+	echo "lib-abi-test: OK"
 
-install: build/rotulus build/librotulus.a
+check: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sanitized engine-test lib-abi-test corpus
+
+install: WERROR =
+install: build/rotulus build/librotulus.a build/rotulus.pc
 	mkdir -p $(PREFIX)/bin $(PREFIX)/lib $(PREFIX)/lib/pkgconfig $(PREFIX)/include/rotulus
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: 0.2.0\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads umber-shell-host umber\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm -pthread -ldl\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: 0.2.0\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
 	chmod 0644 $(PREFIX)/lib/pkgconfig/rotulus.pc
 
 clean:

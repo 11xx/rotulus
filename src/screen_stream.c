@@ -558,7 +558,7 @@ static rot_status roundtrip_bounded(struct wl_display *dpy, int timeout_ms) {
 static rot_status init_ext_slot(rot_screen_stream *stream, output_slot *s) {
     rot_wl_capture *cap = stream->cap;
     const rot_wl_output *o = &cap->outputs[s->output_idx];
-    if (!o->active || o->output == NULL) {
+    if (!o->active || o->output == NULL || cap->ext_source_mgr == NULL || cap->ext_copy_mgr == NULL) {
         return ROT_ERR_WAYLAND;
     }
     s->ext_src = ext_output_image_capture_source_manager_v1_create_source(cap->ext_source_mgr, o->output);
@@ -682,7 +682,7 @@ static rot_status submit_slot(rot_screen_stream *stream, output_slot *s) {
     }
 
     const rot_wl_output *o = &stream->cap->outputs[s->output_idx];
-    if (!o->active || o->output == NULL) {
+    if (!o->active || o->output == NULL || stream->cap->wlr_mgr == NULL) {
         return ROT_ERR_WAYLAND;
     }
     s->wlr_frm = zwlr_screencopy_manager_v1_capture_output_region(stream->cap->wlr_mgr, 0, o->output, s->geom.local_x,

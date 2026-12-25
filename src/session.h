@@ -23,12 +23,16 @@ typedef struct rot_session_info {
     char geometry[128];
     bool has_geometry;
     int64_t started_at_ms;
+    uint64_t proc_start_ticks;
+    bool has_proc_start;
 } rot_session_info;
 
 typedef struct rot_session_handle {
     char dir[3840];
     pid_t owner_pid;
     int64_t started_at_ms;
+    uint64_t owner_start_ticks;
+    bool has_owner_start;
     bool active;
 } rot_session_handle;
 

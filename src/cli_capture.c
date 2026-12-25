@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <wayland-client.h>
+
 #include "cli_output.h"
 #include "cli_signals.h"
 #include "engine/page.h"
@@ -42,6 +44,19 @@ static int64_t monotonic_ns(void) {
     return (int64_t)ts.tv_sec * (int64_t)ROT_NS_PER_SEC + (int64_t)ts.tv_nsec;
 }
 
+static int64_t compute_deadline_ns(bool has_duration, double duration_sec) {
+    if (!has_duration) {
+        return 0;
+    }
+    int64_t now = monotonic_ns();
+    double max_sec = (double)(INT64_MAX - now) / (double)ROT_NS_PER_SEC;
+    if (duration_sec >= max_sec) {
+        return INT64_MAX;
+    }
+    int64_t delta = (int64_t)(duration_sec * (double)ROT_NS_PER_SEC);
+    return (delta > INT64_MAX - now) ? INT64_MAX : (now + delta);
+}
+
 static bool touch_atomic(const char *path) {
     if (!rot_cli_ensure_parent_dir(path)) {
         return false;
@@ -51,8 +66,15 @@ static bool touch_atomic(const char *path) {
     if (n <= 0 || (size_t)n >= sizeof tmp) {
         return false;
     }
-    FILE *fp = fopen(tmp, "w");
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    FILE *fp = fdopen(fd, "w");
     if (fp == NULL) {
+        close(fd);
+        (void)unlink(tmp);
         return false;
     }
     fputs("ready\n", fp);
@@ -82,7 +104,9 @@ static bool tool_in_path(const char *name) {
     for (char *dir = strtok_r(copy, ":", &saveptr); dir != NULL; dir = strtok_r(NULL, ":", &saveptr)) {
         char candidate[4096];
         int n = snprintf(candidate, sizeof candidate, "%s/%s", dir, name);
-        if (n > 0 && (size_t)n < sizeof candidate && access(candidate, X_OK) == 0) {
+        struct stat st = {0};
+        if (n > 0 && (size_t)n < sizeof candidate && stat(candidate, &st) == 0 && S_ISREG(st.st_mode) &&
+            access(candidate, X_OK) == 0) {
             found = true;
             break;
         }
@@ -144,7 +168,71 @@ static bool probe_dir_writable(const char *dir) {
     }
 }
 
-int rot_cmd_doctor(const rot_config *cfg) {
+static void doctor_reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version) {
+    (void)reg;
+    (void)name;
+    (void)version;
+    bool *found = data;
+    if (strcmp(iface, "zwlr_layer_shell_v1") == 0) {
+        *found = true;
+    }
+}
+
+static void doctor_reg_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data;
+    (void)reg;
+    (void)name;
+}
+
+static bool probe_layer_shell(void) {
+    struct wl_display *dpy = wl_display_connect(NULL);
+    if (dpy == NULL) {
+        return false;
+    }
+    bool found = false;
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    if (reg != NULL) {
+        static const struct wl_registry_listener listener = {
+            .global = doctor_reg_global,
+            .global_remove = doctor_reg_remove,
+        };
+        wl_registry_add_listener(reg, &listener, &found);
+        (void)wl_display_roundtrip(dpy);
+        wl_registry_destroy(reg);
+    }
+    wl_display_disconnect(dpy);
+    return found;
+}
+
+static bool inspect_config_path(const rot_cli_opts *opts, char *cfg_path, size_t cfg_cap, const char **out_state) {
+    if (opts != NULL && opts->config_path != NULL && opts->config_path[0] != '\0') {
+        int n = snprintf(cfg_path, cfg_cap, "%s", opts->config_path);
+        if (n <= 0 || (size_t)n >= cfg_cap) {
+            cfg_path[0] = '\0';
+            *out_state = "invalid path";
+            return false;
+        }
+    } else {
+        rot_default_config_path(cfg_path, cfg_cap);
+    }
+    struct stat st = {0};
+    if (stat(cfg_path, &st) == 0) {
+        if (S_ISREG(st.st_mode)) {
+            *out_state = "ok";
+            return true;
+        }
+        *out_state = "not a regular file";
+        return false;
+    }
+    if (errno == ENOENT) {
+        *out_state = "default";
+        return true;
+    }
+    *out_state = "unreadable";
+    return false;
+}
+
+int rot_cmd_doctor(const rot_cli_opts *opts, const rot_config *cfg) {
     (void)cfg;
     rot_wl_capture *wl = NULL;
     rot_wl_caps caps = {0};
@@ -153,20 +241,25 @@ int rot_cmd_doctor(const rot_config *cfg) {
         caps = rot_wl_capabilities(wl);
         rot_wl_close(wl);
     }
-    char cfg_path[4096];
-    rot_default_config_path(cfg_path, sizeof cfg_path);
+    bool layer_ok = wl_ok && probe_layer_shell();
+
+    char cfg_path[4096] = "";
+    const char *cfg_state = "unknown";
+    bool cfg_ok = inspect_config_path(opts, cfg_path, sizeof cfg_path, &cfg_state);
+
     char cache_dir[4096] = "";
     bool cache_ok = rot_cli_resolve_cache_dir(cache_dir, sizeof cache_dir) && probe_dir_writable(cache_dir);
 
-    printf("config: %s\n", cfg_path);
+    printf("config: %s (%s)\n", cfg_path, cfg_state);
     printf("cache: %s (%s)\n", cache_ok ? "ok" : "unwritable", cache_dir[0] != '\0' ? cache_dir : "unresolved");
     printf("wayland: %s (outputs=%u)\n", wl_ok ? "ok" : "unavailable", caps.output_count);
     printf("%-8s ext-image-copy-capture-v1\n", caps.has_ext_image_copy ? "ok" : "optional");
     printf("%-8s zwlr-screencopy-manager-v1\n", caps.has_wlr_screencopy ? "ok" : "optional");
     printf("%-8s zxdg-output-manager-v1\n", caps.has_xdg_output ? "ok" : "optional");
+    printf("%-8s zwlr-layer-shell-v1\n", layer_ok ? "ok" : "optional");
     printf("%-8s slurp\n", tool_in_path("slurp") ? "ok" : "optional");
     printf("%-8s libjxl (built-in)\n", "ok");
-    return (wl_ok && (caps.has_ext_image_copy || caps.has_wlr_screencopy) && cache_ok) ? 0 : 1;
+    return (wl_ok && (caps.has_ext_image_copy || caps.has_wlr_screencopy) && cache_ok && cfg_ok) ? 0 : 1;
 }
 
 int rot_cmd_signal(int sig) {
@@ -175,7 +268,7 @@ int rot_cmd_signal(int sig) {
         puts("no active scroll capture");
         return 1;
     }
-    return (res == ROT_SESSION_OK) ? 0 : 1;
+    return (res == ROT_SESSION_OK) ? 0 : 2;
 }
 
 int rot_cmd_status(void) {
@@ -201,21 +294,36 @@ static rot_image_format resolve_requested_format(const rot_cli_opts *opts, const
     return fmt;
 }
 
+static int report_slurp_failure(rot_slurp_status st) {
+    if (st == ROT_SLURP_NOT_FOUND) {
+        fprintf(stderr, "rotulus: slurp not found in PATH\n");
+        return 2;
+    }
+    if (st == ROT_SLURP_ERROR) {
+        fprintf(stderr, "rotulus: failed to read region from slurp\n");
+        return 2;
+    }
+    fprintf(stderr, "rotulus: region selection cancelled\n");
+    return 130;
+}
+
 int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_sig_install();
     int rc = 2;
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
-        snprintf(geom_buf, sizeof geom_buf, "%s", opts->geometry);
-        if (!rot_cli_parse_geometry(geom_buf, &rect)) {
-            fprintf(stderr, "rotulus: invalid geometry %s\n", geom_buf);
+        int gn = snprintf(geom_buf, sizeof geom_buf, "%s", opts->geometry);
+        if (gn <= 0 || (size_t)gn >= sizeof geom_buf || !rot_cli_parse_geometry(geom_buf, &rect)) {
+            fprintf(stderr, "rotulus: invalid geometry %s\n", opts->geometry);
             goto done;
         }
-    } else if (!rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect)) {
-        fprintf(stderr, "rotulus: region selection cancelled\n");
-        rc = 130;
-        goto done;
+    } else {
+        rot_slurp_status sst = rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect);
+        if (sst != ROT_SLURP_OK) {
+            rc = report_slurp_failure(sst);
+            goto done;
+        }
     }
 
     rot_wl_capture *wl = NULL;
@@ -270,13 +378,17 @@ static const char *capture_error_message(rot_status st, bool from_stream) {
             return "Wayland display connection error during capture";
         case ROT_ERR_NO_MEMORY:
             return "out of memory while receiving frames";
+        case ROT_ERR_NO_SPACE:
+            return "no space left on disk while receiving frames";
         default:
             return "capture stream error";
         }
     }
     switch (st) {
+    case ROT_ERR_NO_SPACE:
+        return "no space left on disk during capture";
     case ROT_ERR_IO:
-        return "disk full or cache I/O error during capture";
+        return "cache I/O error during capture";
     case ROT_ERR_NO_MEMORY:
         return "out of memory while building capture";
     case ROT_ERR_OVERFLOW:
@@ -324,8 +436,7 @@ static void apply_page_step(scroll_loop_state *st, const rot_page_step *step, ro
 
 static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overlay *ov, const rot_cli_opts *opts,
                             scroll_loop_state *state) {
-    int64_t deadline_ns =
-        opts->has_duration ? (monotonic_ns() + (int64_t)(opts->duration * (double)ROT_NS_PER_SEC)) : 0;
+    int64_t deadline_ns = compute_deadline_ns(opts->has_duration, opts->duration);
     int sig_fd = rot_sig_fd();
 
     while (!rot_sig_finish_requested() && !rot_sig_cancel_requested()) {
@@ -364,8 +475,7 @@ static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overl
         int pr = poll(pfds, nfds, wait_ms);
         if (pr < 0 && errno != EINTR) {
             rot_overlay_finish_poll(ov, 0);
-            rot_frame unused = {0};
-            (void)rot_screen_stream_finish_poll(stream, 0, &unused);
+            rot_screen_stream_cancel_poll(stream);
             state->error_status = ROT_ERR_WAYLAND;
             state->error_from_stream = true;
             break;
@@ -375,9 +485,12 @@ static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overl
         }
         short ov_rev = (pr > 0 && ov_idx != (nfds_t)-1) ? pfds[ov_idx].revents : 0;
         rot_overlay_finish_poll(ov, ov_rev);
+        if (rot_sig_finish_requested() || rot_sig_cancel_requested()) {
+            rot_screen_stream_cancel_poll(stream);
+            break;
+        }
 
-        short stream_rev =
-            (pr > 0 && !rot_sig_finish_requested() && !rot_sig_cancel_requested()) ? pfds[stream_idx].revents : 0;
+        short stream_rev = (pr > 0) ? pfds[stream_idx].revents : 0;
         rot_frame frame = {0};
         rot_status fst = rot_screen_stream_finish_poll(stream, stream_rev, &frame);
         if (rot_sig_finish_requested() || rot_sig_cancel_requested()) {
@@ -527,14 +640,6 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
         return st;
     }
-    char out_name[64] = "";
-    rot_rect local_rect = {0};
-    st = rot_wl_resolve_output(wl, rect, out_name, sizeof out_name, &local_rect);
-    if (st == ROT_ERR_MIXED_SCALE) {
-        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
-        rot_wl_close(wl);
-        return st;
-    }
 
     rot_screen_stream_config scfg = {
         .region = rect,
@@ -542,6 +647,11 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
     };
     rot_screen_stream *stream = NULL;
     st = rot_screen_stream_open(wl, &scfg, &stream);
+    if (st == ROT_ERR_MIXED_SCALE) {
+        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
+        rot_wl_close(wl);
+        return st;
+    }
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
         rot_wl_close(wl);
@@ -577,8 +687,8 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
     rot_overlay *ov = NULL;
     bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
     if (use_overlay) {
-        rot_status ov_st = rot_overlay_open(out_name, local_rect, cfg->overlay_width, cfg->overlay_color_rgba,
-                                            ROT_LOST_BORDER_RGBA, &ov);
+        rot_status ov_st =
+            rot_overlay_open_region(rect, cfg->overlay_width, cfg->overlay_color_rgba, ROT_LOST_BORDER_RGBA, &ov);
         if (ov_st != ROT_OK) {
             fprintf(stderr, "rotulus: warning: overlay disabled (%s)\n", rot_status_name(ov_st));
         }
@@ -617,15 +727,20 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
-        snprintf(geom_buf, sizeof geom_buf, "%s", opts->geometry);
-        if (!rot_cli_parse_geometry(geom_buf, &rect)) {
-            fprintf(stderr, "rotulus: invalid geometry %s\n", geom_buf);
+        int gn = snprintf(geom_buf, sizeof geom_buf, "%s", opts->geometry);
+        if (gn <= 0 || (size_t)gn >= sizeof geom_buf || !rot_cli_parse_geometry(geom_buf, &rect)) {
+            fprintf(stderr, "rotulus: invalid geometry %s\n", opts->geometry);
             rot_session_release(preclaimed);
+            if (preclaimed != NULL) {
+                rot_sig_close();
+            }
             return 2;
         }
     }
 
-    rot_sig_install();
+    if (preclaimed == NULL) {
+        rot_sig_install();
+    }
     rot_session_handle local_session = {0};
     rot_session_handle *session = NULL;
     int claim_rc = claim_foreground_session(opts, preclaimed, &local_session, &session);
@@ -637,10 +752,14 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     int rc = 2;
     bool ready_armed = false;
     if (opts->geometry == NULL) {
-        if (rot_sig_cancel_requested() || rot_sig_finish_requested() ||
-            !rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect)) {
+        if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
             fprintf(stderr, "rotulus: region selection cancelled\n");
             rc = 130;
+            goto cleanup;
+        }
+        rot_slurp_status sst = rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect);
+        if (sst != ROT_SLURP_OK) {
+            rc = report_slurp_failure(sst);
             goto cleanup;
         }
     }
@@ -703,8 +822,28 @@ cleanup:
     return rc;
 }
 
+static void redirect_stdio_devnull(int *keep_fd) {
+    if (*keep_fd <= STDERR_FILENO) {
+        int moved = fcntl(*keep_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved >= 0) {
+            close(*keep_fd);
+            *keep_fd = moved;
+        }
+    }
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDIN_FILENO);
+        (void)dup2(devnull, STDOUT_FILENO);
+        (void)dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) {
+            close(devnull);
+        }
+    }
+}
+
 static void run_detached_child(const rot_cli_opts *opts, const rot_config *cfg, int ready_write_fd) {
     setsid();
+    redirect_stdio_devnull(&ready_write_fd);
     rot_sig_install();
     const char *init_phase = (opts->geometry == NULL) ? "selecting" : "starting";
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -720,21 +859,18 @@ static void run_detached_child(const rot_cli_opts *opts, const rot_config *cfg, 
             _exit(rc);
         }
         if (claim == ROT_SESSION_CONFLICT) {
-            if (kill(conflict_pid, SIGUSR1) == 0) {
+            rot_session_result sig_res = rot_session_signal_at(NULL, SIGUSR1, NULL);
+            if (sig_res == ROT_SESSION_OK) {
                 char tog = 'T';
                 ssize_t ignored = write(ready_write_fd, &tog, 1U);
                 (void)ignored;
                 close(ready_write_fd);
                 _exit(0);
             }
-            if (errno == ESRCH) {
+            if (sig_res == ROT_SESSION_NONE) {
                 continue;
             }
-            char fail = 'F';
-            ssize_t ignored = write(ready_write_fd, &fail, 1U);
-            (void)ignored;
-            close(ready_write_fd);
-            _exit(1);
+            break;
         }
         break;
     }
@@ -762,16 +898,11 @@ int rot_cmd_scroll_detached(const rot_cli_opts *opts, const rot_config *cfg) {
         }
     }
 
-    rot_session_info existing = {0};
-    rot_session_result rd = rot_session_read_at(NULL, &existing);
-    if (rd == ROT_SESSION_OK) {
-        if (kill(existing.pid, SIGUSR1) == 0) {
-            return 0;
-        }
-        if (errno != ESRCH) {
-            return 1;
-        }
-    } else if (rd != ROT_SESSION_NONE) {
+    rot_session_result sig_res = rot_session_signal_at(NULL, SIGUSR1, NULL);
+    if (sig_res == ROT_SESSION_OK) {
+        return 0;
+    }
+    if (sig_res != ROT_SESSION_NONE) {
         fprintf(stderr, "rotulus: failed to inspect global scroll session\n");
         return 2;
     }
@@ -802,8 +933,5 @@ int rot_cmd_scroll_detached(const rot_cli_opts *opts, const rot_config *cfg) {
     if (got != 1) {
         return 2;
     }
-    if (state == 'O' || state == 'T') {
-        return 0;
-    }
-    return (state == 'F') ? 1 : 2;
+    return (state == 'O' || state == 'T') ? 0 : 2;
 }

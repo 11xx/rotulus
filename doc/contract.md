@@ -1,6 +1,6 @@
 # Capture Contract (`rotulus/capture-1`)
 
-This document specifies the CLI, configuration, signal, strip, and JSON contract exposed by `rotulus` for external consumers (including OCR and read-aloud pipelines).
+This document specifies the CLI, configuration, signal, strip, library, and JSON contract exposed by `rotulus` for external consumers (including OCR and read-aloud pipelines).
 
 ## Subcommands
 
@@ -9,25 +9,27 @@ This document specifies the CLI, configuration, signal, strip, and JSON contract
 - `finish`: end the active global scroll capture (`SIGUSR1`) and write its outputs.
 - `cancel`: discard the active global scroll capture (`SIGTERM`).
 - `status`: report the active global scroll capture state as `rotulus/session-1` JSON, or exit `1` when idle.
-- `unmark IMAGE -o OUT`: find break bars in a lossless PNG or JPEG XL capture and write a copy without them, streaming row bands without loading the whole image. Refuses to overwrite its input and prints the count of removed bars (`stderr` when `-o -`).
-- `doctor`: report configuration path, cache directory writability, Wayland output and capture protocol support, `slurp` availability, and built-in JPEG XL support.
+- `unmark IMAGE -o OUT`: find break bars in a lossless PNG or JPEG XL capture and write a copy without them, streaming row bands without loading the whole image. Refuses to overwrite its input (including symlinks and hardlinks) and prints the count of removed bars (`stderr` when `-o -`).
+- `doctor`: report configuration path and status (honoring `--config`), cache directory writability, Wayland output, capture protocol, and `zwlr-layer-shell-v1` support, `slurp` availability, and built-in JPEG XL support.
+
+Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to end option parsing before a positional path.
 
 ## Exit Statuses
 
 - `0`: completed cleanly.
 - `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
-- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
+- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH`, negative or overflowing `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed).
-- `4`: incomplete capture saved after a late error (such as output mode or scale change, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
+- `4`: incomplete capture saved after a late error (such as output mode or scale change, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
 - `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled `slurp` region selection).
 
 ## Configuration and Output Naming
 
-Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`:
+Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. When `--config PATH` or `ROTULUS_CONFIG` is explicitly set, a missing or non-regular file fails with exit `2`; when using the default path, a missing file falls back to defaults.
 
 - `[capture]`: `fps` is an upper frame-rate limit in frames per second (default `60`; `0` captures every compositor redraw). `--fps` overrides it.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
-- `[output]`: `directory` (default `~/Pictures/Screenshots`), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it), `copy`, `notify`.
+- `[output]`: `directory` (default `~/Pictures/Screenshots`), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 
 When `-o` / `--output` is omitted, `shot` and `scroll` claim a timestamped filename (`YYYYMMDD-HHMMSS-<kind>.<ext>`, then `-2`, `-3`, ...) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
 
@@ -39,19 +41,20 @@ When tracking cannot prove a join and capture continues elsewhere, the finished 
 
 ## Global Session Protocol (`rotulus/session-1`)
 
-Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `--no-session` is passed) claims a single global session under `$XDG_RUNTIME_DIR/rotulus/` (fallback `/tmp/rotulus-<uid>/`):
+Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `--no-session` is passed) claims a single global session under `$XDG_RUNTIME_DIR/rotulus/` (fallback `/tmp/rotulus-<uid>/`, verified owned by the current user with `0700` permissions and no symlinks):
 
-- `session.lock`: advisory `flock(2)` lock coordinating atomic claims, phase updates, reads, stale cleanup, and releases.
+- `session.lock`: advisory `flock(2)` lock coordinating atomic claims, phase updates, reads, signaling, stale cleanup, and releases.
 - `session.json`: atomically written (`temp` + `rename(2)`) session metadata:
 
 ```json
-{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1797804430000}
+{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1797804430000, "starttime": 3617465}
 ```
 
+- `starttime` records `/proc/<pid>/stat` field 22 so recycled PIDs are detected as stale and never signaled. Legacy records without `starttime` remain readable, and unknown additive keys are ignored.
 - `session.pid`: atomically written `<pid>\n` kept in sync for compatibility. If only `session.pid` exists with a live PID, `status`, `finish`, `cancel`, and toggle `scroll` treat it as an active `"capturing"` session with `geometry: null`.
 - Phases transition from `"selecting"` (before `slurp` completes, `geometry: null`) or `"starting"` (when `--geometry` is provided) to `"capturing"` (once the initial frame is captured) and `"assembling"` (once the capture loop exits without cancellation).
-- Stale records naming dead or zombie PIDs are removed automatically. On exit, a process only unlinks `session.json` and `session.pid` entries that still record its own PID.
-- Detached `rotulus scroll` finishes any live global session with `SIGUSR1` and exits `0`; when idle, it forks and waits for the child to claim the session before exiting `0`.
+- Stale records naming dead, zombie, or reused PIDs are removed automatically. On exit, a process only unlinks `session.json` and `session.pid` entries that still record its own PID and start time.
+- Detached `rotulus scroll` finishes any live global session with `SIGUSR1` and exits `0`; when idle, it forks, redirects the detached child's `stdin`, `stdout`, and `stderr` to `/dev/null`, and waits for the child to claim the session before exiting `0`.
 
 ## Foreground Signal Protocol (`scroll --foreground`)
 
@@ -61,7 +64,7 @@ When invoked with `scroll --foreground`:
 - If `--ready-file FILE` is supplied, any pre-existing file at `FILE` is unlinked after session claim succeeds, created atomically immediately after the initial unscrolled frame is captured, and removed on process exit.
 - Signal handlers remain active until all outputs finish writing:
   - `SIGUSR1` finishes capture cleanly, writes optional strips, the archive image, and optional result JSON, and exits `0` (or `4` if a late capture error occurred). Repeated `SIGUSR1` signals while finishing are idempotent.
-  - `SIGTERM` or `SIGINT` cancels capture cleanly, removes any partial strip, archive, or result files, and exits `130`.
+  - `SIGTERM` or `SIGINT` cancels capture cleanly (aborting in-progress PNG/JPEG XL writes before replacing any target path), removes any partial strips and auto-reserved output files while preserving untouched pre-existing explicit `-o` and `--result-json` files, and exits `130`.
 
 ## Strip Output (`--strips-dir DIR`)
 
@@ -158,7 +161,11 @@ Notes:
 - `path` and strip `path` values preserve the path form passed by the caller (relative paths remain relative; `path` is `null` when writing to `-` / stdout).
 - `unseen` is `true` when the finished picture contains transparent unseen areas and `false` otherwise.
 - `parts` lists each continuous captured piece in order with its position (`x`, `y`), size (`width`, `height`), and `averaged` flag (`true` when approximate matching averaged sightings in that part).
-- `capture` is included on `scroll` results and omitted on `shot` results. Existing counter names retain their meanings alongside the engine counters (`frames`, `same`, `exact`, `approximate`, `lost`, `fixed_cells`, `memory_bytes`, `spilled_bytes`).
+- `capture` is included on `scroll` results and omitted on `shot` results. `sticky_top` and `sticky_bottom` are kept as compatibility zeroes superseded by `fixed_cells`. Existing counter names retain their meanings alongside the engine counters (`frames`, `same`, `exact`, `approximate`, `lost`, `fixed_cells`, `memory_bytes`, `spilled_bytes`).
 - `gaps` is always present (`[]` when no content was lost). `strips` is always present (`[]` when `--strips-dir` was not requested).
-- `error` is present only when a late capture error ended the run early (exit status `4`), as `{"code": "<status>", "message": "<reason>"}`.
+- `error` is present only when a late capture error ended the run early (exit status `4`), as `{"code": "<status>", "message": "<reason>"}` (status codes include `no-space`, `io-error`, `no-memory`, `overflow`, `wayland-error`, `unsupported`).
 - `--result-json FILE` writes this object atomically via temporary file and `rename(2)` as the final completion step after both strips and the archive image finish.
+
+## Static Library (`librotulus.a` / `rotulus.pc`)
+
+`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `libjxl`, `libjxl_threads`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not pull in `wayland-client`.

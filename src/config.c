@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 rot_config rot_config_default(void) {
     return (rot_config){
@@ -102,12 +103,52 @@ static bool parse_bool_val(const char *v, bool *out) {
     return false;
 }
 
-static void unquote_in_place(char *s) {
+static bool unquote_value(char *s) {
     size_t len = strlen(s);
-    if (len >= 2U && ((s[0] == '"' && s[len - 1U] == '"') || (s[0] == '\'' && s[len - 1U] == '\''))) {
+    if (len == 0U || (s[0] != '"' && s[0] != '\'')) {
+        return true;
+    }
+    char q = s[0];
+    if (len < 2U || s[len - 1U] != q) {
+        return false;
+    }
+    if (q == '\'') {
+        for (size_t i = 1U; i + 1U < len; ++i) {
+            if (s[i] == '\'') {
+                return false;
+            }
+        }
         memmove(s, s + 1, len - 2U);
         s[len - 2U] = '\0';
+        return true;
     }
+    size_t w = 0U;
+    for (size_t i = 1U; i + 1U < len; ++i) {
+        char c = s[i];
+        if (c == '"') {
+            return false;
+        }
+        if (c == '\\') {
+            i += 1U;
+            if (i + 1U >= len) {
+                return false;
+            }
+            if (s[i] == '"' || s[i] == '\\') {
+                c = s[i];
+            } else if (s[i] == 'n') {
+                c = '\n';
+            } else if (s[i] == 't') {
+                c = '\t';
+            } else if (s[i] == 'r') {
+                c = '\r';
+            } else {
+                return false;
+            }
+        }
+        s[w++] = c;
+    }
+    s[w] = '\0';
+    return true;
 }
 
 static void set_err(char *err_buf, size_t err_cap, const char *prefix, const char *arg) {
@@ -171,7 +212,11 @@ static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, 
 
 static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
     if (strcmp(key, "directory") == 0) {
-        snprintf(cfg->output_dir, sizeof cfg->output_dir, "%s", val);
+        int n = snprintf(cfg->output_dir, sizeof cfg->output_dir, "%s", val);
+        if (n < 0 || (size_t)n >= sizeof cfg->output_dir) {
+            set_err(err_buf, err_cap, "output.directory too long", val);
+            return false;
+        }
         return true;
     }
     if (strcmp(key, "format") == 0) {
@@ -219,7 +264,10 @@ static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, c
 }
 
 static bool apply_kv(rot_config *cfg, const char *section, const char *key, char *val, char *err_buf, size_t err_cap) {
-    unquote_in_place(val);
+    if (!unquote_value(val)) {
+        set_err(err_buf, err_cap, "malformed quoted value", key);
+        return false;
+    }
     if (strcmp(section, "capture") == 0) {
         return apply_capture_kv(cfg, key, val, err_buf, err_cap);
     }
@@ -235,9 +283,18 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
 
 static void strip_comment(char *line) {
     char quote = '\0';
+    bool escape = false;
     for (char *p = line; *p != '\0'; ++p) {
-        if (quote != '\0') {
-            if (*p == quote) {
+        if (quote == '"') {
+            if (escape) {
+                escape = false;
+            } else if (*p == '\\') {
+                escape = true;
+            } else if (*p == '"') {
+                quote = '\0';
+            }
+        } else if (quote == '\'') {
+            if (*p == '\'') {
                 quote = '\0';
             }
         } else if (*p == '"' || *p == '\'') {
@@ -249,39 +306,83 @@ static void strip_comment(char *line) {
     }
 }
 
+static bool resolve_config_path(const char *path_override, char *path, size_t cap, bool *out_explicit) {
+    if (path_override != NULL && path_override[0] != '\0') {
+        int n = snprintf(path, cap, "%s", path_override);
+        *out_explicit = true;
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *env_cfg = getenv("ROTULUS_CONFIG");
+    if (env_cfg != NULL && env_cfg[0] != '\0') {
+        int n = snprintf(path, cap, "%s", env_cfg);
+        *out_explicit = true;
+        return n > 0 && (size_t)n < cap;
+    }
+    *out_explicit = false;
+    rot_default_config_path(path, cap);
+    return path[0] != '\0';
+}
+
 rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap) {
     if (out == NULL) {
         return ROT_ERR_INVALID_ARG;
     }
     rot_config cfg = rot_config_default();
     char path[4096];
-    if (path_override != NULL && path_override[0] != '\0') {
-        snprintf(path, sizeof path, "%s", path_override);
-    } else {
-        rot_default_config_path(path, sizeof path);
+    bool explicit_path = false;
+    if (!resolve_config_path(path_override, path, sizeof path, &explicit_path)) {
+        set_err(err_buf, err_cap, "invalid config path", path_override != NULL ? path_override : "");
+        return ROT_ERR_INVALID_ARG;
     }
     FILE *fp = fopen(path, "r");
     if (fp == NULL) {
-        if (errno == ENOENT) {
+        if (errno == ENOENT && !explicit_path) {
             *out = cfg;
             return ROT_OK;
         }
         set_err(err_buf, err_cap, "could not open", path);
         return ROT_ERR_IO;
     }
+    struct stat st = {0};
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(fp);
+        set_err(err_buf, err_cap, "config path is not a regular file", path);
+        return ROT_ERR_IO;
+    }
 
     char section[64] = "";
     char line[1024];
+    bool first_line = true;
     while (fgets(line, (int)sizeof line, fp) != NULL) {
-        strip_comment(line);
-        char *trimmed = trim_ws(line);
+        size_t raw_len = strlen(line);
+        if (raw_len == sizeof line - 1U && line[raw_len - 1U] != '\n') {
+            int next = fgetc(fp);
+            if (next != EOF) {
+                fclose(fp);
+                set_err(err_buf, err_cap, "config line too long", path);
+                return ROT_ERR_INVALID_ARG;
+            }
+        }
+        char *cursor = line;
+        if (first_line && raw_len >= 3U && (unsigned char)cursor[0] == 0xEFU && (unsigned char)cursor[1] == 0xBBU &&
+            (unsigned char)cursor[2] == 0xBFU) {
+            cursor += 3;
+        }
+        first_line = false;
+        strip_comment(cursor);
+        char *trimmed = trim_ws(cursor);
         if (trimmed[0] == '\0') {
             continue;
         }
         size_t len = strlen(trimmed);
         if (trimmed[0] == '[' && trimmed[len - 1U] == ']') {
             trimmed[len - 1U] = '\0';
-            snprintf(section, sizeof section, "%s", trim_ws(trimmed + 1));
+            int sn = snprintf(section, sizeof section, "%s", trim_ws(trimmed + 1));
+            if (sn <= 0 || (size_t)sn >= sizeof section) {
+                fclose(fp);
+                set_err(err_buf, err_cap, "configuration section too long", trimmed + 1);
+                return ROT_ERR_INVALID_ARG;
+            }
             continue;
         }
         char *eq = strchr(trimmed, '=');
@@ -297,6 +398,11 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
             fclose(fp);
             return ROT_ERR_INVALID_ARG;
         }
+    }
+    if (ferror(fp) != 0) {
+        fclose(fp);
+        set_err(err_buf, err_cap, "failed reading", path);
+        return ROT_ERR_IO;
     }
     fclose(fp);
     *out = cfg;

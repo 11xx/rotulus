@@ -2,9 +2,11 @@
 
 #include "cli_opts.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +16,86 @@
 #include <unistd.h>
 
 #include "cli_signals.h"
+
+enum {
+    CMD_SHOT = 1U << 0,
+    CMD_SCROLL = 1U << 1,
+    CMD_FINISH = 1U << 2,
+    CMD_CANCEL = 1U << 3,
+    CMD_STATUS = 1U << 4,
+    CMD_UNMARK = 1U << 5,
+    CMD_DOCTOR = 1U << 6,
+};
+
+#define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
+#define CMD_ALL (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR)
+
+typedef enum opt_id {
+    OPT_CONFIG = 0,
+    OPT_GEOMETRY,
+    OPT_OUTPUT,
+    OPT_FORMAT,
+    OPT_STRIPS_DIR,
+    OPT_STRIP_MAX_HEIGHT,
+    OPT_RESULT_JSON,
+    OPT_READY_FILE,
+    OPT_DURATION,
+    OPT_FPS,
+    OPT_OVERLAY_COLOR,
+    OPT_OVERLAY_WIDTH,
+    OPT_LEGACY_VAL,
+    OPT_FOREGROUND,
+    OPT_NO_SESSION,
+    OPT_JSON,
+    OPT_NOTIFY,
+    OPT_NO_NOTIFY,
+    OPT_OVERLAY,
+    OPT_NO_OVERLAY,
+    OPT_MARKS,
+    OPT_NO_MARKS,
+    OPT_LEGACY_BOOL,
+} opt_id;
+
+typedef struct opt_spec {
+    const char *name;
+    opt_id id;
+    bool takes_value;
+    uint32_t cmds;
+} opt_spec;
+
+static const opt_spec OPT_TABLE[] = {
+    {.name = "--config", .id = OPT_CONFIG, .takes_value = true, .cmds = CMD_ALL},
+    {.name = "--geometry", .id = OPT_GEOMETRY, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "-o", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
+    {.name = "--output", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
+    {.name = "--format", .id = OPT_FORMAT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
+    {.name = "--strips-dir", .id = OPT_STRIPS_DIR, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--strip-max-height", .id = OPT_STRIP_MAX_HEIGHT, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--result-json", .id = OPT_RESULT_JSON, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--ready-file", .id = OPT_READY_FILE, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--duration", .id = OPT_DURATION, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--fps", .id = OPT_FPS, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--overlay-color", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--overlay-colour", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--overlay-width", .id = OPT_OVERLAY_WIDTH, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--copy", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--storage", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--memory-limit-mib", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--polarity", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--confidence", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--min-shift", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--foreground", .id = OPT_FOREGROUND, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--no-session", .id = OPT_NO_SESSION, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE},
+    {.name = "--notify", .id = OPT_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE},
+    {.name = "--no-notify", .id = OPT_NO_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE},
+    {.name = "--overlay", .id = OPT_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--no-overlay", .id = OPT_NO_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--marks", .id = OPT_MARKS, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--no-marks", .id = OPT_NO_MARKS, .takes_value = false, .cmds = CMD_SCROLL},
+    {.name = "--mask-cursor", .id = OPT_LEGACY_BOOL, .takes_value = false, .cmds = CMD_CAPTURE},
+    {.name = "--no-mask-cursor", .id = OPT_LEGACY_BOOL, .takes_value = false, .cmds = CMD_CAPTURE},
+};
 
 void rot_cli_print_usage(void) {
     puts("usage: rotulus <shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
@@ -37,16 +119,75 @@ void rot_cli_print_usage(void) {
          "  --json                       print rotulus/capture-1 JSON to stdout");
 }
 
+static bool parse_i32_prefix(const char **p, int32_t *out) {
+    const char *s = *p;
+    if (*s == '+' || *s == '-') {
+        if (!isdigit((unsigned char)s[1])) {
+            return false;
+        }
+    } else if (!isdigit((unsigned char)*s)) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || v < (long)INT32_MIN || v > (long)INT32_MAX) {
+        return false;
+    }
+    *out = (int32_t)v;
+    *p = end;
+    return true;
+}
+
+static bool parse_u32_pos_prefix(const char **p, uint32_t *out) {
+    const char *s = *p;
+    if (!isdigit((unsigned char)*s)) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || v == 0UL || v > (unsigned long)UINT32_MAX) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    *p = end;
+    return true;
+}
+
 bool rot_cli_parse_geometry(const char *s, rot_rect *out) {
     if (s == NULL || out == NULL) {
         return false;
+    }
+    const char *p = s;
+    while (*p == ' ' || *p == '\t') {
+        p += 1;
     }
     int32_t x = 0;
     int32_t y = 0;
     uint32_t w = 0U;
     uint32_t h = 0U;
-    char trail = '\0';
-    if (sscanf(s, "%d,%d %ux%u %c", &x, &y, &w, &h, &trail) != 4 || w == 0U || h == 0U) {
+    if (!parse_i32_prefix(&p, &x) || *p != ',') {
+        return false;
+    }
+    p += 1;
+    if (!parse_i32_prefix(&p, &y) || (*p != ' ' && *p != '\t')) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p += 1;
+    }
+    if (!parse_u32_pos_prefix(&p, &w) || *p != 'x') {
+        return false;
+    }
+    p += 1;
+    if (!parse_u32_pos_prefix(&p, &h)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p += 1;
+    }
+    if (*p != '\0') {
         return false;
     }
     *out = (rot_rect){.x = x, .y = y, .width = w, .height = h};
@@ -87,108 +228,146 @@ static bool parse_double_strict(const char *s, double *out) {
 }
 
 static bool parse_u32_min(const char *s, uint32_t min_val, uint32_t *out) {
-    if (s == NULL || s[0] == '\0') {
+    if (s == NULL || !isdigit((unsigned char)s[0])) {
         return false;
     }
     errno = 0;
     char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < (long)min_val || v > (long)UINT32_MAX) {
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < (unsigned long)min_val || v > (unsigned long)UINT32_MAX) {
         return false;
     }
     *out = (uint32_t)v;
     return true;
 }
 
-static bool is_legacy_value_flag(const char *a) {
-    return strcmp(a, "--copy") == 0 || strcmp(a, "--storage") == 0 || strcmp(a, "--memory-limit-mib") == 0 ||
-           strcmp(a, "--polarity") == 0 || strcmp(a, "--confidence") == 0 || strcmp(a, "--min-shift") == 0;
+static uint32_t command_bit(const char *cmd) {
+    if (strcmp(cmd, "shot") == 0) {
+        return CMD_SHOT;
+    }
+    if (strcmp(cmd, "scroll") == 0) {
+        return CMD_SCROLL;
+    }
+    if (strcmp(cmd, "finish") == 0) {
+        return CMD_FINISH;
+    }
+    if (strcmp(cmd, "cancel") == 0) {
+        return CMD_CANCEL;
+    }
+    if (strcmp(cmd, "status") == 0) {
+        return CMD_STATUS;
+    }
+    if (strcmp(cmd, "unmark") == 0) {
+        return CMD_UNMARK;
+    }
+    if (strcmp(cmd, "doctor") == 0) {
+        return CMD_DOCTOR;
+    }
+    return 0U;
 }
 
-static int parse_value_option(const char *a, const char *val, rot_cli_opts *opts) {
-    if (strcmp(a, "--config") == 0) {
+static const opt_spec *find_opt_spec(const char *arg) {
+    for (size_t i = 0U; i < sizeof OPT_TABLE / sizeof *OPT_TABLE; ++i) {
+        if (strcmp(arg, OPT_TABLE[i].name) == 0) {
+            return &OPT_TABLE[i];
+        }
+    }
+    return NULL;
+}
+
+static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opts) {
+    switch (spec->id) {
+    case OPT_CONFIG:
         opts->config_path = val;
-    } else if (strcmp(a, "--geometry") == 0) {
+        return 0;
+    case OPT_GEOMETRY:
         opts->geometry = val;
-    } else if (strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) {
+        return 0;
+    case OPT_OUTPUT:
         opts->output = val;
-    } else if (strcmp(a, "--format") == 0) {
+        return 0;
+    case OPT_FORMAT: {
         rot_image_format check = ROT_FMT_AUTO;
         if (!rot_cli_parse_format(val, &check)) {
             fprintf(stderr, "rotulus: invalid --format: %s (expected auto, png, or jxl)\n", val);
             return 2;
         }
         opts->format_str = val;
-    } else if (strcmp(a, "--strips-dir") == 0) {
+        return 0;
+    }
+    case OPT_STRIPS_DIR:
         opts->strips_dir = val;
-    } else if (strcmp(a, "--strip-max-height") == 0) {
+        return 0;
+    case OPT_STRIP_MAX_HEIGHT:
         if (!parse_u32_min(val, 64U, &opts->strip_max_height)) {
             fprintf(stderr, "rotulus: --strip-max-height must be at least 64 pixels\n");
             return 2;
         }
-    } else if (strcmp(a, "--result-json") == 0) {
+        return 0;
+    case OPT_RESULT_JSON:
         opts->result_json = val;
-    } else if (strcmp(a, "--ready-file") == 0) {
+        return 0;
+    case OPT_READY_FILE:
         opts->ready_file = val;
-    } else if (strcmp(a, "--duration") == 0) {
+        return 0;
+    case OPT_DURATION:
         if (!parse_double_strict(val, &opts->duration) || opts->duration <= 0.0) {
             fprintf(stderr, "rotulus: invalid --duration: %s\n", val);
             return 2;
         }
         opts->has_duration = true;
-    } else if (strcmp(a, "--fps") == 0) {
+        return 0;
+    case OPT_FPS:
         if (!parse_double_strict(val, &opts->fps) || opts->fps < 0.0) {
             fprintf(stderr, "rotulus: invalid --fps: %s\n", val);
             return 2;
         }
         opts->fps_set = true;
-    } else if (strcmp(a, "--overlay-color") == 0 || strcmp(a, "--overlay-colour") == 0) {
+        return 0;
+    case OPT_OVERLAY_COLOR:
         opts->overlay_color_str = val;
-    } else if (strcmp(a, "--overlay-width") == 0) {
+        return 0;
+    case OPT_OVERLAY_WIDTH:
         opts->overlay_width_str = val;
-    }
-    return 0;
-}
-
-static bool option_takes_value(const char *a) {
-    return strcmp(a, "--config") == 0 || strcmp(a, "--geometry") == 0 || strcmp(a, "-o") == 0 ||
-           strcmp(a, "--output") == 0 || strcmp(a, "--format") == 0 || strcmp(a, "--strips-dir") == 0 ||
-           strcmp(a, "--strip-max-height") == 0 || strcmp(a, "--result-json") == 0 || strcmp(a, "--ready-file") == 0 ||
-           strcmp(a, "--duration") == 0 || strcmp(a, "--fps") == 0 || strcmp(a, "--overlay-color") == 0 ||
-           strcmp(a, "--overlay-colour") == 0 || strcmp(a, "--overlay-width") == 0 || is_legacy_value_flag(a);
-}
-
-static bool parse_bool_option(const char *a, rot_cli_opts *opts) {
-    if (strcmp(a, "--foreground") == 0) {
+        return 0;
+    case OPT_FOREGROUND:
         opts->foreground = true;
-    } else if (strcmp(a, "--no-session") == 0) {
+        return 0;
+    case OPT_NO_SESSION:
         opts->no_session = true;
-    } else if (strcmp(a, "--json") == 0) {
+        return 0;
+    case OPT_JSON:
         opts->print_json = true;
-    } else if (strcmp(a, "--notify") == 0) {
+        return 0;
+    case OPT_NOTIFY:
         opts->notify_set = true;
         opts->notify = true;
-    } else if (strcmp(a, "--no-notify") == 0) {
+        return 0;
+    case OPT_NO_NOTIFY:
         opts->notify_set = true;
         opts->notify = false;
-    } else if (strcmp(a, "--overlay") == 0) {
+        return 0;
+    case OPT_OVERLAY:
         opts->overlay_set = true;
         opts->overlay = true;
-    } else if (strcmp(a, "--no-overlay") == 0) {
+        return 0;
+    case OPT_NO_OVERLAY:
         opts->overlay_set = true;
         opts->overlay = false;
-    } else if (strcmp(a, "--marks") == 0) {
+        return 0;
+    case OPT_MARKS:
         opts->marks_set = true;
         opts->marks = true;
-    } else if (strcmp(a, "--no-marks") == 0) {
+        return 0;
+    case OPT_NO_MARKS:
         opts->marks_set = true;
         opts->marks = false;
-    } else if (strcmp(a, "--mask-cursor") == 0 || strcmp(a, "--no-mask-cursor") == 0) {
-        return true;
-    } else {
-        return false;
+        return 0;
+    case OPT_LEGACY_VAL:
+    case OPT_LEGACY_BOOL:
+        return 0;
     }
-    return true;
+    return 2;
 }
 
 int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
@@ -207,33 +386,52 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
         return 0;
     }
     opts.cmd = argv[1];
+    uint32_t cmd_bit = command_bit(opts.cmd);
+    if (cmd_bit == 0U) {
+        fprintf(stderr, "rotulus: unknown subcommand %s\n", opts.cmd);
+        return 2;
+    }
 
+    bool end_of_opts = false;
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
-        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+        if (!end_of_opts && strcmp(a, "--") == 0) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts && (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0)) {
             opts.help = true;
             *out = opts;
             return 0;
         }
-        if (option_takes_value(a)) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "rotulus: %s requires an argument\n", a);
+        if (!end_of_opts && a[0] == '-' && a[1] != '\0') {
+            const opt_spec *spec = find_opt_spec(a);
+            if (spec == NULL) {
+                fprintf(stderr, "rotulus: unknown argument: %s\n", a);
                 return 2;
             }
-            const char *val = argv[++i];
-            if (!is_legacy_value_flag(a) && parse_value_option(a, val, &opts) != 0) {
+            if ((spec->cmds & cmd_bit) == 0U) {
+                fprintf(stderr, "rotulus: %s is not valid for %s\n", a, opts.cmd);
+                return 2;
+            }
+            const char *val = NULL;
+            if (spec->takes_value) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "rotulus: %s requires an argument\n", a);
+                    return 2;
+                }
+                val = argv[++i];
+            }
+            if (apply_option(spec, val, &opts) != 0) {
                 return 2;
             }
             continue;
         }
-        if (parse_bool_option(a, &opts)) {
-            continue;
-        }
-        if (a[0] != '-' && opts.positional == NULL) {
+        if (opts.positional == NULL) {
             opts.positional = a;
             continue;
         }
-        fprintf(stderr, "rotulus: unknown argument: %s\n", a);
+        fprintf(stderr, "rotulus: unexpected argument: %s\n", a);
         return 2;
     }
 
@@ -249,55 +447,87 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
     return 0;
 }
 
-bool rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out) {
+static bool read_slurp_pipe(int fd, char *buf, size_t cap, size_t *out_total, bool *out_interrupted,
+                            bool *out_overflow) {
+    size_t total = 0U;
+    int sig_fd = rot_sig_fd();
+    for (;;) {
+        if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
+            *out_interrupted = true;
+            return false;
+        }
+        if (total + 1U >= cap) {
+            *out_overflow = true;
+            return false;
+        }
+        struct pollfd pfds[2] = {0};
+        nfds_t nfds = 0U;
+        pfds[nfds++] = (struct pollfd){.fd = fd, .events = POLLIN};
+        nfds_t sig_idx = (nfds_t)-1;
+        if (sig_fd >= 0) {
+            sig_idx = nfds;
+            pfds[nfds++] = (struct pollfd){.fd = sig_fd, .events = POLLIN};
+        }
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (sig_idx != (nfds_t)-1 && (pfds[sig_idx].revents & POLLIN) != 0) {
+            rot_sig_drain();
+            if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
+                *out_interrupted = true;
+                return false;
+            }
+        }
+        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            ssize_t n = read(fd, buf + total, cap - 1U - total);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            if (n == 0) {
+                *out_total = total;
+                return true;
+            }
+            total += (size_t)n;
+        }
+    }
+}
+
+rot_slurp_status rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out) {
     if (buf == NULL || cap < 2U || out == NULL) {
-        return false;
+        return ROT_SLURP_ERROR;
     }
     int pipe_fds[2] = {-1, -1};
     if (pipe(pipe_fds) != 0) {
-        return false;
+        return ROT_SLURP_ERROR;
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(pipe_fds[0]);
         close(pipe_fds[1]);
-        return false;
+        return ROT_SLURP_ERROR;
     }
     if (pid == 0) {
         close(pipe_fds[0]);
         if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) {
-            _exit(127);
+            _exit(126);
         }
         close(pipe_fds[1]);
         execlp("slurp", "slurp", "-f", "%x,%y %wx%h", (char *)NULL);
-        _exit(127);
+        _exit(errno == ENOENT ? 127 : 126);
     }
     close(pipe_fds[1]);
 
     size_t total = 0U;
-    bool overflow = false;
     bool interrupted = false;
-    for (;;) {
-        if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
-            interrupted = true;
-            break;
-        }
-        if (total + 1U >= cap) {
-            overflow = true;
-            break;
-        }
-        ssize_t n = read(pipe_fds[0], buf + total, cap - 1U - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        total += (size_t)n;
-    }
+    bool overflow = false;
+    bool read_ok = read_slurp_pipe(pipe_fds[0], buf, cap, &total, &interrupted, &overflow);
     close(pipe_fds[0]);
     if (interrupted || overflow) {
         (void)kill(pid, SIGTERM);
@@ -305,15 +535,36 @@ bool rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
-    if (interrupted || overflow || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (interrupted) {
         buf[0] = '\0';
-        return false;
+        return ROT_SLURP_CANCELLED;
+    }
+    if (overflow || !read_ok) {
+        buf[0] = '\0';
+        return ROT_SLURP_ERROR;
+    }
+    if (!WIFEXITED(status)) {
+        buf[0] = '\0';
+        return ROT_SLURP_CANCELLED;
+    }
+    int code = WEXITSTATUS(status);
+    if (code == 127) {
+        buf[0] = '\0';
+        return ROT_SLURP_NOT_FOUND;
+    }
+    if (code == 126) {
+        buf[0] = '\0';
+        return ROT_SLURP_ERROR;
+    }
+    if (code != 0) {
+        buf[0] = '\0';
+        return ROT_SLURP_CANCELLED;
     }
     buf[total] = '\0';
     while (total > 0U && (buf[total - 1U] == '\n' || buf[total - 1U] == '\r')) {
         buf[--total] = '\0';
     }
-    return rot_cli_parse_geometry(buf, out);
+    return rot_cli_parse_geometry(buf, out) ? ROT_SLURP_OK : ROT_SLURP_ERROR;
 }
 
 bool rot_cli_mkdir_p(const char *dir) {
@@ -364,7 +615,7 @@ bool rot_cli_resolve_cache_dir(char *buf, size_t cap) {
     }
     const char *xdg = getenv("XDG_CACHE_HOME");
     int n = 0;
-    if (xdg != NULL && xdg[0] != '\0') {
+    if (xdg != NULL && xdg[0] == '/') {
         n = snprintf(buf, cap, "%s/rotulus", xdg);
     } else {
         const char *home = getenv("HOME");

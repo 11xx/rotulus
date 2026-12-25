@@ -135,7 +135,10 @@ static void emit_strips_array(FILE *fp, const rot_strip *strips, const char *str
     fputc('[', fp);
     for (size_t i = 0U; i < count; ++i) {
         char spath[4096];
-        snprintf(spath, sizeof spath, "%s/strip-%04u.png", strips_dir, strips[i].index);
+        int n = snprintf(spath, sizeof spath, "%s/strip-%04u.png", strips_dir, strips[i].index);
+        if (n <= 0 || (size_t)n >= sizeof spath) {
+            spath[0] = '\0';
+        }
         fprintf(fp, "%s{\"index\": %u, \"path\": ", i > 0U ? ", " : "", strips[i].index);
         write_json_escaped(fp, spath);
         fprintf(fp, ", \"y_start\": %u, \"y_end\": %u, \"height\": %u, \"cut_kind\": \"%s\"}", strips[i].y_start,
@@ -245,21 +248,30 @@ rot_row_source rot_cli_frame_row_source(const rot_frame *frame) {
     };
 }
 
+static bool picture_write_cancelled(void *ctx) {
+    (void)ctx;
+    return rot_sig_cancel_requested();
+}
+
 static void cleanup_partial(const char *out_path, bool unlink_out, const char *strips_dir, size_t strip_count,
-                            const char *res_json) {
+                            const char *res_json, bool unlink_res_json) {
     if (unlink_out && out_path != NULL && strcmp(out_path, "-") != 0) {
         (void)unlink(out_path);
     }
     if (strips_dir != NULL) {
         char spath[4096];
-        snprintf(spath, sizeof spath, "%s/strips.json", strips_dir);
-        (void)unlink(spath);
-        for (size_t i = 1U; i <= strip_count + 4U; ++i) {
-            snprintf(spath, sizeof spath, "%s/strip-%04zu.png", strips_dir, i);
+        int n = snprintf(spath, sizeof spath, "%s/strips.json", strips_dir);
+        if (n > 0 && (size_t)n < sizeof spath) {
             (void)unlink(spath);
         }
+        for (size_t i = 1U; i <= strip_count; ++i) {
+            n = snprintf(spath, sizeof spath, "%s/strip-%04zu.png", strips_dir, i);
+            if (n > 0 && (size_t)n < sizeof spath) {
+                (void)unlink(spath);
+            }
+        }
     }
-    if (res_json != NULL) {
+    if (unlink_res_json && res_json != NULL) {
         (void)unlink(res_json);
     }
 }
@@ -274,8 +286,15 @@ static bool write_json_file_atomic(const char *path, void (*emit)(FILE *, const 
     if (n <= 0 || (size_t)n >= sizeof tmp) {
         return false;
     }
-    FILE *fp = fopen(tmp, "w");
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    FILE *fp = fdopen(fd, "w");
     if (fp == NULL) {
+        close(fd);
+        (void)unlink(tmp);
         return false;
     }
     emit(fp, res);
@@ -335,6 +354,17 @@ static rot_status write_strips_stage(const rot_cli_opts *opts, const rot_row_sou
     return ROT_OK;
 }
 
+static bool emit_commit_stdout(const rot_cli_opts *opts, const rot_cli_result *res, const char *out_path) {
+    if (opts->print_json) {
+        rot_cli_emit_json(stdout, res);
+    } else if (strcmp(out_path, "-") != 0) {
+        if (puts(out_path) == EOF) {
+            return false;
+        }
+    }
+    return fflush(stdout) == 0 && ferror(stdout) == 0;
+}
+
 int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, const rot_row_source *source,
                            rot_cli_result *res, rot_image_format requested_fmt, const char *default_kind) {
     if (rot_sig_cancel_requested()) {
@@ -371,56 +401,54 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     if (opts->strips_dir != NULL) {
         st = write_strips_stage(opts, source, res, &strips, &strip_count);
         if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
-            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, opts->result_json);
-            free(strips);
+            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+            rot_strips_free(strips);
             return 130;
         }
         if (st != ROT_OK) {
-            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL);
+            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
             fprintf(stderr, "rotulus: failed writing strips (%s)\n", rot_status_name(st));
-            free(strips);
+            rot_strips_free(strips);
             return 2;
         }
     }
 
     if (strcmp(out_path, "-") != 0 && !reserved && !rot_cli_ensure_parent_dir(out_path)) {
+        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
         fprintf(stderr, "rotulus: could not create parent directory for %s\n", out_path);
-        free(strips);
+        rot_strips_free(strips);
         return 2;
     }
-    st = rot_picture_write(out_path, fmt, source);
-    if (st != ROT_OK) {
-        if (reserved) {
-            (void)unlink(out_path);
-        }
-        fprintf(stderr, "rotulus: failed to write output image %s (%s)\n", out_path, rot_status_name(st));
-        free(strips);
-        return 2;
-    }
-    if (rot_sig_cancel_requested()) {
-        cleanup_partial(out_path, true, opts->strips_dir, strip_count, opts->result_json);
-        free(strips);
+    st = rot_picture_write_cancel(out_path, fmt, source, picture_write_cancelled, NULL);
+    if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
+        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+        rot_strips_free(strips);
         return 130;
+    }
+    if (st != ROT_OK) {
+        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+        fprintf(stderr, "rotulus: failed to write output image %s (%s)\n", out_path, rot_status_name(st));
+        rot_strips_free(strips);
+        return 2;
     }
 
     if (opts->result_json != NULL) {
         if (!write_json_file_atomic(opts->result_json, rot_cli_emit_json, res)) {
-            if (rot_sig_cancel_requested()) {
-                cleanup_partial(out_path, true, opts->strips_dir, strip_count, opts->result_json);
-                free(strips);
-                return 130;
+            bool cancelled = rot_sig_cancel_requested();
+            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+            if (!cancelled) {
+                fprintf(stderr, "rotulus: failed to write result JSON %s\n", opts->result_json);
             }
-            fprintf(stderr, "rotulus: failed to write result JSON %s\n", opts->result_json);
-            free(strips);
-            return 2;
+            rot_strips_free(strips);
+            return cancelled ? 130 : 2;
         }
     }
 
-    if (opts->print_json) {
-        rot_cli_emit_json(stdout, res);
-    } else if (strcmp(out_path, "-") != 0) {
-        puts(out_path);
+    bool stdout_ok = emit_commit_stdout(opts, res, out_path);
+    rot_strips_free(strips);
+    if (!stdout_ok) {
+        fprintf(stderr, "rotulus: failed writing standard output\n");
+        return 2;
     }
-    free(strips);
     return (res->error_status != ROT_OK) ? 4 : 0;
 }

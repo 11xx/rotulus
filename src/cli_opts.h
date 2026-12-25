@@ -4,6 +4,13 @@
 #include "config.h"
 #include "rotulus/rotulus.h"
 
+typedef enum rot_slurp_status {
+    ROT_SLURP_OK = 0,
+    ROT_SLURP_CANCELLED,
+    ROT_SLURP_NOT_FOUND,
+    ROT_SLURP_ERROR,
+} rot_slurp_status;
+
 typedef struct rot_cli_opts {
     const char *cmd;
     const char *positional;
@@ -37,7 +44,7 @@ void rot_cli_print_usage(void);
 int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out);
 bool rot_cli_parse_geometry(const char *s, rot_rect *out);
 bool rot_cli_parse_format(const char *s, rot_image_format *out);
-bool rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out);
+rot_slurp_status rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out);
 bool rot_cli_mkdir_p(const char *dir);
 bool rot_cli_ensure_parent_dir(const char *path);
 bool rot_cli_resolve_cache_dir(char *buf, size_t cap);

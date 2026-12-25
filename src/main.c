@@ -1,11 +1,11 @@
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "cli_capture.h"
 #include "cli_opts.h"
 #include "cli_unmark.h"
 #include "config.h"
-
-#include <signal.h>
-#include <stdio.h>
-#include <string.h>
 
 static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out) {
     char err_buf[256] = "";
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(opts.cmd, "doctor") == 0) {
-        return rot_cmd_doctor(&cfg);
+        return rot_cmd_doctor(&opts, &cfg);
     }
     if (strcmp(opts.cmd, "shot") == 0) {
         return rot_cmd_shot(&opts, &cfg);

@@ -231,16 +231,20 @@ static void color_desc_ready(void *data, struct wp_image_description_v1 *desc, u
     color_desc_handle_ready(data, desc);
 }
 
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
 static void color_desc_ready2(void *data, struct wp_image_description_v1 *desc, uint32_t id_hi, uint32_t id_lo) {
     (void)id_hi;
     (void)id_lo;
     color_desc_handle_ready(data, desc);
 }
+#endif
 
 static const struct wp_image_description_v1_listener color_desc_listener = {
     .failed = color_desc_failed,
     .ready = color_desc_ready,
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
     .ready2 = color_desc_ready2,
+#endif
 };
 
 static void query_output_color(rot_wl_output *info) {
@@ -534,7 +538,11 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
         if (cap->color_mgr != NULL) {
             wp_color_manager_v1_destroy(cap->color_mgr);
         }
-        uint32_t v = version < 3U ? version : 3U;
+        uint32_t max_v = (uint32_t)wp_color_manager_v1_interface.version;
+        if (max_v > 3U) {
+            max_v = 3U;
+        }
+        uint32_t v = version < max_v ? version : max_v;
         cap->color_mgr = wl_registry_bind(reg, name, &wp_color_manager_v1_interface, v);
         cap->color_mgr_name = cap->color_mgr != NULL ? name : 0U;
         if (cap->color_mgr != NULL) {

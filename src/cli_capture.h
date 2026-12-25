@@ -5,7 +5,7 @@
 #include "config.h"
 #include "session.h"
 
-int rot_cmd_doctor(const rot_config *cfg);
+int rot_cmd_doctor(const rot_cli_opts *opts, const rot_config *cfg);
 int rot_cmd_status(void);
 int rot_cmd_signal(int sig);
 int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg);

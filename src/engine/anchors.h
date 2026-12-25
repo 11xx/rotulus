@@ -32,7 +32,7 @@ typedef struct rot_anchor_index rot_anchor_index;
 
 /* Replaces the list's contents. Pixels under a nonzero mask byte (NULL for none) never belong to an anchor. */
 rot_status rot_anchors_find(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out);
-/* Same as rot_anchors_find, keeping only anchors passing level_mask before patch hashing. */
+/* Same as rot_anchors_find, filtering by level_mask right after hash_patch before patch_is_masked/patch_is_useful. */
 rot_status rot_anchors_find_level(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
                                   rot_anchor_list *out);
 /* Scalar extraction path for parity verification against SIMD backends. */

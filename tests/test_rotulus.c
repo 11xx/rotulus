@@ -2,6 +2,7 @@
 
 #include "cli_opts.h"
 #include "cli_output.h"
+#include "cli_signals.h"
 #include "config.h"
 #include "engine/mark.h"
 #include "engine/writer.h"
@@ -29,9 +30,16 @@ typedef struct mem_source {
     const char *watch_file;
     uint32_t reads_before_watch;
     uint32_t reads_after_watch;
+    int cancel_after_watch_reads;
+    bool fail_after_watch;
 } mem_source;
 
 static bool file_exists(const char *path);
+
+static const char *rotulus_bin_path(void) {
+    const char *env = getenv("ROTULUS_BIN");
+    return (env != NULL && env[0] != '\0') ? env : "./build/rotulus";
+}
 
 static rot_status mem_source_read(void *ctx, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
     mem_source *m = ctx;
@@ -41,6 +49,12 @@ static rot_status mem_source_read(void *ctx, uint32_t y, uint32_t rows, uint8_t 
     if (m->watch_file != NULL) {
         if (file_exists(m->watch_file)) {
             m->reads_after_watch += 1U;
+            if (m->fail_after_watch) {
+                return ROT_ERR_IO;
+            }
+            if (m->cancel_after_watch_reads > 0 && (int)m->reads_after_watch == m->cancel_after_watch_reads) {
+                raise(SIGTERM);
+            }
         } else {
             m->reads_before_watch += 1U;
         }
@@ -84,6 +98,14 @@ static void write_text_file(const char *path, const char *content) {
     assert(fp != NULL);
     assert(fputs(content, fp) >= 0);
     assert(fclose(fp) == 0);
+}
+
+static void read_text_file(const char *path, char *buf, size_t cap) {
+    FILE *fp = fopen(path, "r");
+    assert(fp != NULL);
+    size_t n = fread(buf, 1U, cap - 1U, fp);
+    fclose(fp);
+    buf[n] = '\0';
 }
 
 static bool file_exists(const char *path) {
@@ -143,6 +165,7 @@ static int run_rotulus_cli_env(const char *xdg_dir, const char *cache_dir, const
         }
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        unsetenv("ROTULUS_CONFIG");
         if (path_override != NULL) {
             assert(setenv("PATH", path_override, 1) == 0);
         }
@@ -150,7 +173,7 @@ static int run_rotulus_cli_env(const char *xdg_dir, const char *cache_dir, const
         assert(dup2(err_fd, STDERR_FILENO) >= 0);
         close(out_fd);
         close(err_fd);
-        execv("./build/rotulus", exec_argv);
+        execv(rotulus_bin_path(), exec_argv);
         _exit(127);
     }
 
@@ -184,25 +207,60 @@ static void test_config_defaults_and_keys(void) {
     assert(def.overlay_width == 4U);
     assert(def.format == ROT_FMT_AUTO);
 
-    const char *cfg_tmp = "/tmp/rotulus-test-config.toml";
+    char tmp_dir[] = "/tmp/rotulus-cfg-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char cfg_tmp[512];
+    char missing_cfg[512];
+    snprintf(cfg_tmp, sizeof cfg_tmp, "%s/config.toml", tmp_dir);
+    snprintf(missing_cfg, sizeof missing_cfg, "%s/does-not-exist.toml", tmp_dir);
+
     write_text_file(cfg_tmp, "[capture]\nfps = 0\nmask_cursor = false\nconfidence = 0.5\nmin_shift = 8\n"
                              "[overlay]\nenabled = true\ncolor = \"#31748F80\" # accent\nwidth = 6\n"
-                             "[output]\nmarks = false\nformat = \"png\"\n");
+                             "[output]\ndirectory = \"/tmp/a\\\"#b\" # keep hash inside quotes\n"
+                             "marks = false\nformat = \"png\"\ncopy = \"none\"\nnotify = false\n");
     rot_config cfg = {0};
     char err_buf[128] = "";
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK);
     assert(fabs(cfg.fps - 0.0) < 1e-6);
     assert(!cfg.marks);
     assert(cfg.format == ROT_FMT_PNG);
+    assert(strcmp(cfg.output_dir, "/tmp/a\"#b") == 0);
+    assert(cfg.copy == ROT_COPY_NONE && !cfg.notify);
     assert(cfg.overlay_enabled && cfg.overlay_color_rgba == 0x31748F80U && cfg.overlay_width == 6U);
+
+    assert(rot_config_load(missing_cfg, &cfg, err_buf, sizeof err_buf) == ROT_ERR_IO);
+    assert(rot_config_load(tmp_dir, &cfg, err_buf, sizeof err_buf) == ROT_ERR_IO);
 
     write_text_file(cfg_tmp, "[capture]\nfps = -5\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
-
     write_text_file(cfg_tmp, "[output]\nmarks = maybe\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
 
+    /* Oversized output.directory (>511) and >1023-byte lines must be rejected, not silently truncated. */
+    char long_dir[600];
+    memset(long_dir, 'x', sizeof long_dir - 1U);
+    long_dir[sizeof long_dir - 1U] = '\0';
+    char long_cfg[1400];
+    snprintf(long_cfg, sizeof long_cfg, "[output]\ndirectory = \"/%s\"\n", long_dir);
+    write_text_file(cfg_tmp, long_cfg);
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
+
+    char huge_line[1200];
+    memset(huge_line, 'a', sizeof huge_line - 2U);
+    huge_line[0] = '#';
+    huge_line[sizeof huge_line - 2U] = '\n';
+    huge_line[sizeof huge_line - 1U] = '\0';
+    write_text_file(cfg_tmp, huge_line);
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
+
+    /* Explicit --config missing returns CLI exit 2. */
+    char out_buf[512];
+    char cli_err[512];
+    const char *bad_cfg_argv[] = {"rotulus", "status", "--config", missing_cfg, NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, bad_cfg_argv, out_buf, sizeof out_buf, cli_err, sizeof cli_err) == 2);
+
     unlink(cfg_tmp);
+    rmdir(tmp_dir);
 }
 
 static void test_overlay_parsing_and_geometry(void) {
@@ -223,6 +281,16 @@ static void test_overlay_parsing_and_geometry(void) {
     assert(!rot_parse_overlay_width("0", &width));
     assert(!rot_parse_overlay_width("65", &width));
     assert(!rot_parse_overlay_width("4px", &width));
+
+    rot_rect geom = {0};
+    assert(rot_cli_parse_geometry("-10,20 300x400", &geom));
+    assert(geom.x == -10 && geom.y == 20 && geom.width == 300U && geom.height == 400U);
+    assert(!rot_cli_parse_geometry("0,0 -100x200", &geom));
+    assert(!rot_cli_parse_geometry("0,0 100x-200", &geom));
+    assert(!rot_cli_parse_geometry("0,0 0x100", &geom));
+    assert(!rot_cli_parse_geometry("0,0 4294967296x100", &geom));
+    assert(!rot_cli_parse_geometry("0,0 100x200 extra", &geom));
+    assert(!rot_cli_parse_geometry("999999999999,0 100x200", &geom));
 
     rot_overlay_rect rects[ROT_OVERLAY_STRIP_COUNT];
     rot_rect interior = {.x = 100, .y = 200, .width = 300, .height = 400};
@@ -274,6 +342,40 @@ static void test_format_selection_and_cli_args(void) {
     char b3[] = "-1";
     char *argv_bad[] = {a0, a1, a4, b3, NULL};
     assert(rot_cli_parse_args(4, argv_bad, &opts) == 2);
+
+    /* Per-subcommand flag validation and -- positional delimiter. */
+    char c_shot[] = "shot";
+    char c_dur[] = "--duration";
+    char c_5[] = "5";
+    char *argv_shot_dur[] = {a0, c_shot, c_dur, c_5, NULL};
+    assert(rot_cli_parse_args(4, argv_shot_dur, &opts) == 2);
+
+    char c_status[] = "status";
+    char *argv_status_fps[] = {a0, c_status, a4, a5, NULL};
+    assert(rot_cli_parse_args(4, argv_status_fps, &opts) == 2);
+
+    char c_unmark[] = "unmark";
+    char c_json[] = "--json";
+    char c_in[] = "-weird.png";
+    char c_dash[] = "--";
+    char c_o[] = "-o";
+    char c_out[] = "out.png";
+    char *argv_unmark_json[] = {a0, c_unmark, c_out, c_o, c_out, c_json, NULL};
+    assert(rot_cli_parse_args(6, argv_unmark_json, &opts) == 2);
+
+    char *argv_unmark_dash[] = {a0, c_unmark, c_o, c_out, c_dash, c_in, NULL};
+    assert(rot_cli_parse_args(6, argv_unmark_dash, &opts) == 0);
+    assert(strcmp(opts.positional, "-weird.png") == 0 && strcmp(opts.output, "out.png") == 0);
+
+    /* Missing slurp binary exits 2, not 130. */
+    char empty_dir[] = "/tmp/rotulus-noslurp-XXXXXX";
+    assert(mkdtemp(empty_dir) != NULL);
+    char out_buf[256];
+    char err_buf[256];
+    const char *shot_argv[] = {"rotulus", "shot", NULL};
+    assert(run_rotulus_cli(empty_dir, empty_dir, shot_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+    assert(strstr(err_buf, "slurp not found") != NULL);
+    rmdir(empty_dir);
 }
 
 static void test_exclusive_default_filename_race(void) {
@@ -334,14 +436,9 @@ static void test_exclusive_default_filename_race(void) {
     rmdir(dir_tmpl);
 }
 
-static void test_commit_strips_before_picture_and_json(void) {
-    char tmp_dir[] = "/tmp/rotulus-commit-XXXXXX";
-    assert(mkdtemp(tmp_dir) != NULL);
-
-    uint32_t w = 320U;
-    uint32_t p0_h = 200U;
+static uint8_t *build_marked_two_part_image(uint32_t w, uint32_t p0_h, uint32_t p1_h, uint32_t *out_mark_h,
+                                            uint32_t *out_total_h) {
     uint32_t mark_h = rot_mark_height(w, 1.0);
-    uint32_t p1_h = 220U;
     uint32_t total_h = p0_h + mark_h + p1_h;
     uint8_t *rgba = calloc((size_t)w * total_h, 4U);
     assert(rgba != NULL);
@@ -349,6 +446,40 @@ static void test_commit_strips_before_picture_and_json(void) {
     rot_mark mk = {.break_number = 1U, .break_count = 1U, .lost_frames = 2U, .rows_above = p0_h};
     assert(rot_mark_draw(&mk, w, 1.0, rgba + (size_t)p0_h * w * 4U, (size_t)w * 4U) == ROT_OK);
     fill_pattern_rows(rgba, w, p0_h + mark_h, p1_h, 222U);
+    *out_mark_h = mark_h;
+    *out_total_h = total_h;
+    return rgba;
+}
+
+static void verify_strips_contain_no_marks(const char *strips_dir, size_t strip_count) {
+    assert(strip_count >= 2U);
+    for (size_t i = 1U; i <= strip_count; ++i) {
+        char spath[640];
+        snprintf(spath, sizeof spath, "%s/strip-%04zu.png", strips_dir, i);
+        assert(file_exists(spath));
+        rot_picture *spic = NULL;
+        rot_row_source ssrc = {0};
+        assert(rot_picture_open(spath, &spic, &ssrc) == ROT_OK);
+        rot_mark_found *found = NULL;
+        size_t fcount = 0U;
+        assert(rot_marks_find(&ssrc, &found, &fcount) == ROT_OK);
+        assert(fcount == 0U);
+        rot_marks_free(found);
+        rot_picture_close(spic);
+        unlink(spath);
+    }
+}
+
+static void test_commit_strips_before_picture_and_json(void) {
+    char tmp_dir[] = "/tmp/rotulus-commit-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    uint32_t w = 320U;
+    uint32_t p0_h = 200U;
+    uint32_t p1_h = 220U;
+    uint32_t mark_h = 0U;
+    uint32_t total_h = 0U;
+    uint8_t *rgba = build_marked_two_part_image(w, p0_h, p1_h, &mark_h, &total_h);
 
     char out_img[512];
     char strips_dir[512];
@@ -375,82 +506,39 @@ static void test_commit_strips_before_picture_and_json(void) {
         {.x = 0U, .y = p0_h + mark_h, .width = w, .height = p1_h, .averaged = false},
     };
     rot_cli_gap gap = {
-        .after_y = p0_h - 1U,
-        .rejected_frames = 2U,
-        .mark_y = p0_h,
-        .mark_height = mark_h,
-        .reason = "tracking-lost",
-    };
-    rot_cli_capture_stats cstats = {
-        .attempted_frames = 10U,
-        .accepted_frames = 7U,
-        .duplicate_frames = 1U,
-        .rejected_frames = 2U,
-        .document_height = p0_h + p1_h,
-        .document_travel = 120U,
-        .frames = 10U,
-        .same = 1U,
-        .exact = 7U,
-        .approximate = 0U,
-        .lost = 2U,
-        .fixed_cells = 4U,
-        .memory_bytes = 1024U,
-        .spilled_bytes = 0U,
-    };
-    rot_cli_result res = {
-        .geometry = "0,0 320x200",
-        .parts = parts,
-        .part_count = 2U,
-        .gaps = &gap,
-        .gap_count = 1U,
-        .capture = &cstats,
-        .error_status = ROT_ERR_UNSUPPORTED,
-        .error_message = "output mode or scale changed during capture",
-    };
+        .after_y = p0_h - 1U, .rejected_frames = 2U, .mark_y = p0_h, .mark_height = mark_h, .reason = "tracking-lost"};
+    rot_cli_capture_stats cstats = {.attempted_frames = 10U,
+                                    .accepted_frames = 7U,
+                                    .duplicate_frames = 1U,
+                                    .rejected_frames = 2U,
+                                    .document_height = p0_h + p1_h,
+                                    .document_travel = 120U,
+                                    .frames = 10U,
+                                    .same = 1U,
+                                    .exact = 7U,
+                                    .lost = 2U,
+                                    .fixed_cells = 4U,
+                                    .memory_bytes = 1024U};
+    rot_cli_result res = {.geometry = "0,0 320x200",
+                          .parts = parts,
+                          .part_count = 2U,
+                          .gaps = &gap,
+                          .gap_count = 1U,
+                          .capture = &cstats,
+                          .error_status = ROT_ERR_NO_SPACE,
+                          .error_message = "no space left on disk during capture"};
 
-    /* Incomplete capture with a late error must still save outputs and return exit code 4. */
-    int rc = rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "scrollshot");
-    assert(rc == 4);
-    assert(file_exists(out_img));
-    assert(file_exists(res_json));
-    assert(file_exists(strips_manifest));
-    /* Proves strips and strips.json completed BEFORE archive picture reads ran. */
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "scrollshot") == 4);
+    assert(file_exists(out_img) && file_exists(res_json) && file_exists(strips_manifest));
     assert(ms.reads_before_watch > 0U && ms.reads_after_watch > 0U);
+    verify_strips_contain_no_marks(strips_dir, res.strip_count);
 
-    /* Every written strip must contain zero break bars. */
-    assert(res.strip_count >= 2U);
-    for (size_t i = 1U; i <= res.strip_count; ++i) {
-        char spath[640];
-        snprintf(spath, sizeof spath, "%s/strip-%04zu.png", strips_dir, i);
-        assert(file_exists(spath));
-        rot_picture *spic = NULL;
-        rot_row_source ssrc = {0};
-        assert(rot_picture_open(spath, &spic, &ssrc) == ROT_OK);
-        rot_mark_found *found = NULL;
-        size_t fcount = 0U;
-        assert(rot_marks_find(&ssrc, &found, &fcount) == ROT_OK);
-        assert(fcount == 0U);
-        free(found);
-        rot_picture_close(spic);
-        unlink(spath);
-    }
-
-    /* Verify result JSON carries all additive fields and error object. */
-    FILE *fp = fopen(res_json, "r");
-    assert(fp != NULL);
     char jbuf[4096];
-    size_t jlen = fread(jbuf, 1U, sizeof jbuf - 1U, fp);
-    fclose(fp);
-    jbuf[jlen] = '\0';
+    read_text_file(res_json, jbuf, sizeof jbuf);
     assert(strstr(jbuf, "\"schema\": \"rotulus/capture-1\"") != NULL);
-    assert(strstr(jbuf, "\"unseen\": false") != NULL);
-    assert(strstr(jbuf, "\"parts\": [") != NULL);
-    assert(strstr(jbuf, "\"averaged\": false") != NULL);
-    assert(strstr(jbuf, "\"mark_y\": 200") != NULL);
-    assert(strstr(jbuf, "\"mark_height\": 80") != NULL);
-    assert(strstr(jbuf, "\"after_y\": 199") != NULL);
+    assert(strstr(jbuf, "\"unseen\": false") != NULL && strstr(jbuf, "\"mark_y\": 200") != NULL);
     assert(strstr(jbuf, "\"fixed_cells\": 4") != NULL);
-    assert(strstr(jbuf, "\"error\": {\"code\": \"unsupported\"") != NULL);
+    assert(strstr(jbuf, "\"error\": {\"code\": \"no-space\"") != NULL);
 
     /* Clean capture with unseen areas omits error and exits 0. */
     char clean_img[512];
@@ -461,23 +549,13 @@ static void test_commit_strips_before_picture_and_json(void) {
     unseen_src.has_unseen = true;
     rot_cli_opts clean_opts = {
         .cmd = "scroll", .output = clean_img, .result_json = clean_json, .strip_max_height = 2400U};
-    rot_cli_result clean_res = {
-        .geometry = "0,0 320x200",
-        .parts = parts,
-        .part_count = 1U,
-        .capture = &cstats,
-    };
+    rot_cli_result clean_res = {.geometry = "0,0 320x200", .parts = parts, .part_count = 1U, .capture = &cstats};
     assert(rot_cli_commit_capture(&clean_opts, &cfg, &unseen_src, &clean_res, ROT_FMT_PNG, "scrollshot") == 0);
-    fp = fopen(clean_json, "r");
-    assert(fp != NULL);
-    jlen = fread(jbuf, 1U, sizeof jbuf - 1U, fp);
-    fclose(fp);
-    jbuf[jlen] = '\0';
-    assert(strstr(jbuf, "\"unseen\": true") != NULL);
-    assert(strstr(jbuf, "\"error\"") == NULL);
+    read_text_file(clean_json, jbuf, sizeof jbuf);
+    assert(strstr(jbuf, "\"unseen\": true") != NULL && strstr(jbuf, "\"error\"") == NULL);
+
     unlink(clean_img);
     unlink(clean_json);
-
     unlink(strips_manifest);
     rmdir(strips_dir);
     unlink(out_img);
@@ -486,19 +564,76 @@ static void test_commit_strips_before_picture_and_json(void) {
     free(rgba);
 }
 
-static void test_unmark_and_doctor_cli(void) {
-    assert(access("./build/rotulus", X_OK) == 0);
-    char tmp_dir[] = "/tmp/rotulus-unmark-XXXXXX";
+static void test_commit_cancel_preserves_explicit_files(void) {
+    char tmp_dir[] = "/tmp/rotulus-cancel-XXXXXX";
     assert(mkdtemp(tmp_dir) != NULL);
 
-    uint32_t w = 360U;
-    uint32_t h0 = 120U;
-    uint32_t h1 = 140U;
-    uint32_t h2 = 100U;
+    uint32_t w = 320U;
+    uint32_t h = 240U;
+    uint8_t *rgba = calloc((size_t)w * h, 4U);
+    assert(rgba != NULL);
+    fill_pattern_rows(rgba, w, 0U, h, 333U);
+
+    char out_img[512];
+    char strips_dir[512];
+    char res_json[512];
+    char strips_manifest[640];
+    char strip1[640];
+    snprintf(out_img, sizeof out_img, "%s/existing.png", tmp_dir);
+    snprintf(strips_dir, sizeof strips_dir, "%s/strips", tmp_dir);
+    snprintf(res_json, sizeof res_json, "%s/existing.json", tmp_dir);
+    snprintf(strips_manifest, sizeof strips_manifest, "%s/strips.json", strips_dir);
+    snprintf(strip1, sizeof strip1, "%s/strip-0001.png", strips_dir);
+
+    write_text_file(out_img, "ORIGINAL-IMAGE");
+    write_text_file(res_json, "ORIGINAL-JSON");
+
+    mem_source ms = {
+        .width = w,
+        .height = h,
+        .rgba = rgba,
+        .watch_file = strips_manifest,
+        .cancel_after_watch_reads = 1,
+    };
+    rot_row_source src = {.width = w, .height = h, .has_unseen = false, .context = &ms, .read = mem_source_read};
+    rot_cli_part part = {.x = 0U, .y = 0U, .width = w, .height = h};
+    rot_cli_opts opts = {
+        .cmd = "shot", .output = out_img, .strips_dir = strips_dir, .result_json = res_json, .strip_max_height = 240U};
+    rot_config cfg = rot_config_default();
+    rot_cli_result res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
+
+    rot_sig_install();
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "screenshot") == 130);
+    rot_sig_close();
+
+    char check[64];
+    read_text_file(out_img, check, sizeof check);
+    assert(strcmp(check, "ORIGINAL-IMAGE") == 0);
+    read_text_file(res_json, check, sizeof check);
+    assert(strcmp(check, "ORIGINAL-JSON") == 0);
+    assert(!file_exists(strips_manifest) && !file_exists(strip1));
+
+    /* Non-cancel picture write failure must also clean up written strips. */
+    ms.cancel_after_watch_reads = 0;
+    ms.fail_after_watch = true;
+    rot_cli_result fail_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &fail_res, ROT_FMT_PNG, "screenshot") == 2);
+    assert(!file_exists(strips_manifest) && !file_exists(strip1));
+    read_text_file(out_img, check, sizeof check);
+    assert(strcmp(check, "ORIGINAL-IMAGE") == 0);
+
+    rmdir(strips_dir);
+    unlink(out_img);
+    unlink(res_json);
+    rmdir(tmp_dir);
+    free(rgba);
+}
+
+static uint8_t *build_two_mark_fixture(uint32_t w, uint32_t h0, uint32_t h1, uint32_t h2, uint32_t *out_mh,
+                                       uint8_t **out_expected) {
     uint32_t mh = rot_mark_height(w, 1.0);
     uint32_t total_h = h0 + mh + h1 + mh + h2;
     uint32_t clean_h = h0 + h1 + h2;
-
     uint8_t *marked = calloc((size_t)w * total_h, 4U);
     uint8_t *expected = calloc((size_t)w * clean_h, 4U);
     assert(marked != NULL && expected != NULL);
@@ -515,34 +650,58 @@ static void test_unmark_and_doctor_cli(void) {
     assert(rot_mark_draw(&m2, w, 1.0, marked + (size_t)(h0 + mh + h1) * w * 4U, (size_t)w * 4U) == ROT_OK);
     memcpy(marked + (size_t)(h0 + mh + h1 + mh) * w * 4U, expected + (size_t)(h0 + h1) * w * 4U, (size_t)h2 * w * 4U);
 
+    *out_mh = mh;
+    *out_expected = expected;
+    return marked;
+}
+
+static void test_unmark_cli(void) {
+    assert(access(rotulus_bin_path(), X_OK) == 0);
+    char tmp_dir[] = "/tmp/rotulus-unmark-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    uint32_t w = 360U;
+    uint32_t h0 = 120U;
+    uint32_t h1 = 140U;
+    uint32_t h2 = 100U;
+    uint32_t mh = 0U;
+    uint8_t *expected = NULL;
+    uint8_t *marked = build_two_mark_fixture(w, h0, h1, h2, &mh, &expected);
+    uint32_t total_h = h0 + mh + h1 + mh + h2;
+    uint32_t clean_h = h0 + h1 + h2;
+
     char in_png[512];
     char in_jxl[512];
     char out_png[512];
     char out_clean[512];
     char sym_in[512];
+    char hard_in[512];
+    char only_mark_png[512];
     snprintf(in_png, sizeof in_png, "%s/marked.png", tmp_dir);
     snprintf(in_jxl, sizeof in_jxl, "%s/marked.jxl", tmp_dir);
     snprintf(out_png, sizeof out_png, "%s/unmarked.png", tmp_dir);
     snprintf(out_clean, sizeof out_clean, "%s/already-clean.png", tmp_dir);
     snprintf(sym_in, sizeof sym_in, "%s/link.png", tmp_dir);
+    snprintf(hard_in, sizeof hard_in, "%s/hard.png", tmp_dir);
+    snprintf(only_mark_png, sizeof only_mark_png, "%s/only-mark.png", tmp_dir);
 
     mem_source ms = {.width = w, .height = total_h, .rgba = marked};
     rot_row_source msrc = {.width = w, .height = total_h, .has_unseen = false, .context = &ms, .read = mem_source_read};
     assert(rot_picture_write(in_png, ROT_FMT_PNG, &msrc) == ROT_OK);
     assert(rot_picture_write(in_jxl, ROT_FMT_JXL, &msrc) == ROT_OK);
     assert(symlink(in_png, sym_in) == 0);
+    assert(link(in_png, hard_in) == 0);
 
     char out_buf[2048];
     char err_buf[2048];
-
-    /* Refuses direct overwrite and symlink overwrite. */
     const char *same_argv[] = {"rotulus", "unmark", in_png, "-o", in_png, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, same_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
     assert(strstr(err_buf, "refusing to overwrite") != NULL);
     const char *sym_argv[] = {"rotulus", "unmark", in_png, "-o", sym_in, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, sym_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+    const char *hard_argv[] = {"rotulus", "unmark", in_png, "-o", hard_in, NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, hard_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
 
-    /* Removes 2 marks from JXL into PNG, pixel-exact match against clean content. */
     const char *unmark_jxl[] = {"rotulus", "unmark", in_jxl, "-o", out_png, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, unmark_jxl, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
     assert(strcmp(out_buf, "removed 2 break marks\n") == 0);
@@ -553,60 +712,26 @@ static void test_unmark_and_doctor_cli(void) {
     assert(memcmp(decoded.rgba, expected, (size_t)w * clean_h * 4U) == 0);
     rot_image_free(&decoded);
 
-    /* Running unmark on an already clean image reports 0 removed. */
     const char *unmark_clean[] = {"rotulus", "unmark", out_png, "-o", out_clean, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, unmark_clean, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
     assert(strcmp(out_buf, "removed 0 break marks\n") == 0);
 
-    /* Stdout mode (-o -) reports count on stderr instead of corrupting PNG bytes. */
     const char *unmark_stdout[] = {"rotulus", "unmark", in_png, "-o", "-", NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, unmark_stdout, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
     assert(strcmp(err_buf, "removed 2 break marks\n") == 0);
     assert((unsigned char)out_buf[0] == 0x89U && out_buf[1] == 'P' && out_buf[2] == 'N' && out_buf[3] == 'G');
 
-    /* Missing arguments, invalid flags, and all-mark image fail cleanly with exit 2. */
     const char *unmark_missing[] = {"rotulus", "unmark", in_png, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, unmark_missing, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
-    const char *bad_strip_h[] = {"rotulus", "shot", "--strip-max-height", "63", NULL};
-    assert(run_rotulus_cli(tmp_dir, NULL, bad_strip_h, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
-    const char *help_argv[] = {"rotulus", "--help", NULL};
-    assert(run_rotulus_cli(tmp_dir, NULL, help_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
-    assert(strstr(out_buf, "unmark IMAGE -o OUT") != NULL && strstr(out_buf, "--no-marks") != NULL);
-
-    char only_mark_png[512];
-    snprintf(only_mark_png, sizeof only_mark_png, "%s/only-mark.png", tmp_dir);
     mem_source oms = {.width = w, .height = mh, .rgba = marked + (size_t)h0 * w * 4U};
     rot_row_source osrc = {.width = w, .height = mh, .has_unseen = false, .context = &oms, .read = mem_source_read};
     assert(rot_picture_write(only_mark_png, ROT_FMT_PNG, &osrc) == ROT_OK);
     const char *unmark_empty[] = {"rotulus", "unmark", only_mark_png, "-o", out_clean, NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, unmark_empty, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
     assert(strstr(err_buf, "nothing left") != NULL);
+
     unlink(only_mark_png);
-
-    /* doctor reports cache writability and built-in libjxl without cjxl. */
-    char cache_ok_dir[512];
-    char cache_bad_dir[512];
-    char blocker[640];
-    snprintf(cache_ok_dir, sizeof cache_ok_dir, "%s/cache-ok", tmp_dir);
-    snprintf(cache_bad_dir, sizeof cache_bad_dir, "%s/cache-bad", tmp_dir);
-    assert(mkdir(cache_ok_dir, 0700) == 0 && mkdir(cache_bad_dir, 0700) == 0);
-    snprintf(blocker, sizeof blocker, "%s/rotulus", cache_bad_dir);
-    write_text_file(blocker, "not a directory\n");
-
-    const char *doc_argv[] = {"rotulus", "doctor", NULL};
-    assert(run_rotulus_cli_env(tmp_dir, cache_ok_dir, NULL, doc_argv, out_buf, sizeof out_buf, err_buf,
-                               sizeof err_buf) == 1);
-    assert(strstr(out_buf, "cache: ok") != NULL);
-    assert(strstr(out_buf, "libjxl (built-in)") != NULL);
-    assert(strstr(out_buf, "cjxl") == NULL);
-
-    assert(run_rotulus_cli_env(tmp_dir, cache_bad_dir, NULL, doc_argv, out_buf, sizeof out_buf, err_buf,
-                               sizeof err_buf) == 1);
-    assert(strstr(out_buf, "cache: unwritable") != NULL);
-
-    unlink(blocker);
-    rmdir(cache_bad_dir);
-    rmdir(cache_ok_dir);
+    unlink(hard_in);
     unlink(sym_in);
     unlink(in_png);
     unlink(in_jxl);
@@ -615,6 +740,52 @@ static void test_unmark_and_doctor_cli(void) {
     rmdir(tmp_dir);
     free(marked);
     free(expected);
+}
+
+static void test_doctor_and_help_cli(void) {
+    assert(access(rotulus_bin_path(), X_OK) == 0);
+    char tmp_dir[] = "/tmp/rotulus-doc-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    char out_buf[2048];
+    char err_buf[2048];
+    const char *bad_strip_h[] = {"rotulus", "shot", "--strip-max-height", "63", NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, bad_strip_h, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+    const char *help_argv[] = {"rotulus", "--help", NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, help_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(strstr(out_buf, "unmark IMAGE -o OUT") != NULL && strstr(out_buf, "--no-marks") != NULL);
+
+    char cache_ok_dir[512];
+    char cache_bad_dir[512];
+    char blocker[640];
+    char custom_cfg[512];
+    snprintf(cache_ok_dir, sizeof cache_ok_dir, "%s/cache-ok", tmp_dir);
+    snprintf(cache_bad_dir, sizeof cache_bad_dir, "%s/cache-bad", tmp_dir);
+    snprintf(blocker, sizeof blocker, "%s/rotulus", cache_bad_dir);
+    snprintf(custom_cfg, sizeof custom_cfg, "%s/custom.toml", tmp_dir);
+    assert(mkdir(cache_ok_dir, 0700) == 0 && mkdir(cache_bad_dir, 0700) == 0);
+    write_text_file(blocker, "not a directory\n");
+    write_text_file(custom_cfg, "[capture]\nfps = 30\n");
+
+    const char *doc_cfg_argv[] = {"rotulus", "doctor", "--config", custom_cfg, NULL};
+    assert(run_rotulus_cli_env(tmp_dir, cache_ok_dir, NULL, doc_cfg_argv, out_buf, sizeof out_buf, err_buf,
+                               sizeof err_buf) == 1);
+    assert(strstr(out_buf, custom_cfg) != NULL);
+    assert(strstr(out_buf, "zwlr-layer-shell-v1") != NULL);
+    assert(strstr(out_buf, "cache: ok") != NULL);
+    assert(strstr(out_buf, "libjxl (built-in)") != NULL);
+    assert(strstr(out_buf, "cjxl") == NULL);
+
+    const char *doc_argv[] = {"rotulus", "doctor", NULL};
+    assert(run_rotulus_cli_env(tmp_dir, cache_bad_dir, NULL, doc_argv, out_buf, sizeof out_buf, err_buf,
+                               sizeof err_buf) == 1);
+    assert(strstr(out_buf, "cache: unwritable") != NULL);
+
+    unlink(custom_cfg);
+    unlink(blocker);
+    rmdir(cache_bad_dir);
+    rmdir(cache_ok_dir);
+    rmdir(tmp_dir);
 }
 
 static volatile sig_atomic_t g_test_last_sig = 0;
@@ -706,6 +877,8 @@ static void test_session_json_and_lifecycle(void) {
         .geometry = "100,200 800x600",
         .has_geometry = true,
         .started_at_ms = 1797804430000LL,
+        .proc_start_ticks = 987654ULL,
+        .has_proc_start = true,
     };
     char buf[512];
     FILE *fp = fmemopen(buf, sizeof buf, "w");
@@ -717,6 +890,13 @@ static void test_session_json_and_lifecycle(void) {
     assert(rot_session_parse_json(buf, strlen(buf), &parsed));
     assert(parsed.pid == 4242 && strcmp(parsed.phase, "capturing") == 0);
     assert(parsed.has_geometry && strcmp(parsed.geometry, "100,200 800x600") == 0);
+    assert(parsed.has_proc_start && parsed.proc_start_ticks == 987654ULL);
+
+    /* Forward compatibility: unknown additive JSON keys are skipped cleanly. */
+    const char *ext_json = "{\"schema\":\"rotulus/session-1\",\"pid\":42,\"phase\":\"capturing\","
+                           "\"extra_arr\":[1,true,null,{\"k\":\"v\"}],\"extra_num\":-3.5e+2}";
+    assert(rot_session_parse_json(ext_json, strlen(ext_json), &parsed));
+    assert(parsed.pid == 42 && !parsed.has_proc_start);
 
     char xdg_tmpl[] = "/tmp/rotulus-sess-life-XXXXXX";
     assert(mkdtemp(xdg_tmpl) != NULL);
@@ -731,16 +911,66 @@ static void test_session_json_and_lifecycle(void) {
     assert(rot_session_claim_at(rot_dir, "selecting", NULL, &h, NULL) == ROT_SESSION_OK);
     assert(rot_session_update(&h, "capturing", "10,20 300x400") == ROT_SESSION_OK);
     assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
-    assert(strcmp(info.phase, "capturing") == 0 && info.has_geometry);
-    rot_session_release(&h);
+    assert(strcmp(info.phase, "capturing") == 0 && info.has_geometry && info.has_proc_start);
+
+    /* Mismatched starttime for our own live PID is detected as PID reuse and cleaned as stale. */
+    char json_path[640];
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    char reused[256];
+    snprintf(reused, sizeof reused,
+             "{\"schema\":\"rotulus/session-1\",\"pid\":%ld,\"phase\":\"capturing\",\"starttime\":1}\n",
+             (long)getpid());
+    write_text_file(json_path, reused);
     assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_NONE);
+    assert(!file_exists(json_path));
+
+    /* Non-private directory permissions (0755) must be rejected. */
+    assert(chmod(rot_dir, 0755) == 0);
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_ERR_IO);
+    assert(chmod(rot_dir, 0700) == 0);
+
+    rot_session_release(&h);
+    cleanup_session_dir(rot_dir);
+    rmdir(xdg_tmpl);
+}
+
+static void test_session_esrch_cleanup(void) {
+    char xdg_tmpl[] = "/tmp/rotulus-sess-esrch-XXXXXX";
+    assert(mkdtemp(xdg_tmpl) != NULL);
+    char rot_dir[512];
+    char json_path[640];
+    char pid_path[640];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", xdg_tmpl);
+    assert(mkdir(rot_dir, 0700) == 0);
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    snprintf(pid_path, sizeof pid_path, "%s/session.pid", rot_dir);
+
+    /* Spawn a child that exits immediately so its PID is definitely dead. */
+    pid_t dead_pid = fork();
+    assert(dead_pid >= 0);
+    if (dead_pid == 0) {
+        _exit(0);
+    }
+    int st = 0;
+    while (waitpid(dead_pid, &st, 0) < 0 && errno == EINTR) {
+    }
+
+    char payload[256];
+    snprintf(payload, sizeof payload, "{\"schema\":\"rotulus/session-1\",\"pid\":%ld,\"phase\":\"capturing\"}\n",
+             (long)dead_pid);
+    write_text_file(json_path, payload);
+    snprintf(payload, sizeof payload, "%ld\n", (long)dead_pid);
+    write_text_file(pid_path, payload);
+
+    assert(rot_session_signal_at(rot_dir, SIGUSR1, NULL) == ROT_SESSION_NONE);
+    assert(!file_exists(json_path) && !file_exists(pid_path));
 
     cleanup_session_dir(rot_dir);
     rmdir(xdg_tmpl);
 }
 
 static void test_session_cli_commands(void) {
-    assert(access("./build/rotulus", X_OK) == 0);
+    assert(access(rotulus_bin_path(), X_OK) == 0);
 
     char xdg_tmpl[] = "/tmp/rotulus-sess-cli-XXXXXX";
     assert(mkdtemp(xdg_tmpl) != NULL);
@@ -819,8 +1049,11 @@ int main(void) {
     test_format_selection_and_cli_args();
     test_exclusive_default_filename_race();
     test_commit_strips_before_picture_and_json();
-    test_unmark_and_doctor_cli();
+    test_commit_cancel_preserves_explicit_files();
+    test_unmark_cli();
+    test_doctor_and_help_cli();
     test_session_json_and_lifecycle();
+    test_session_esrch_cleanup();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

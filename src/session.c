@@ -18,7 +18,32 @@
 enum {
     ROT_SESSION_PATH_CAP = 4096,
     ROT_SESSION_FILE_CAP = 4096,
+    ROT_SESSION_JSON_MAX_DEPTH = 32,
 };
+
+typedef enum read_file_state {
+    READ_FILE_OK = 0,
+    READ_FILE_MISSING,
+    READ_FILE_TOO_LARGE,
+    READ_FILE_IO_ERR,
+} read_file_state;
+
+typedef struct parse_seen_flags {
+    bool schema;
+    bool pid;
+    bool phase;
+    bool geometry;
+    bool started;
+    bool starttime;
+} parse_seen_flags;
+
+static bool verify_private_dir(const char *dir) {
+    struct stat st = {0};
+    if (lstat(dir, &st) != 0) {
+        return false;
+    }
+    return S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 077) == 0;
+}
 
 static bool mkdir_p_private(const char *dir) {
     if (dir == NULL || dir[0] == '\0') {
@@ -41,8 +66,7 @@ static bool mkdir_p_private(const char *dir) {
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
         return false;
     }
-    struct stat st = {0};
-    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    return verify_private_dir(dir);
 }
 
 static bool join_path(const char *dir, const char *name, char *out, size_t cap) {
@@ -72,6 +96,53 @@ int64_t rot_session_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+static bool read_proc_stat_info(pid_t pid, char *out_state, uint64_t *out_starttime) {
+    char proc_path[64];
+    int n = snprintf(proc_path, sizeof proc_path, "/proc/%ld/stat", (long)pid);
+    if (n <= 0 || (size_t)n >= sizeof proc_path) {
+        return false;
+    }
+    FILE *fp = fopen(proc_path, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    char buf[1024];
+    size_t got = fread(buf, 1U, sizeof buf - 1U, fp);
+    fclose(fp);
+    buf[got] = '\0';
+
+    /* Process comm is wrapped in parentheses and may contain spaces or ')'. */
+    const char *rparen = strrchr(buf, ')');
+    if (rparen == NULL || rparen[1] != ' ' || rparen[2] == '\0') {
+        return false;
+    }
+    if (out_state != NULL) {
+        *out_state = rparen[2];
+    }
+    if (out_starttime != NULL) {
+        const char *p = rparen + 2;
+        for (int field = 3; field < 22; ++field) {
+            while (*p != '\0' && *p != ' ') {
+                p += 1;
+            }
+            while (*p == ' ') {
+                p += 1;
+            }
+            if (*p == '\0') {
+                return false;
+            }
+        }
+        errno = 0;
+        char *end = NULL;
+        unsigned long long ticks = strtoull(p, &end, 10);
+        if (errno != 0 || end == p || (*end != ' ' && *end != '\n' && *end != '\0')) {
+            return false;
+        }
+        *out_starttime = (uint64_t)ticks;
+    }
+    return true;
+}
+
 bool rot_session_pid_alive(pid_t pid) {
     if (pid <= 0) {
         return false;
@@ -79,20 +150,28 @@ bool rot_session_pid_alive(pid_t pid) {
     if (kill(pid, 0) != 0) {
         return errno == EPERM;
     }
-    char proc_path[64];
-    int n = snprintf(proc_path, sizeof proc_path, "/proc/%ld/stat", (long)pid);
-    if (n > 0 && (size_t)n < sizeof proc_path) {
-        FILE *fp = fopen(proc_path, "r");
-        if (fp != NULL) {
-            char buf[512];
-            size_t got = fread(buf, 1U, sizeof buf - 1U, fp);
-            fclose(fp);
-            buf[got] = '\0';
-            /* Process comm is wrapped in parentheses and may contain spaces or ')'. */
-            const char *rparen = strrchr(buf, ')');
-            if (rparen != NULL && rparen[1] == ' ' && (rparen[2] == 'Z' || rparen[2] == 'X')) {
-                return false;
-            }
+    char state = '\0';
+    if (read_proc_stat_info(pid, &state, NULL) && (state == 'Z' || state == 'X')) {
+        return false;
+    }
+    return true;
+}
+
+static bool session_info_alive(const rot_session_info *info) {
+    if (info->pid <= 0) {
+        return false;
+    }
+    if (kill(info->pid, 0) != 0) {
+        return errno == EPERM;
+    }
+    char state = '\0';
+    uint64_t ticks = 0U;
+    if (read_proc_stat_info(info->pid, &state, info->has_proc_start ? &ticks : NULL)) {
+        if (state == 'Z' || state == 'X') {
+            return false;
+        }
+        if (info->has_proc_start && ticks != info->proc_start_ticks) {
+            return false;
         }
     }
     return true;
@@ -117,6 +196,34 @@ static int hex_digit(char c) {
     return -1;
 }
 
+static bool append_utf8_bmp(int code, char *out, size_t out_cap, size_t *w) {
+    if (code <= 0 || (code >= 0xD800 && code <= 0xDFFF)) {
+        return false;
+    }
+    if (code <= 0x7F) {
+        if (*w + 1U >= out_cap) {
+            return false;
+        }
+        out[(*w)++] = (char)code;
+        return true;
+    }
+    if (code <= 0x7FF) {
+        if (*w + 2U >= out_cap) {
+            return false;
+        }
+        out[(*w)++] = (char)(0xC0 | (code >> 6));
+        out[(*w)++] = (char)(0x80 | (code & 0x3F));
+        return true;
+    }
+    if (*w + 3U >= out_cap) {
+        return false;
+    }
+    out[(*w)++] = (char)(0xE0 | (code >> 12));
+    out[(*w)++] = (char)(0x80 | ((code >> 6) & 0x3F));
+    out[(*w)++] = (char)(0x80 | (code & 0x3F));
+    return true;
+}
+
 static bool parse_json_string(const char *s, size_t len, size_t *pos, char *out, size_t out_cap) {
     if (*pos >= len || s[*pos] != '"' || out_cap == 0U) {
         return false;
@@ -139,6 +246,24 @@ static bool parse_json_string(const char *s, size_t len, size_t *pos, char *out,
             }
             char esc = s[*pos];
             *pos += 1U;
+            if (esc == 'u') {
+                if (*pos + 4U > len) {
+                    return false;
+                }
+                int h0 = hex_digit(s[*pos + 0U]);
+                int h1 = hex_digit(s[*pos + 1U]);
+                int h2 = hex_digit(s[*pos + 2U]);
+                int h3 = hex_digit(s[*pos + 3U]);
+                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
+                    return false;
+                }
+                *pos += 4U;
+                int code = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                if (!append_utf8_bmp(code, out, out_cap, &w)) {
+                    return false;
+                }
+                continue;
+            }
             switch (esc) {
             case '"':
             case '\\':
@@ -160,25 +285,6 @@ static bool parse_json_string(const char *s, size_t len, size_t *pos, char *out,
             case 't':
                 c = '\t';
                 break;
-            case 'u': {
-                if (*pos + 4U > len) {
-                    return false;
-                }
-                int h0 = hex_digit(s[*pos + 0U]);
-                int h1 = hex_digit(s[*pos + 1U]);
-                int h2 = hex_digit(s[*pos + 2U]);
-                int h3 = hex_digit(s[*pos + 3U]);
-                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
-                    return false;
-                }
-                int code = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
-                if (code <= 0 || code > 0x7F) {
-                    return false;
-                }
-                c = (char)code;
-                *pos += 4U;
-                break;
-            }
             default:
                 return false;
             }
@@ -191,7 +297,7 @@ static bool parse_json_string(const char *s, size_t len, size_t *pos, char *out,
     return false;
 }
 
-static bool parse_json_i64(const char *s, size_t len, size_t *pos, int64_t *out) {
+static bool parse_json_u64(const char *s, size_t len, size_t *pos, uint64_t *out) {
     size_t start = *pos;
     if (start >= len || !isdigit((unsigned char)s[start])) {
         return false;
@@ -202,7 +308,7 @@ static bool parse_json_i64(const char *s, size_t len, size_t *pos, int64_t *out)
     uint64_t acc = 0U;
     while (*pos < len && isdigit((unsigned char)s[*pos])) {
         uint64_t digit = (uint64_t)(s[*pos] - '0');
-        if (acc > ((uint64_t)INT64_MAX - digit) / 10U) {
+        if (acc > (UINT64_MAX - digit) / 10U) {
             return false;
         }
         acc = acc * 10U + digit;
@@ -211,16 +317,242 @@ static bool parse_json_i64(const char *s, size_t len, size_t *pos, int64_t *out)
     if (*pos < len && (s[*pos] == '.' || s[*pos] == 'e' || s[*pos] == 'E')) {
         return false;
     }
+    *out = acc;
+    return true;
+}
+
+static bool parse_json_i64(const char *s, size_t len, size_t *pos, int64_t *out) {
+    uint64_t acc = 0U;
+    if (!parse_json_u64(s, len, pos, &acc) || acc > (uint64_t)INT64_MAX) {
+        return false;
+    }
     *out = (int64_t)acc;
     return true;
 }
 
-static bool parse_json_null(const char *s, size_t len, size_t *pos) {
-    if (*pos + 4U > len || memcmp(s + *pos, "null", 4U) != 0) {
+static bool parse_json_literal(const char *s, size_t len, size_t *pos, const char *lit) {
+    size_t n = strlen(lit);
+    if (*pos + n > len || memcmp(s + *pos, lit, n) != 0) {
         return false;
     }
-    *pos += 4U;
+    *pos += n;
     return true;
+}
+
+static bool skip_json_string(const char *s, size_t len, size_t *pos) {
+    if (*pos >= len || s[*pos] != '"') {
+        return false;
+    }
+    *pos += 1U;
+    while (*pos < len) {
+        char c = s[*pos];
+        *pos += 1U;
+        if (c == '"') {
+            return true;
+        }
+        if ((unsigned char)c < 0x20U) {
+            return false;
+        }
+        if (c == '\\') {
+            if (*pos >= len) {
+                return false;
+            }
+            char esc = s[*pos];
+            *pos += 1U;
+            if (esc == 'u') {
+                if (*pos + 4U > len) {
+                    return false;
+                }
+                for (size_t i = 0U; i < 4U; ++i) {
+                    if (hex_digit(s[*pos + i]) < 0) {
+                        return false;
+                    }
+                }
+                *pos += 4U;
+            } else if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b' && esc != 'f' && esc != 'n' &&
+                       esc != 'r' && esc != 't') {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+static bool skip_json_number(const char *s, size_t len, size_t *pos) {
+    if (*pos < len && s[*pos] == '-') {
+        *pos += 1U;
+    }
+    if (*pos >= len || !isdigit((unsigned char)s[*pos])) {
+        return false;
+    }
+    if (s[*pos] == '0') {
+        *pos += 1U;
+    } else {
+        while (*pos < len && isdigit((unsigned char)s[*pos])) {
+            *pos += 1U;
+        }
+    }
+    if (*pos < len && s[*pos] == '.') {
+        *pos += 1U;
+        if (*pos >= len || !isdigit((unsigned char)s[*pos])) {
+            return false;
+        }
+        while (*pos < len && isdigit((unsigned char)s[*pos])) {
+            *pos += 1U;
+        }
+    }
+    if (*pos < len && (s[*pos] == 'e' || s[*pos] == 'E')) {
+        *pos += 1U;
+        if (*pos < len && (s[*pos] == '+' || s[*pos] == '-')) {
+            *pos += 1U;
+        }
+        if (*pos >= len || !isdigit((unsigned char)s[*pos])) {
+            return false;
+        }
+        while (*pos < len && isdigit((unsigned char)s[*pos])) {
+            *pos += 1U;
+        }
+    }
+    return true;
+}
+
+static bool skip_json_value(const char *s, size_t len, size_t *pos, int depth);
+
+static bool skip_json_container(const char *s, size_t len, size_t *pos, int depth, bool is_object) {
+    char close_ch = is_object ? '}' : ']';
+    *pos += 1U;
+    skip_ws(s, len, pos);
+    if (*pos < len && s[*pos] == close_ch) {
+        *pos += 1U;
+        return true;
+    }
+    for (;;) {
+        if (is_object) {
+            if (!skip_json_string(s, len, pos)) {
+                return false;
+            }
+            skip_ws(s, len, pos);
+            if (*pos >= len || s[*pos] != ':') {
+                return false;
+            }
+            *pos += 1U;
+            skip_ws(s, len, pos);
+        }
+        if (!skip_json_value(s, len, pos, depth + 1)) {
+            return false;
+        }
+        skip_ws(s, len, pos);
+        if (*pos >= len) {
+            return false;
+        }
+        if (s[*pos] == close_ch) {
+            *pos += 1U;
+            return true;
+        }
+        if (s[*pos] != ',') {
+            return false;
+        }
+        *pos += 1U;
+        skip_ws(s, len, pos);
+    }
+}
+
+static bool skip_json_value(const char *s, size_t len, size_t *pos, int depth) {
+    if (depth > ROT_SESSION_JSON_MAX_DEPTH || *pos >= len) {
+        return false;
+    }
+    char c = s[*pos];
+    if (c == '"') {
+        return skip_json_string(s, len, pos);
+    }
+    if (c == '{') {
+        return skip_json_container(s, len, pos, depth, true);
+    }
+    if (c == '[') {
+        return skip_json_container(s, len, pos, depth, false);
+    }
+    if (c == 't') {
+        return parse_json_literal(s, len, pos, "true");
+    }
+    if (c == 'f') {
+        return parse_json_literal(s, len, pos, "false");
+    }
+    if (c == 'n') {
+        return parse_json_literal(s, len, pos, "null");
+    }
+    if (c == '-' || isdigit((unsigned char)c)) {
+        return skip_json_number(s, len, pos);
+    }
+    return false;
+}
+
+static bool parse_session_field(const char *key, const char *json, size_t len, size_t *pos, rot_session_info *parsed,
+                                parse_seen_flags *seen) {
+    if (strcmp(key, "schema") == 0) {
+        char schema[64];
+        if (seen->schema || !parse_json_string(json, len, pos, schema, sizeof schema) ||
+            strcmp(schema, ROT_SESSION_SCHEMA) != 0) {
+            return false;
+        }
+        seen->schema = true;
+        return true;
+    }
+    if (strcmp(key, "pid") == 0) {
+        int64_t v = 0;
+        if (seen->pid || !parse_json_i64(json, len, pos, &v) || v <= 0 || (int64_t)(pid_t)v != v) {
+            return false;
+        }
+        parsed->pid = (pid_t)v;
+        seen->pid = true;
+        return true;
+    }
+    if (strcmp(key, "phase") == 0) {
+        if (seen->phase || !parse_json_string(json, len, pos, parsed->phase, sizeof parsed->phase) ||
+            parsed->phase[0] == '\0') {
+            return false;
+        }
+        seen->phase = true;
+        return true;
+    }
+    if (strcmp(key, "geometry") == 0) {
+        if (seen->geometry) {
+            return false;
+        }
+        if (*pos < len && json[*pos] == 'n') {
+            if (!parse_json_literal(json, len, pos, "null")) {
+                return false;
+            }
+            parsed->geometry[0] = '\0';
+            parsed->has_geometry = false;
+        } else {
+            if (!parse_json_string(json, len, pos, parsed->geometry, sizeof parsed->geometry)) {
+                return false;
+            }
+            parsed->has_geometry = parsed->geometry[0] != '\0';
+        }
+        seen->geometry = true;
+        return true;
+    }
+    if (strcmp(key, "started_at") == 0) {
+        int64_t v = 0;
+        if (seen->started || !parse_json_i64(json, len, pos, &v) || v < 0) {
+            return false;
+        }
+        parsed->started_at_ms = v;
+        seen->started = true;
+        return true;
+    }
+    if (strcmp(key, "starttime") == 0) {
+        uint64_t v = 0U;
+        if (seen->starttime || !parse_json_u64(json, len, pos, &v)) {
+            return false;
+        }
+        parsed->proc_start_ticks = v;
+        parsed->has_proc_start = true;
+        seen->starttime = true;
+        return true;
+    }
+    return skip_json_value(json, len, pos, 0);
 }
 
 bool rot_session_parse_json(const char *json, size_t len, rot_session_info *out) {
@@ -235,17 +567,12 @@ bool rot_session_parse_json(const char *json, size_t len, rot_session_info *out)
     pos += 1U;
 
     rot_session_info parsed = {0};
-    bool seen_schema = false;
-    bool seen_pid = false;
-    bool seen_phase = false;
-    bool seen_geometry = false;
-    bool seen_started = false;
+    parse_seen_flags seen = {0};
 
     skip_ws(json, len, &pos);
     if (pos >= len || json[pos] == '}') {
         return false;
     }
-
     for (;;) {
         char key[64];
         if (!parse_json_string(json, len, &pos, key, sizeof key)) {
@@ -257,55 +584,9 @@ bool rot_session_parse_json(const char *json, size_t len, rot_session_info *out)
         }
         pos += 1U;
         skip_ws(json, len, &pos);
-
-        if (strcmp(key, "schema") == 0) {
-            char schema[64];
-            if (seen_schema || !parse_json_string(json, len, &pos, schema, sizeof schema) ||
-                strcmp(schema, ROT_SESSION_SCHEMA) != 0) {
-                return false;
-            }
-            seen_schema = true;
-        } else if (strcmp(key, "pid") == 0) {
-            int64_t v = 0;
-            if (seen_pid || !parse_json_i64(json, len, &pos, &v) || v <= 0 || (int64_t)(pid_t)v != v) {
-                return false;
-            }
-            parsed.pid = (pid_t)v;
-            seen_pid = true;
-        } else if (strcmp(key, "phase") == 0) {
-            if (seen_phase || !parse_json_string(json, len, &pos, parsed.phase, sizeof parsed.phase) ||
-                parsed.phase[0] == '\0') {
-                return false;
-            }
-            seen_phase = true;
-        } else if (strcmp(key, "geometry") == 0) {
-            if (seen_geometry) {
-                return false;
-            }
-            if (pos < len && json[pos] == 'n') {
-                if (!parse_json_null(json, len, &pos)) {
-                    return false;
-                }
-                parsed.geometry[0] = '\0';
-                parsed.has_geometry = false;
-            } else {
-                if (!parse_json_string(json, len, &pos, parsed.geometry, sizeof parsed.geometry)) {
-                    return false;
-                }
-                parsed.has_geometry = parsed.geometry[0] != '\0';
-            }
-            seen_geometry = true;
-        } else if (strcmp(key, "started_at") == 0) {
-            int64_t v = 0;
-            if (seen_started || !parse_json_i64(json, len, &pos, &v) || v < 0) {
-                return false;
-            }
-            parsed.started_at_ms = v;
-            seen_started = true;
-        } else {
+        if (!parse_session_field(key, json, len, &pos, &parsed, &seen)) {
             return false;
         }
-
         skip_ws(json, len, &pos);
         if (pos >= len) {
             return false;
@@ -322,7 +603,7 @@ bool rot_session_parse_json(const char *json, size_t len, rot_session_info *out)
     }
 
     skip_ws(json, len, &pos);
-    if (pos != len || !seen_schema || !seen_pid || !seen_phase) {
+    if (pos != len || !seen.schema || !seen.pid || !seen.phase) {
         return false;
     }
     *out = parsed;
@@ -368,7 +649,11 @@ void rot_session_write_json(FILE *fp, const rot_session_info *info) {
     } else {
         fputs("null", fp);
     }
-    fprintf(fp, ", \"started_at\": %" PRId64 "}\n", info->started_at_ms);
+    fprintf(fp, ", \"started_at\": %" PRId64, info->started_at_ms);
+    if (info->has_proc_start) {
+        fprintf(fp, ", \"starttime\": %" PRIu64, info->proc_start_ticks);
+    }
+    fputs("}\n", fp);
 }
 
 static bool write_file_atomic(const char *dir, const char *filename, const char *payload, size_t len) {
@@ -412,7 +697,7 @@ static bool write_file_atomic(const char *dir, const char *filename, const char 
 }
 
 static bool write_session_json_atomic(const char *dir, const rot_session_info *info) {
-    char buf[1024];
+    char buf[2048];
     FILE *fp = fmemopen(buf, sizeof buf - 1U, "w");
     if (fp == NULL) {
         return false;
@@ -435,18 +720,14 @@ static bool write_session_pid_atomic(const char *dir, pid_t pid) {
     return write_file_atomic(dir, "session.pid", buf, (size_t)n);
 }
 
-static bool read_file_bounded(const char *path, char *buf, size_t cap, size_t *out_len, bool *out_missing,
-                              int64_t *out_mtime_ms) {
-    *out_missing = false;
+static read_file_state read_file_bounded(const char *path, char *buf, size_t cap, size_t *out_len,
+                                         int64_t *out_mtime_ms) {
     if (out_mtime_ms != NULL) {
         *out_mtime_ms = 0;
     }
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        if (errno == ENOENT) {
-            *out_missing = true;
-        }
-        return false;
+        return (errno == ENOENT) ? READ_FILE_MISSING : READ_FILE_IO_ERR;
     }
     if (out_mtime_ms != NULL) {
         struct stat st = {0};
@@ -462,7 +743,7 @@ static bool read_file_bounded(const char *path, char *buf, size_t cap, size_t *o
                 continue;
             }
             close(fd);
-            return false;
+            return READ_FILE_IO_ERR;
         }
         if (got == 0) {
             break;
@@ -473,11 +754,14 @@ static bool read_file_bounded(const char *path, char *buf, size_t cap, size_t *o
     ssize_t tail = read(fd, &extra, 1U);
     close(fd);
     if (tail > 0) {
-        return false;
+        return READ_FILE_TOO_LARGE;
+    }
+    if (tail < 0) {
+        return READ_FILE_IO_ERR;
     }
     buf[total] = '\0';
     *out_len = total;
-    return true;
+    return READ_FILE_OK;
 }
 
 static bool parse_pid_text(const char *buf, size_t len, pid_t *out_pid) {
@@ -509,13 +793,13 @@ static bool lock_session_dir(const char *dir, bool create_dir, int *out_fd, bool
         }
     } else {
         struct stat st = {0};
-        if (stat(dir, &st) != 0) {
+        if (lstat(dir, &st) != 0) {
             if (errno == ENOENT && out_missing_dir != NULL) {
                 *out_missing_dir = true;
             }
             return false;
         }
-        if (!S_ISDIR(st.st_mode)) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
             return false;
         }
     }
@@ -544,6 +828,16 @@ static void unlock_session_dir(int fd) {
     }
 }
 
+static void unlink_session_files_locked(const char *dir) {
+    char path[ROT_SESSION_PATH_CAP];
+    if (join_path(dir, "session.json", path, sizeof path)) {
+        (void)unlink(path);
+    }
+    if (join_path(dir, "session.pid", path, sizeof path)) {
+        (void)unlink(path);
+    }
+}
+
 static rot_session_result read_active_locked(const char *dir, rot_session_info *out_info, bool *out_from_json) {
     if (out_from_json != NULL) {
         *out_from_json = false;
@@ -557,23 +851,35 @@ static rot_session_result read_active_locked(const char *dir, rot_session_info *
 
     char buf[ROT_SESSION_FILE_CAP];
     size_t len = 0U;
-    bool missing = false;
-    if (read_file_bounded(json_path, buf, sizeof buf, &len, &missing, NULL)) {
+    read_file_state rjs = read_file_bounded(json_path, buf, sizeof buf, &len, NULL);
+    if (rjs == READ_FILE_IO_ERR) {
+        return ROT_SESSION_ERR_IO;
+    }
+    if (rjs == READ_FILE_OK) {
         rot_session_info info = {0};
-        if (rot_session_parse_json(buf, len, &info) && rot_session_pid_alive(info.pid)) {
-            *out_info = info;
-            if (out_from_json != NULL) {
-                *out_from_json = true;
+        if (rot_session_parse_json(buf, len, &info)) {
+            if (session_info_alive(&info)) {
+                *out_info = info;
+                if (out_from_json != NULL) {
+                    *out_from_json = true;
+                }
+                return ROT_SESSION_OK;
             }
-            return ROT_SESSION_OK;
+            (void)unlink(json_path);
+            (void)unlink(pid_path);
+            return ROT_SESSION_NONE;
         }
         (void)unlink(json_path);
-    } else if (!missing) {
+    } else if (rjs == READ_FILE_TOO_LARGE) {
         (void)unlink(json_path);
     }
 
     int64_t mtime_ms = 0;
-    if (read_file_bounded(pid_path, buf, sizeof buf, &len, &missing, &mtime_ms)) {
+    read_file_state rps = read_file_bounded(pid_path, buf, sizeof buf, &len, &mtime_ms);
+    if (rps == READ_FILE_IO_ERR) {
+        return ROT_SESSION_ERR_IO;
+    }
+    if (rps == READ_FILE_OK) {
         pid_t pid = 0;
         if (parse_pid_text(buf, len, &pid) && rot_session_pid_alive(pid)) {
             rot_session_info info = {0};
@@ -585,7 +891,7 @@ static rot_session_result read_active_locked(const char *dir, rot_session_info *
             return ROT_SESSION_OK;
         }
         (void)unlink(pid_path);
-    } else if (!missing) {
+    } else if (rps == READ_FILE_TOO_LARGE) {
         (void)unlink(pid_path);
     }
 
@@ -601,7 +907,7 @@ static bool resolve_dir_arg(const char *dir, char *out, size_t cap) {
 }
 
 static bool fill_info_fields(rot_session_info *info, pid_t pid, const char *phase, const char *geometry,
-                             int64_t started_at_ms) {
+                             int64_t started_at_ms, bool has_start, uint64_t start_ticks) {
     if (phase == NULL || phase[0] == '\0') {
         return false;
     }
@@ -621,6 +927,18 @@ static bool fill_info_fields(rot_session_info *info, pid_t pid, const char *phas
     }
     info->pid = pid;
     info->started_at_ms = started_at_ms;
+    info->has_proc_start = has_start;
+    info->proc_start_ticks = start_ticks;
+    return true;
+}
+
+static bool handle_matches_info(const rot_session_handle *handle, const rot_session_info *info) {
+    if (info->pid != handle->owner_pid) {
+        return false;
+    }
+    if (handle->has_owner_start && info->has_proc_start && info->proc_start_ticks != handle->owner_start_ticks) {
+        return false;
+    }
     return true;
 }
 
@@ -636,9 +954,12 @@ rot_session_result rot_session_claim_at(const char *dir, const char *phase, cons
     if (!resolve_dir_arg(dir, resolved, sizeof resolved)) {
         return ROT_SESSION_ERR_INVALID;
     }
+    pid_t self_pid = getpid();
+    uint64_t start_ticks = 0U;
+    bool has_start = read_proc_stat_info(self_pid, NULL, &start_ticks);
     int64_t now_ms = rot_session_now_ms();
     rot_session_info info = {0};
-    if (!fill_info_fields(&info, getpid(), phase, geometry, now_ms)) {
+    if (!fill_info_fields(&info, self_pid, phase, geometry, now_ms, has_start, start_ticks)) {
         return ROT_SESSION_ERR_INVALID;
     }
 
@@ -680,6 +1001,8 @@ rot_session_result rot_session_claim_at(const char *dir, const char *phase, cons
     snprintf(out_handle->dir, sizeof out_handle->dir, "%s", resolved);
     out_handle->owner_pid = info.pid;
     out_handle->started_at_ms = info.started_at_ms;
+    out_handle->owner_start_ticks = start_ticks;
+    out_handle->has_owner_start = has_start;
     out_handle->active = true;
     return ROT_SESSION_OK;
 }
@@ -689,7 +1012,8 @@ rot_session_result rot_session_update(rot_session_handle *handle, const char *ph
         return ROT_SESSION_ERR_INVALID;
     }
     rot_session_info next = {0};
-    if (!fill_info_fields(&next, handle->owner_pid, phase, geometry, handle->started_at_ms)) {
+    if (!fill_info_fields(&next, handle->owner_pid, phase, geometry, handle->started_at_ms, handle->has_owner_start,
+                          handle->owner_start_ticks)) {
         return ROT_SESSION_ERR_INVALID;
     }
 
@@ -705,13 +1029,13 @@ rot_session_result rot_session_update(rot_session_handle *handle, const char *ph
     }
     char buf[ROT_SESSION_FILE_CAP];
     size_t len = 0U;
-    bool missing = false;
-    if (!read_file_bounded(json_path, buf, sizeof buf, &len, &missing, NULL)) {
+    read_file_state rjs = read_file_bounded(json_path, buf, sizeof buf, &len, NULL);
+    if (rjs != READ_FILE_OK) {
         unlock_session_dir(lock_fd);
-        return missing ? ROT_SESSION_NONE : ROT_SESSION_ERR_IO;
+        return (rjs == READ_FILE_MISSING) ? ROT_SESSION_NONE : ROT_SESSION_ERR_IO;
     }
     rot_session_info current = {0};
-    if (!rot_session_parse_json(buf, len, &current) || current.pid != handle->owner_pid) {
+    if (!rot_session_parse_json(buf, len, &current) || !handle_matches_info(handle, &current)) {
         unlock_session_dir(lock_fd);
         return ROT_SESSION_CONFLICT;
     }
@@ -733,17 +1057,16 @@ void rot_session_release(rot_session_handle *handle) {
         char pid_path[ROT_SESSION_PATH_CAP];
         char buf[ROT_SESSION_FILE_CAP];
         size_t len = 0U;
-        bool missing = false;
 
         if (join_path(handle->dir, "session.json", json_path, sizeof json_path) &&
-            read_file_bounded(json_path, buf, sizeof buf, &len, &missing, NULL)) {
+            read_file_bounded(json_path, buf, sizeof buf, &len, NULL) == READ_FILE_OK) {
             rot_session_info current = {0};
-            if (rot_session_parse_json(buf, len, &current) && current.pid == handle->owner_pid) {
+            if (rot_session_parse_json(buf, len, &current) && handle_matches_info(handle, &current)) {
                 (void)unlink(json_path);
             }
         }
         if (join_path(handle->dir, "session.pid", pid_path, sizeof pid_path) &&
-            read_file_bounded(pid_path, buf, sizeof buf, &len, &missing, NULL)) {
+            read_file_bounded(pid_path, buf, sizeof buf, &len, NULL) == READ_FILE_OK) {
             pid_t current_pid = 0;
             if (parse_pid_text(buf, len, &current_pid) && current_pid == handle->owner_pid) {
                 (void)unlink(pid_path);
@@ -776,19 +1099,34 @@ rot_session_result rot_session_signal_at(const char *dir, int sig, pid_t *out_pi
     if (out_pid != NULL) {
         *out_pid = 0;
     }
+    char resolved[3840];
+    if (!resolve_dir_arg(dir, resolved, sizeof resolved)) {
+        return ROT_SESSION_ERR_INVALID;
+    }
+    int lock_fd = -1;
+    bool missing_dir = false;
+    if (!lock_session_dir(resolved, false, &lock_fd, &missing_dir)) {
+        return missing_dir ? ROT_SESSION_NONE : ROT_SESSION_ERR_IO;
+    }
     rot_session_info info = {0};
-    rot_session_result res = rot_session_read_at(dir, &info);
+    rot_session_result res = read_active_locked(resolved, &info, NULL);
     if (res != ROT_SESSION_OK) {
+        unlock_session_dir(lock_fd);
         return res;
     }
     if (out_pid != NULL) {
         *out_pid = info.pid;
     }
     if (kill(info.pid, sig) != 0) {
-        if (errno == ESRCH) {
+        int err = errno;
+        if (err == ESRCH) {
+            unlink_session_files_locked(resolved);
+            unlock_session_dir(lock_fd);
             return ROT_SESSION_NONE;
         }
+        unlock_session_dir(lock_fd);
         return ROT_SESSION_ERR_IO;
     }
+    unlock_session_dir(lock_fd);
     return ROT_SESSION_OK;
 }

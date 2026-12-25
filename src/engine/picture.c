@@ -129,7 +129,7 @@ static rot_status open_spill_file(uint64_t total_bytes, int *out_fd) {
     const char *home = getenv("HOME");
     size_t cap = 0;
     char *dir = NULL;
-    if (xdg != NULL && xdg[0] != '\0') {
+    if (xdg != NULL && xdg[0] == '/') {
         cap = strlen(xdg) + sizeof "/rotulus";
         dir = malloc(cap);
         if (dir == NULL) {

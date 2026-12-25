@@ -9,10 +9,11 @@
 
 static volatile sig_atomic_t g_finish_requested = 0;
 static volatile sig_atomic_t g_cancel_requested = 0;
-static int g_sig_pipe[2] = {-1, -1};
+static int g_sig_read_fd = -1;
+static volatile sig_atomic_t g_sig_write_fd = -1;
 
 static void wake_signal_pipe(char code) {
-    int fd = g_sig_pipe[1];
+    int fd = (int)g_sig_write_fd;
     if (fd >= 0) {
         int saved = errno;
         ssize_t ignored = write(fd, &code, 1U);
@@ -34,10 +35,13 @@ static void on_sigterm(int sig) {
 }
 
 void rot_sig_install(void) {
-    if (g_sig_pipe[0] < 0) {
-        if (pipe2(g_sig_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
-            g_sig_pipe[0] = -1;
-            g_sig_pipe[1] = -1;
+    g_finish_requested = 0;
+    g_cancel_requested = 0;
+    if (g_sig_read_fd < 0) {
+        int fds[2] = {-1, -1};
+        if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0) {
+            g_sig_read_fd = fds[0];
+            g_sig_write_fd = fds[1];
         }
     }
 
@@ -54,26 +58,37 @@ void rot_sig_install(void) {
 }
 
 void rot_sig_close(void) {
-    if (g_sig_pipe[0] >= 0) {
-        close(g_sig_pipe[0]);
-        g_sig_pipe[0] = -1;
+    int wfd = (int)g_sig_write_fd;
+    g_sig_write_fd = -1;
+
+    struct sigaction sa_dfl = {0};
+    sa_dfl.sa_handler = SIG_DFL;
+    sigemptyset(&sa_dfl.sa_mask);
+    sigaction(SIGUSR1, &sa_dfl, NULL);
+    sigaction(SIGTERM, &sa_dfl, NULL);
+    sigaction(SIGINT, &sa_dfl, NULL);
+
+    if (g_sig_read_fd >= 0) {
+        close(g_sig_read_fd);
+        g_sig_read_fd = -1;
     }
-    if (g_sig_pipe[1] >= 0) {
-        close(g_sig_pipe[1]);
-        g_sig_pipe[1] = -1;
+    if (wfd >= 0) {
+        close(wfd);
     }
+    g_finish_requested = 0;
+    g_cancel_requested = 0;
 }
 
 int rot_sig_fd(void) {
-    return g_sig_pipe[0];
+    return g_sig_read_fd;
 }
 
 void rot_sig_drain(void) {
-    if (g_sig_pipe[0] < 0) {
+    if (g_sig_read_fd < 0) {
         return;
     }
     char buf[64];
-    while (read(g_sig_pipe[0], buf, sizeof buf) > 0) {
+    while (read(g_sig_read_fd, buf, sizeof buf) > 0) {
     }
 }
 

@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "cli_output.h"
+#include "cli_signals.h"
 #include "engine/mark.h"
 #include "engine/writer.h"
 
@@ -23,6 +24,11 @@ typedef struct unmark_ctx {
     const unmark_span *spans;
     size_t span_count;
 } unmark_ctx;
+
+static bool unmark_cancelled(void *ctx) {
+    (void)ctx;
+    return rot_sig_cancel_requested();
+}
 
 static bool resolve_output_canonical(const char *path, char *buf, size_t cap) {
     char *direct = realpath(path, NULL);
@@ -141,18 +147,9 @@ static rot_status build_kept_spans(uint32_t total_height, const rot_mark_found *
     return ROT_OK;
 }
 
-int rot_cmd_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
-    if (opts->positional == NULL || opts->output == NULL) {
-        fprintf(stderr, "rotulus: usage: rotulus unmark IMAGE -o OUT\n");
-        return 2;
-    }
+static int run_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
     const char *in_path = opts->positional;
     const char *out_path = opts->output;
-    if (paths_refer_to_same_file(in_path, out_path)) {
-        fprintf(stderr, "rotulus: refusing to overwrite input image %s\n", in_path);
-        return 2;
-    }
-
     rot_picture *pic = NULL;
     rot_row_source in_src = {0};
     rot_status st = rot_picture_open(in_path, &pic, &in_src);
@@ -174,7 +171,7 @@ int rot_cmd_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
     size_t span_count = 0U;
     uint32_t out_height = 0U;
     st = build_kept_spans(in_src.height, found, found_count, &spans, &span_count, &out_height);
-    free(found);
+    rot_marks_free(found);
     if (st != ROT_OK || out_height == 0U) {
         fprintf(stderr,
                 out_height == 0U ? "rotulus: nothing left in %s after removing %zu break %s\n"
@@ -213,9 +210,12 @@ int rot_cmd_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
         return 2;
     }
 
-    st = rot_picture_write(out_path, fmt, &out_src);
+    st = rot_picture_write_cancel(out_path, fmt, &out_src, unmark_cancelled, NULL);
     free(spans);
     rot_picture_close(pic);
+    if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
+        return 130;
+    }
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: failed to write %s (%s)\n", out_path, rot_status_name(st));
         return 2;
@@ -223,5 +223,23 @@ int rot_cmd_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
 
     FILE *msg_fp = (strcmp(out_path, "-") == 0) ? stderr : stdout;
     fprintf(msg_fp, "removed %zu break %s\n", found_count, found_count == 1U ? "mark" : "marks");
+    if (fflush(msg_fp) != 0 || ferror(msg_fp) != 0) {
+        return 2;
+    }
     return 0;
+}
+
+int rot_cmd_unmark(const rot_cli_opts *opts, const rot_config *cfg) {
+    if (opts->positional == NULL || opts->output == NULL) {
+        fprintf(stderr, "rotulus: usage: rotulus unmark IMAGE -o OUT\n");
+        return 2;
+    }
+    if (paths_refer_to_same_file(opts->positional, opts->output)) {
+        fprintf(stderr, "rotulus: refusing to overwrite input image %s\n", opts->positional);
+        return 2;
+    }
+    rot_sig_install();
+    int rc = run_unmark(opts, cfg);
+    rot_sig_close();
+    return rc;
 }

@@ -190,9 +190,9 @@ static void touch_bit(place_ctx *ctx, int r, int c, uint8_t *byte, int bit_shift
     size_t idx = (size_t)r * (size_t)ctx->ncol + (size_t)c;
     ctx->seen[idx] = 1;
     if (ctx->reading) {
-        *byte |= (uint8_t)((ctx->bits[idx] & 1U) << bit_shift);
+        *byte |= (uint8_t)((ctx->bits[idx] & 1U) << (unsigned)bit_shift);
     } else {
-        ctx->bits[idx] = (uint8_t)((*byte >> bit_shift) & 1U);
+        ctx->bits[idx] = (uint8_t)(((unsigned)*byte >> (unsigned)bit_shift) & 1U);
     }
 }
 

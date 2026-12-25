@@ -50,7 +50,7 @@ rotulus scroll       # run again to finish and write the picture
 
 Because `rotulus scroll` starts a capture and a second run finishes it, one Hyprland binding does both: `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. `rotulus finish` also ends a capture, `rotulus cancel` discards it, and `rotulus status` reports an active session.
 
-Output is lossless and streamed row by row through built-in `libjxl` and `libpng` (`auto` chooses JPEG XL where it compresses strongly inside the memory cap and PNG on very large or wide transparent pages), saved under `~/Pictures/Screenshots` with collision-safe timestamps by default (`-o page.png` or `-o page.jxl` picks a file). `rotulus shot` captures a region once, `rotulus unmark IMAGE -o OUT` strips break bars from a finished picture, and `rotulus doctor` checks compositor protocols and cache writability; see `rotulus --help` for all options.
+Output is lossless and streamed row by row through built-in `libjxl` and `libpng` (`auto` chooses JPEG XL where it compresses strongly inside the memory cap and PNG on very large or wide transparent pages), saved under `~/Pictures/Screenshots` with collision-safe timestamps by default (`-o page.png` or `-o page.jxl` picks a file). `rotulus shot` captures a region once, `rotulus unmark IMAGE -o OUT` strips break bars from a finished picture, and `rotulus doctor` checks config, cache writability, compositor capture protocols, and `zwlr-layer-shell-v1`; see `rotulus --help` for all options.
 
 ## Strips and JSON
 
@@ -66,9 +66,9 @@ rotulus scroll --strips-dir pages --result-json page.json
 
 ## Install and Library
 
-Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus layer shell for the border; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. At run time it uses `slurp` to choose a region.
+Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus `zwlr-layer-shell-v1` for the live border overlay; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. At run time it uses `slurp` to choose a region.
 
-Building needs a C11 compiler, `make`, `pkg-config`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, `libjxl` (with `libjxl_threads`), and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
+Building `librotulus.a` needs only a C11 compiler, `make`, `pkg-config`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
 
 ```sh
 for repo in umber gishur umber-shell rotulus; do
@@ -77,7 +77,7 @@ for repo in umber gishur umber-shell rotulus; do
 done
 ```
 
-`make install` installs the `rotulus` binary along with the C11/C++26 static library `librotulus.a`, public headers under `include/rotulus/`, and `rotulus.pc` (`pkg-config --cflags --static --libs rotulus`).
+`make install` installs the `rotulus` binary along with the C11/C++26 static library `librotulus.a`, public headers under `include/rotulus/`, and `rotulus.pc` (`pkg-config --cflags --static --libs rotulus`). `librotulus.a` has zero UI, font, `umber`, or `SDL3` dependencies, localizes internal and Wayland protocol symbols so consumers never hit link collisions, and lets headless picture/mark consumers link without `wayland-client`.
 
 `docs/pictures/run.sh` regenerates the pictures above from real captures and fails unless the scroll captures match the page pixel for pixel.
 

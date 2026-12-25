@@ -64,15 +64,17 @@ static rot_status ensure_directory(const char *path) {
         if (buf[i] == '/') {
             buf[i] = '\0';
             if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+                int err = errno;
                 free(buf);
-                return ROT_ERR_IO;
+                return (err == ENOSPC || err == EDQUOT) ? ROT_ERR_NO_SPACE : ROT_ERR_IO;
             }
             buf[i] = '/';
         }
     }
     if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+        int err = errno;
         free(buf);
-        return ROT_ERR_IO;
+        return (err == ENOSPC || err == EDQUOT) ? ROT_ERR_NO_SPACE : ROT_ERR_IO;
     }
     free(buf);
     if (stat(path, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
