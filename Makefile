@@ -53,12 +53,11 @@ SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/c
 	tests/scenes/scenes_effects.c tests/scenes/scenes_paths.c tests/scenes/scenes.c \
 	tests/scenes/random_scene.c tests/scenes/score_png.c tests/scenes/score.c
 SCENES_HDRS := $(wildcard tests/scenes/*.h)
-SCENES_PAGE_SRCS := $(if $(wildcard src/engine/page.c),$(ENGINE_SRCS),tests/scenes/standin_page.c)
-SCENES_LIBS := $(if $(wildcard src/engine/page.c),$(ENGINE_LIBS),$(PKG_PNG_LIBS))
-SCENES_CFLAGS := $(if $(wildcard src/engine/page.c),$(ENGINE_CFLAGS),$(PKG_PNG_CFLAGS))
+SCENES_PAGE_SRCS := $(ENGINE_SRCS)
+SCENES_LIBS := $(ENGINE_LIBS)
+SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
-LIB_PAGE_SRC := $(if $(wildcard src/engine/page.c),,tests/scenes/standin_page.c)
-LIB_SRCS = $(ENGINE_SRCS) $(LIB_PAGE_SRC) src/image.c src/wayland_capture.c src/screen_stream.c
+LIB_SRCS = $(ENGINE_SRCS) src/image.c src/wayland_capture.c src/screen_stream.c
 LIB_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_SRCS))
 
 CLI_UNIT_SRCS = src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c

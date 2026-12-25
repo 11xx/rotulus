@@ -207,6 +207,7 @@ struct sc_scene {
     int32_t anim_pic_idx;
     sc_block_info anim_box;
     uint8_t *overlay_ref;
+    uint8_t *floating_white;
     uint8_t *glass_ref;
     uint32_t hdr_h;
     uint32_t foot_h;
@@ -337,6 +338,12 @@ static bool init_overlay_refs(sc_scene *sc) {
         }
         if ((sp->effects & SC_EFF_FLOATING_UI) != 0U) {
             sc_effect_draw_floating_ui(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font);
+            sc->floating_white = malloc((size_t)sp->view_w * sp->view_h * 4U);
+            if (sc->floating_white == NULL) {
+                return false;
+            }
+            memset(sc->floating_white, 255, (size_t)sp->view_w * sp->view_h * 4U);
+            sc_effect_draw_floating_ui(sc->floating_white, sp->view_w, sp->view_h, stride, &sc->ui_font);
         }
         if ((sp->effects & SC_EFF_SHRINK_HEADER) != 0U) {
             sc_effect_draw_shrink_header(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font, true);
@@ -448,6 +455,7 @@ void sc_scene_close(sc_scene *sc) {
     free(sc->scratch_pic_pending);
     free(sc->video_scratch);
     free(sc->overlay_ref);
+    free(sc->floating_white);
     free(sc->glass_ref);
     free(sc);
 }
@@ -671,9 +679,31 @@ static bool px_within_tol(const uint8_t a[4], const uint8_t b[4], uint8_t tol) {
     return true;
 }
 
-static bool floating_pixel_never_clean(const sc_scene *sc, int32_t gx, int32_t gy, int32_t *out_vx, int32_t *out_vy) {
+static bool floating_px_matches_bg(const uint8_t got[4], const uint8_t ov_b[4], const uint8_t ov_w[4],
+                                   const uint8_t truth[4], uint8_t tol) {
+    if (got[3] != 255U) {
+        return false;
+    }
+    for (int c = 0; c < 3; ++c) {
+        int trans = (int)ov_w[c] - (int)ov_b[c];
+        int exp = (int)ov_b[c] + (trans * (int)truth[c] + 127) / 255;
+        int d = (int)got[c] - exp;
+        if (d < 0) {
+            d = -d;
+        }
+        int allow = (trans != 0 && tol < 1U) ? 1 : (int)tol;
+        if (d > allow) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool floating_pixel_never_clean_matches(const sc_scene *sc, int32_t gx, int32_t gy, const uint8_t got[4],
+                                               const uint8_t truth[4], uint8_t tol) {
     const sc_spec *sp = sc->spec;
     bool seen_under = false;
+    bool matched = false;
     int32_t sw = (int32_t)sp->view_w > SC_SEARCH_W + 40 ? SC_SEARCH_W : (int32_t)sp->view_w / 2;
     int32_t fx = (int32_t)sp->view_w - SC_FAB_W - SC_FAB_MARGIN;
     int32_t fy = (int32_t)sp->view_h - SC_FAB_H - SC_FAB_MARGIN;
@@ -690,18 +720,22 @@ static bool floating_pixel_never_clean(const sc_scene *sc, int32_t gx, int32_t g
             return false;
         }
         seen_under = true;
-        *out_vx = vx;
-        *out_vy = vy;
+        if (!matched) {
+            size_t off = ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
+            if (floating_px_matches_bg(got, sc->overlay_ref + off, sc->floating_white + off, truth, tol)) {
+                matched = true;
+            }
+        }
     }
-    return seen_under;
+    return seen_under && matched;
 }
 
-static bool chrome_pixel_never_clean(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, int32_t *out_vx,
-                                     int32_t *out_vy, bool *out_glass_or_shrink) {
+static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy,
+                                             const uint8_t got[4], uint8_t tol) {
     const sc_spec *sp = sc->spec;
     uint32_t eff = sp->effects;
     bool seen_under = false;
-    *out_glass_or_shrink = false;
+    bool matched = false;
     for (size_t i = 0; i < sc->step_count; ++i) {
         if (sc->steps[i].doc_index != doc_index) {
             continue;
@@ -712,18 +746,19 @@ static bool chrome_pixel_never_clean(const sc_scene *sc, uint32_t doc_index, int
             continue;
         }
         bool covered = false;
+        bool gs = false;
         if ((eff & SC_EFF_FIXED_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
             covered = true;
         }
         if ((eff & SC_EFF_GLASS_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
             covered = true;
-            *out_glass_or_shrink = true;
+            gs = true;
         }
         if ((eff & SC_EFF_SHRINK_HEADER) != 0U) {
             int32_t hh = (i == 0U || (int32_t)floor(sc->steps[i].y + 0.5) == 0) ? SC_SHRINK_BIG_H : SC_SHRINK_SMALL_H;
             if (vy < hh) {
                 covered = true;
-                *out_glass_or_shrink = true;
+                gs = true;
             }
         }
         if ((eff & SC_EFF_AUTOHIDE_HEADER) != 0U) {
@@ -739,10 +774,16 @@ static bool chrome_pixel_never_clean(const sc_scene *sc, uint32_t doc_index, int
             return false;
         }
         seen_under = true;
-        *out_vx = vx;
-        *out_vy = vy;
+        if (!matched) {
+            if (gs) {
+                matched = (got[3] == 255U);
+            } else if (sc->overlay_ref != NULL) {
+                const uint8_t *ov = sc->overlay_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
+                matched = px_within_tol(got, ov, tol);
+            }
+        }
     }
-    return seen_under;
+    return seen_under && matched;
 }
 
 bool sc_scene_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, const uint8_t got[4],
@@ -767,27 +808,12 @@ bool sc_scene_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, 
     }
     uint32_t chrome =
         SC_EFF_FIXED_HEADER | SC_EFF_FIXED_FOOTER | SC_EFF_GLASS_HEADER | SC_EFF_SHRINK_HEADER | SC_EFF_AUTOHIDE_HEADER;
-    if ((eff & chrome) != 0U) {
-        int32_t vx = 0;
-        int32_t vy = 0;
-        bool gs = false;
-        if (chrome_pixel_never_clean(sc, doc_index, gx, gy, &vx, &vy, &gs)) {
-            if (gs) {
-                return got[3] == 255U;
-            }
-            if (sc->overlay_ref != NULL) {
-                const uint8_t *ov = sc->overlay_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
-                return px_within_tol(got, ov, tol);
-            }
-        }
+    if ((eff & chrome) != 0U && chrome_pixel_never_clean_matches(sc, doc_index, gx, gy, got, tol)) {
+        return true;
     }
-    if ((eff & SC_EFF_FLOATING_UI) != 0U && sc->overlay_ref != NULL) {
-        int32_t vx = 0;
-        int32_t vy = 0;
-        if (floating_pixel_never_clean(sc, gx, gy, &vx, &vy)) {
-            const uint8_t *ov = sc->overlay_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
-            return px_within_tol(got, ov, tol);
-        }
+    if ((eff & SC_EFF_FLOATING_UI) != 0U && sc->overlay_ref != NULL && sc->floating_white != NULL &&
+        floating_pixel_never_clean_matches(sc, gx, gy, got, truth, tol)) {
+        return true;
     }
     return false;
 }
