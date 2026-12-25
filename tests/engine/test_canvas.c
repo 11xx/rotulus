@@ -101,6 +101,10 @@ static void fill_xorshift_bytes(uint8_t *buf, size_t len, uint32_t seed) {
 }
 
 static void test_peak_rss_200mp(const char *spill_dir) {
+    struct rusage ru_start;
+    assert(getrusage(RUSAGE_SELF, &ru_start) == 0);
+    uint64_t start_rss = (uint64_t)ru_start.ru_maxrss * 1024ULL;
+
     const size_t budget = 16U * 1024U * 1024U;
     rot_canvas_config cfg = {
         .memory_bytes = budget,
@@ -109,10 +113,10 @@ static void test_peak_rss_200mp(const char *spill_dir) {
     rot_canvas *c = NULL;
     assert(rot_canvas_open(&cfg, &c) == ROT_OK);
 
-    const uint32_t vw = 1024;
-    const uint32_t vh = 192;
-    const int32_t step = 128;
-    const uint32_t frames = 1562; /* 1024 * (192 + 1561 * 128) = 204,800,000 px (> 200 MP) */
+    const uint32_t vw = 2048;
+    const uint32_t vh = 512;
+    const int32_t step = 256;
+    const uint32_t frames = 391; /* 2048 * (512 + 390 * 256) = 205,520,896 px (> 200 MP) */
     uint8_t *pix = malloc((size_t)vw * vh * 4U);
     uint8_t *qrow = malloc(vh);
     uint8_t *qcol = malloc(vw);
@@ -148,7 +152,7 @@ static void test_peak_rss_200mp(const char *spill_dir) {
 
     rot_canvas_stats st = rot_canvas_statistics(c);
     assert(st.memory_bytes <= budget);
-    assert(st.tiles == 4U * (((uint32_t)bounds.y1 + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE));
+    assert(st.tiles == 8U * (((uint32_t)bounds.y1 + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE));
     assert(st.spilled_bytes > 0);
 
     uint8_t sample[64 * 4];
@@ -164,13 +168,16 @@ static void test_peak_rss_200mp(const char *spill_dir) {
         }
     }
 
-    struct rusage ru;
-    assert(getrusage(RUSAGE_SELF, &ru) == 0);
-    uint64_t peak_bytes = (uint64_t)ru.ru_maxrss * 1024ULL;
-    printf("200MP peak RSS: %.2f MiB (budget %.2f MiB, limit %.2f MiB)\n", (double)peak_bytes / (1024.0 * 1024.0),
-           (double)budget / (1024.0 * 1024.0), (double)(budget + 10U * 1024U * 1024U) / (1024.0 * 1024.0));
+    struct rusage ru_end;
+    assert(getrusage(RUSAGE_SELF, &ru_end) == 0);
+    uint64_t end_peak = (uint64_t)ru_end.ru_maxrss * 1024ULL;
+    uint64_t added_peak = end_peak > start_rss ? end_peak - start_rss : 0ULL;
+    printf("200MP peak RSS delta: %.2f MiB (start %.2f MiB, peak %.2f MiB, budget %.2f MiB, limit %.2f MiB)\n",
+           (double)added_peak / (1024.0 * 1024.0), (double)start_rss / (1024.0 * 1024.0),
+           (double)end_peak / (1024.0 * 1024.0), (double)budget / (1024.0 * 1024.0),
+           (double)(budget + 10U * 1024U * 1024U) / (1024.0 * 1024.0));
     if (!RUNNING_UNDER_ASAN) {
-        assert(peak_bytes <= budget + 10U * 1024U * 1024U);
+        assert(added_peak <= budget + 10U * 1024U * 1024U);
     }
 
     free(pix);

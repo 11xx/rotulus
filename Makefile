@@ -62,9 +62,11 @@ build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENE
 	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) $(PKG_USH_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
+build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp
+
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(wildcard src/engine/*.h) $(wildcard tests/engine/*.h) src/image.c include/rotulus/rotulus.h | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread $(TEST_LDFLAGS)
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread $(TEST_LDFLAGS)
 
 engine-test: $(ENGINE_TESTS)
 	set -e; for t in $(ENGINE_TESTS); do echo "== $$t"; $$t; $$t.asan; done

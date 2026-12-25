@@ -642,24 +642,41 @@ static rot_status tile_ensure_resident(rot_canvas *c, uint32_t idx) {
         return ROT_OK;
     }
     assert(t->has_spill);
+
+    /* When no dirty victim needs compress_buf, read from spill before evicting or allocating. */
+    bool victim_clean = c->resident_count < c->max_resident ||
+                        (c->lru_tail != TILE_NONE && !c->tiles[c->lru_tail].dirty && c->tiles[c->lru_tail].has_spill);
     uint8_t *buf = NULL;
     uint8_t *rmq = NULL;
-    rot_status st = acquire_pixel_buffer(c, &buf, &rmq);
-    if (st != ROT_OK) {
-        return st;
+    rot_status st = ROT_OK;
+
+    if (victim_clean) {
+        st = ensure_compress_buf(c);
+        if (st == ROT_OK) {
+            st = pread_all(c->spill_fd, c->compress_buf, t->spill_len, t->spill_offset);
+        }
+        if (st == ROT_OK) {
+            st = acquire_pixel_buffer(c, &buf, &rmq);
+        }
+        if (st != ROT_OK) {
+            return st;
+        }
+    } else {
+        st = acquire_pixel_buffer(c, &buf, &rmq);
+        if (st != ROT_OK) {
+            return st;
+        }
+        st = ensure_compress_buf(c);
+        if (st == ROT_OK) {
+            st = pread_all(c->spill_fd, c->compress_buf, t->spill_len, t->spill_offset);
+        }
+        if (st != ROT_OK) {
+            free(buf);
+            free(rmq);
+            return st;
+        }
     }
-    st = ensure_compress_buf(c);
-    if (st != ROT_OK) {
-        free(buf);
-        free(rmq);
-        return st;
-    }
-    st = pread_all(c->spill_fd, c->compress_buf, t->spill_len, t->spill_offset);
-    if (st != ROT_OK) {
-        free(buf);
-        free(rmq);
-        return st;
-    }
+
     int dec = LZ4_decompress_safe((const char *)c->compress_buf, (char *)buf, (int)t->spill_len, TILE_BYTES);
     if (dec != TILE_BYTES) {
         free(buf);
