@@ -16,6 +16,16 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ROT_NOINLINE __attribute__((noinline))
+#define ROT_PREFETCH_R(addr) __builtin_prefetch((addr), 0, 1)
+#define ROT_PREFETCH_W(addr) __builtin_prefetch((addr), 1, 1)
+#else
+#define ROT_NOINLINE
+#define ROT_PREFETCH_R(addr) ((void)(addr))
+#define ROT_PREFETCH_W(addr) ((void)(addr))
+#endif
+
 enum {
     ROT_ANCHOR_W = 24,
     ROT_ANCHOR_H = 17,
@@ -32,6 +42,7 @@ enum {
     ROT_MIN_INDEX_BYTES = 512,
     ROT_MAX_PARTS_CAP = 4096,
     ROT_VOTE_STACK_CAP = 1024,
+    ROT_PROBE_BATCH = 16,
     ROT_MAX_HALVINGS = 48,
 };
 
@@ -157,27 +168,29 @@ static inline bool row_repeats_h(const uint8_t *row) {
     return ((a0 ^ a2) | (b0 ^ b2) | (c2 ^ c1)) == 0;
 }
 
-static inline bool patch_is_useful(const uint8_t *base, uint32_t stride, bool has_contrast) {
-    if (!has_contrast) {
-        uint8_t lo = 255;
-        uint8_t hi = 0;
-        for (uint32_t r = ROT_CORE_Y0; r <= ROT_CORE_Y1; r += 4U) {
-            const uint8_t *row = base + (size_t)r * stride + ROT_CORE_DX;
-            for (uint32_t c = 0; c < 8U; ++c) {
-                uint8_t v = row[c];
-                if (v < lo) {
-                    lo = v;
-                }
-                if (v > hi) {
-                    hi = v;
-                }
-            }
+static inline bool core_has_contrast_scalar(const uint8_t *r0, const uint8_t *r1) {
+    uint8_t lo = 255;
+    uint8_t hi = 0;
+    for (uint32_t c = 0; c < 8U; ++c) {
+        uint8_t v0 = r0[c];
+        uint8_t v1 = r1[c];
+        if (v0 < lo) {
+            lo = v0;
         }
-        if ((uint32_t)(hi - lo) < ROT_MIN_CONTRAST) {
-            return false;
+        if (v0 > hi) {
+            hi = v0;
+        }
+        if (v1 < lo) {
+            lo = v1;
+        }
+        if (v1 > hi) {
+            hi = v1;
         }
     }
+    return (uint32_t)(hi - lo) >= ROT_MIN_CONTRAST;
+}
 
+static inline bool patch_is_useful(const uint8_t *base, uint32_t stride) {
     /* Check hot core rows first; only inspect outer rows if both core rows repeat horizontally. */
     if (!row_repeats_h(base + (size_t)ROT_CORE_Y0 * stride) || !row_repeats_h(base + (size_t)ROT_CORE_Y1 * stride)) {
         return true;
@@ -210,6 +223,24 @@ static inline uint64_t hash_patch(const uint8_t *base, uint32_t stride) {
     return mix64(h0 ^ (h1 >> 23) ^ (h1 << 41));
 }
 
+static inline bool select_pixel_scalar(const uint8_t *r0, const uint8_t *r1, uint32_t x) {
+    uint32_t a0 = 0;
+    uint32_t a1 = 0;
+    uint32_t b0 = 0;
+    uint32_t b1 = 0;
+    memcpy(&a0, r0 + x, sizeof a0);
+    memcpy(&a1, r0 + x + 4U, sizeof a1);
+    memcpy(&b0, r1 + x, sizeof b0);
+    memcpy(&b1, r1 + x + 4U, sizeof b1);
+    if (((a0 ^ b0) | (a1 ^ b1)) == 0) {
+        return false;
+    }
+    uint32_t h = (a0 * ROT_SEL_C0) ^ (a1 * ROT_SEL_C1) ^ (b0 * ROT_SEL_C2) ^ (b1 * ROT_SEL_C3);
+    h = (h ^ (h >> 16)) * ROT_SEL_M1;
+    h ^= h >> 13;
+    return (h >> ROT_SELECT_SHIFT) == 0U;
+}
+
 static rot_status anchor_list_reserve(rot_anchor_list *list, size_t need) {
     if (need <= list->capacity) {
         return ROT_OK;
@@ -234,100 +265,121 @@ static rot_status anchor_list_reserve(rot_anchor_list *list, size_t need) {
     return ROT_OK;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#define ROT_NOINLINE __attribute__((noinline))
-#else
-#define ROT_NOINLINE
-#endif
-
-ROT_NOINLINE
-static rot_status emit_batch(const uint8_t *base, const uint8_t *m0, uint32_t width, uint32_t y, const uint32_t *xs,
-                             uint32_t count, rot_anchor_list *out) {
-    if (count > SIZE_MAX - out->count) {
-        return ROT_ERR_OVERFLOW;
-    }
-    rot_status st = anchor_list_reserve(out, out->count + count);
-    if (st != ROT_OK) {
-        return st;
-    }
-    rot_anchor *dst = out->items;
-    size_t out_n = out->count;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t x = xs[i];
+static inline bool accept_anchor_patch(const uint8_t *base, const uint8_t *m0, uint32_t width, uint32_t x,
+                                       uint32_t level_mask, uint64_t *out_key) {
+    if (level_mask != 0U) {
+        uint64_t key = hash_patch(base + x, width);
+        if ((key_to_tag(key) & (uint64_t)level_mask) != 0U) {
+            return false;
+        }
         if (m0 != NULL && patch_is_masked(m0 + x, width)) {
-            continue;
+            return false;
         }
-        if (!patch_is_useful(base + x, width, false)) {
-            continue;
+        if (!patch_is_useful(base + x, width)) {
+            return false;
         }
-        dst[out_n++] = (rot_anchor){
-            .key = hash_patch(base + x, width),
-            .x = x,
-            .y = y,
-        };
+        *out_key = key;
+        return true;
     }
-    out->count = out_n;
+    if (m0 != NULL && patch_is_masked(m0 + x, width)) {
+        return false;
+    }
+    if (!patch_is_useful(base + x, width)) {
+        return false;
+    }
+    *out_key = hash_patch(base + x, width);
+    return true;
+}
+
+static inline rot_status anchor_list_push(rot_anchor_list *out, uint64_t key, uint32_t x, uint32_t y) {
+    if (out->count == out->capacity) {
+        if (out->count == SIZE_MAX) {
+            return ROT_ERR_OVERFLOW;
+        }
+        rot_status st = anchor_list_reserve(out, out->count + 1U);
+        if (st != ROT_OK) {
+            return st;
+        }
+    }
+    out->items[out->count++] = (rot_anchor){
+        .key = key,
+        .x = x,
+        .y = y,
+    };
     return ROT_OK;
 }
 
-static inline bool select_pixel_scalar(const uint8_t *r0, const uint8_t *r1, uint32_t x) {
-    uint32_t a0 = 0;
-    uint32_t a1 = 0;
-    uint32_t b0 = 0;
-    uint32_t b1 = 0;
-    memcpy(&a0, r0 + x, sizeof a0);
-    memcpy(&a1, r0 + x + 4U, sizeof a1);
-    memcpy(&b0, r1 + x, sizeof b0);
-    memcpy(&b1, r1 + x + 4U, sizeof b1);
-    if (((a0 ^ b0) | (a1 ^ b1)) == 0) {
-        return false;
+ROT_NOINLINE
+static rot_status emit_batch_scalar(const uint8_t *base, const uint8_t *m0, uint32_t width, uint32_t y,
+                                    uint32_t level_mask, const uint32_t *xs, uint32_t count, rot_anchor_list *out) {
+    const uint8_t *r0 = base + (size_t)ROT_CORE_Y0 * width + ROT_CORE_DX;
+    const uint8_t *r1 = base + (size_t)ROT_CORE_Y1 * width + ROT_CORE_DX;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t x = xs[i];
+        uint64_t key = 0;
+        if (!core_has_contrast_scalar(r0 + x, r1 + x)) {
+            continue;
+        }
+        if (accept_anchor_patch(base, m0, width, x, level_mask, &key)) {
+            rot_status st = anchor_list_push(out, key, x, y);
+            if (st != ROT_OK) {
+                return st;
+            }
+        }
     }
-    uint32_t h = (a0 * ROT_SEL_C0) ^ (a1 * ROT_SEL_C1) ^ (b0 * ROT_SEL_C2) ^ (b1 * ROT_SEL_C3);
-    h = (h ^ (h >> 16)) * ROT_SEL_M1;
-    h ^= h >> 13;
-    return (h >> ROT_SELECT_SHIFT) == 0U;
+    return ROT_OK;
 }
 
-static rot_status find_anchors_scalar(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out) {
+static uint32_t scan_span_scalar(const uint8_t *r0, const uint8_t *r1, uint32_t start, uint32_t end, uint32_t *xs) {
+    uint32_t n = 0;
+    uint32_t x = start;
+    while (x + 8U <= end) {
+        uint64_t p0 = 0;
+        uint64_t q0 = 0;
+        uint64_t p1 = 0;
+        uint64_t q1 = 0;
+        memcpy(&p0, r0 + x, sizeof p0);
+        memcpy(&q0, r1 + x, sizeof q0);
+        memcpy(&p1, r0 + x + 7U, sizeof p1);
+        memcpy(&q1, r1 + x + 7U, sizeof q1);
+        if (((p0 ^ q0) | (p1 ^ q1)) == 0) {
+            x += 8U;
+            continue;
+        }
+        for (uint32_t k = 0; k < 8U; ++k) {
+            if (select_pixel_scalar(r0, r1, x + k)) {
+                xs[n++] = x + k;
+            }
+        }
+        x += 8U;
+    }
+    for (; x < end; ++x) {
+        if (select_pixel_scalar(r0, r1, x)) {
+            xs[n++] = x;
+        }
+    }
+    return n;
+}
+
+static rot_status find_anchors_scalar(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
+                                      rot_anchor_list *out) {
     uint32_t width = plane->width;
     uint32_t max_x = width - (ROT_ANCHOR_W - 1U);
     uint32_t max_y = plane->height - (ROT_ANCHOR_H - 1U);
     const uint8_t *luma = plane->luma;
+    uint32_t xs[ROT_SPAN_PIXELS];
 
     for (uint32_t y = 0; y < max_y; ++y) {
         const uint8_t *base = luma + (size_t)y * width;
         const uint8_t *r0 = base + (size_t)ROT_CORE_Y0 * width + ROT_CORE_DX;
         const uint8_t *r1 = base + (size_t)ROT_CORE_Y1 * width + ROT_CORE_DX;
         const uint8_t *m0 = mask != NULL ? mask + (size_t)y * width : NULL;
-        uint32_t x = 0;
 
-        while (x + 8U <= max_x) {
-            uint64_t p0 = 0;
-            uint64_t q0 = 0;
-            uint64_t p1 = 0;
-            uint64_t q1 = 0;
-            memcpy(&p0, r0 + x, sizeof p0);
-            memcpy(&q0, r1 + x, sizeof q0);
-            memcpy(&p1, r0 + x + 7U, sizeof p1);
-            memcpy(&q1, r1 + x + 7U, sizeof q1);
-            if (((p0 ^ q0) | (p1 ^ q1)) == 0) {
-                x += 8U;
-                continue;
-            }
-            for (uint32_t k = 0; k < 8U; ++k) {
-                if (select_pixel_scalar(r0, r1, x + k)) {
-                    uint32_t cx = x + k;
-                    rot_status st = emit_batch(base, m0, width, y, &cx, 1U, out);
-                    if (st != ROT_OK) {
-                        return st;
-                    }
-                }
-            }
-            x += 8U;
-        }
-        for (; x < max_x; ++x) {
-            if (select_pixel_scalar(r0, r1, x)) {
-                rot_status st = emit_batch(base, m0, width, y, &x, 1U, out);
+        for (uint32_t x0 = 0; x0 < max_x; x0 += ROT_SPAN_PIXELS) {
+            uint32_t x1 = x0 + ROT_SPAN_PIXELS < max_x ? x0 + ROT_SPAN_PIXELS : max_x;
+            uint32_t n = scan_span_scalar(r0, r1, x0, x1, xs);
+            if (n > 0) {
+                rot_status st = emit_batch_scalar(base, m0, width, y, level_mask, xs, n, out);
                 if (st != ROT_OK) {
                     return st;
                 }
@@ -339,8 +391,11 @@ static rot_status find_anchors_scalar(const rot_plane *plane, const uint8_t *mas
 
 #if ROT_HAVE_X86_AVX2
 __attribute__((target("avx2"))) static inline bool core_has_contrast_avx2(const uint8_t *r0, const uint8_t *r1) {
-    __m128i p = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(const void *)r0),
-                                   _mm_loadl_epi64((const __m128i *)(const void *)r1));
+    uint64_t v0 = 0;
+    uint64_t v1 = 0;
+    memcpy(&v0, r0, sizeof v0);
+    memcpy(&v1, r1, sizeof v1);
+    __m128i p = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)v0), _mm_cvtsi64_si128((long long)v1));
     __m128i mn = _mm_min_epu8(p, _mm_srli_si128(p, 8));
     __m128i mx = _mm_max_epu8(p, _mm_srli_si128(p, 8));
     mn = _mm_min_epu8(mn, _mm_srli_si128(mn, 4));
@@ -355,37 +410,24 @@ __attribute__((target("avx2"))) static inline bool core_has_contrast_avx2(const 
 }
 
 __attribute__((target("avx2"))) static rot_status emit_batch_avx2(const uint8_t *base, const uint8_t *m0,
-                                                                  uint32_t width, uint32_t y, const uint32_t *xs,
-                                                                  uint32_t count, rot_anchor_list *out) {
-    if (count > SIZE_MAX - out->count) {
-        return ROT_ERR_OVERFLOW;
-    }
-    rot_status st = anchor_list_reserve(out, out->count + count);
-    if (st != ROT_OK) {
-        return st;
-    }
+                                                                  uint32_t width, uint32_t y, uint32_t level_mask,
+                                                                  const uint32_t *xs, uint32_t count,
+                                                                  rot_anchor_list *out) {
     const uint8_t *r0 = base + (size_t)ROT_CORE_Y0 * width + ROT_CORE_DX;
     const uint8_t *r1 = base + (size_t)ROT_CORE_Y1 * width + ROT_CORE_DX;
-    rot_anchor *dst = out->items;
-    size_t out_n = out->count;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t x = xs[i];
+        uint64_t key = 0;
         if (!core_has_contrast_avx2(r0 + x, r1 + x)) {
             continue;
         }
-        if (m0 != NULL && patch_is_masked(m0 + x, width)) {
-            continue;
+        if (accept_anchor_patch(base, m0, width, x, level_mask, &key)) {
+            rot_status st = anchor_list_push(out, key, x, y);
+            if (st != ROT_OK) {
+                return st;
+            }
         }
-        if (!patch_is_useful(base + x, width, true)) {
-            continue;
-        }
-        dst[out_n++] = (rot_anchor){
-            .key = hash_patch(base + x, width),
-            .x = x,
-            .y = y,
-        };
     }
-    out->count = out_n;
     return ROT_OK;
 }
 
@@ -450,7 +492,8 @@ __attribute__((target("avx2"))) static uint32_t scan_span_avx2(const uint8_t *r0
     return n;
 }
 
-static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out) {
+static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
+                                    rot_anchor_list *out) {
     uint32_t width = plane->width;
     uint32_t max_x = width - (ROT_ANCHOR_W - 1U);
     uint32_t max_y = plane->height - (ROT_ANCHOR_H - 1U);
@@ -467,7 +510,7 @@ static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask,
             uint32_t x1 = x0 + ROT_SPAN_PIXELS < max_x ? x0 + ROT_SPAN_PIXELS : max_x;
             uint32_t n = scan_span_avx2(r0, r1, x0, x1, xs);
             if (n > 0) {
-                rot_status st = emit_batch_avx2(base, m0, width, y, xs, n, out);
+                rot_status st = emit_batch_avx2(base, m0, width, y, level_mask, xs, n, out);
                 if (st != ROT_OK) {
                     return st;
                 }
@@ -478,7 +521,20 @@ static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask,
 }
 #endif
 
-rot_status rot_anchors_find(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out) {
+rot_status rot_anchors_find_level_scalar(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
+                                         rot_anchor_list *out) {
+    if (plane == NULL || plane->luma == NULL || out == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    out->count = 0;
+    if (plane->width < ROT_ANCHOR_W || plane->height < ROT_ANCHOR_H) {
+        return ROT_OK;
+    }
+    return find_anchors_scalar(plane, mask, level_mask, out);
+}
+
+rot_status rot_anchors_find_level(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
+                                  rot_anchor_list *out) {
     if (plane == NULL || plane->luma == NULL || out == NULL) {
         return ROT_ERR_INVALID_ARG;
     }
@@ -488,10 +544,14 @@ rot_status rot_anchors_find(const rot_plane *plane, const uint8_t *mask, rot_anc
     }
 #if ROT_HAVE_X86_AVX2
     if (__builtin_cpu_supports("avx2") != 0) {
-        return find_anchors_avx2(plane, mask, out);
+        return find_anchors_avx2(plane, mask, level_mask, out);
     }
 #endif
-    return find_anchors_scalar(plane, mask, out);
+    return find_anchors_scalar(plane, mask, level_mask, out);
+}
+
+rot_status rot_anchors_find(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out) {
+    return rot_anchors_find_level(plane, mask, 0U, out);
 }
 
 void rot_anchors_free(rot_anchor_list *list) {
@@ -604,7 +664,7 @@ rot_status rot_anchor_index_open(size_t memory_bytes, rot_anchor_index **out) {
     }
 
     index->cap = cap;
-    index->max_load = (cap * 3U) / 4U;
+    index->max_load = (cap * 3U) / 5U;
     if (index->max_load == 0) {
         index->max_load = 1U;
     }
@@ -622,18 +682,21 @@ void rot_anchor_index_close(rot_anchor_index *index) {
     free(index);
 }
 
-static rot_status index_insert_one(rot_anchor_index *index, uint64_t tag, uint16_t part_slot, int32_t px, int32_t py) {
+uint32_t rot_anchor_index_level(const rot_anchor_index *index) {
+    return index != NULL ? index->level : 0U;
+}
+
+uint32_t rot_anchor_index_level_mask(const rot_anchor_index *index) {
+    if (index == NULL) {
+        return 0U;
+    }
+    return (uint32_t)(index->level_mask & UINT64_C(0xFFFFFFFF));
+}
+
+static rot_status index_insert_one(rot_anchor_index *index, uint64_t tag, uint16_t part_slot, int32_t px, int32_t py,
+                                   bool *out_wrote_part) {
     if ((tag & index->level_mask) != 0) {
         return ROT_OK;
-    }
-    if (index->count >= index->max_load) {
-        rot_status st = index_halve(index);
-        if (st != ROT_OK) {
-            return st;
-        }
-        if ((tag & index->level_mask) != 0) {
-            return ROT_OK;
-        }
     }
 
     anchor_slot *slots = index->slots;
@@ -659,24 +722,41 @@ static rot_status index_insert_one(rot_anchor_index *index, uint64_t tag, uint16
         pos = pos + 1U == cap ? 0 : pos + 1U;
     }
 
-    if (seen < ROT_MAX_KEY_PLACES) {
-        slots[pos] = (anchor_slot){
-            .key_and_part = pack_slot(tag, part_slot),
-            .x = px,
-            .y = py,
+    if (seen >= ROT_MAX_KEY_PLACES) {
+        /* Saturate keys seen in more than ROT_MAX_KEY_PLACES positions to one marker slot. */
+        slots[seen_pos[0]] = (anchor_slot){
+            .key_and_part = pack_slot(tag, ROT_PART_SATURATED),
+            .x = 0,
+            .y = 0,
         };
-        index->count++;
+        for (size_t i = seen; i-- > 1U;) {
+            delete_slot_at(index, seen_pos[i]);
+        }
         return ROT_OK;
     }
 
-    /* Saturate keys seen in more than ROT_MAX_KEY_PLACES positions to one marker slot. */
-    slots[seen_pos[0]] = (anchor_slot){
-        .key_and_part = pack_slot(tag, ROT_PART_SATURATED),
-        .x = 0,
-        .y = 0,
+    if (index->count >= index->max_load) {
+        rot_status st = index_halve(index);
+        if (st != ROT_OK) {
+            return st;
+        }
+        if ((tag & index->level_mask) != 0) {
+            return ROT_OK;
+        }
+        pos = slot_home(tag, cap);
+        while (slots[pos].key_and_part != 0) {
+            pos = pos + 1U == cap ? 0 : pos + 1U;
+        }
+    }
+
+    slots[pos] = (anchor_slot){
+        .key_and_part = pack_slot(tag, part_slot),
+        .x = px,
+        .y = py,
     };
-    for (size_t i = seen; i-- > 1U;) {
-        delete_slot_at(index, seen_pos[i]);
+    index->count++;
+    if (out_wrote_part != NULL) {
+        *out_wrote_part = true;
     }
     return ROT_OK;
 }
@@ -693,25 +773,54 @@ rot_status rot_anchor_index_add(rot_anchor_index *index, const rot_anchor_list *
         return ROT_ERR_INVALID_ARG;
     }
 
-    uint16_t part_slot = part_intern(index, part);
-    if (part_slot == ROT_PART_EMPTY) {
-        return ROT_ERR_NO_MEMORY;
-    }
-
+    /* Validate all shifted coordinates before interning a part or mutating any slot. */
     for (size_t i = 0; i < list->count; ++i) {
-        uint64_t tag = key_to_tag(list->items[i].key);
-        if ((tag & index->level_mask) != 0) {
-            continue;
-        }
         int64_t px = (int64_t)x + (int64_t)list->items[i].x;
         int64_t py = (int64_t)y + (int64_t)list->items[i].y;
         if (px < INT32_MIN || px > INT32_MAX || py < INT32_MIN || py > INT32_MAX) {
             return ROT_ERR_OVERFLOW;
         }
-        rot_status st = index_insert_one(index, tag, part_slot, (int32_t)px, (int32_t)py);
-        if (st != ROT_OK) {
-            return st;
+    }
+
+    bool existed = part_find(index, part) != ROT_PART_EMPTY;
+    uint16_t part_slot = part_intern(index, part);
+    if (part_slot == ROT_PART_EMPTY) {
+        return ROT_ERR_NO_MEMORY;
+    }
+
+    bool wrote_part = false;
+    uint64_t batch_tags[ROT_PROBE_BATCH];
+    int32_t batch_x[ROT_PROBE_BATCH];
+    int32_t batch_y[ROT_PROBE_BATCH];
+    size_t i = 0;
+
+    while (i < list->count) {
+        size_t bn = 0;
+        while (i < list->count && bn < ROT_PROBE_BATCH) {
+            uint64_t tag = key_to_tag(list->items[i].key);
+            if ((tag & index->level_mask) == 0) {
+                size_t home = slot_home(tag, index->cap);
+                ROT_PREFETCH_W(&index->slots[home]);
+                batch_tags[bn] = tag;
+                batch_x[bn] = (int32_t)((int64_t)x + (int64_t)list->items[i].x);
+                batch_y[bn] = (int32_t)((int64_t)y + (int64_t)list->items[i].y);
+                bn++;
+            }
+            ++i;
         }
+        for (size_t b = 0; b < bn; ++b) {
+            rot_status st = index_insert_one(index, batch_tags[b], part_slot, batch_x[b], batch_y[b], &wrote_part);
+            if (st != ROT_OK) {
+                if (!existed && !wrote_part) {
+                    index->parts[part_slot - 1U] = (part_entry){0};
+                }
+                return st;
+            }
+        }
+    }
+
+    if (!existed && !wrote_part) {
+        index->parts[part_slot - 1U] = (part_entry){0};
     }
     return ROT_OK;
 }
@@ -733,14 +842,14 @@ static inline size_t vote_hash(uint64_t xy, uint16_t part_slot, size_t mask) {
     return (size_t)((h ^ (h >> 32)) & (uint64_t)mask);
 }
 
-static bool vote_table_grow(vote_table *vt) {
+static rot_status vote_table_grow(vote_table *vt) {
     size_t next_cap = vt->cap * 2U;
     if (next_cap < vt->cap || next_cap > SIZE_MAX / sizeof *vt->slots) {
-        return false;
+        return ROT_ERR_OVERFLOW;
     }
     vote_slot *next = calloc(next_cap, sizeof *next);
     if (next == NULL) {
-        return false;
+        return ROT_ERR_NO_MEMORY;
     }
     size_t mask = next_cap - 1U;
     for (size_t i = 0; i < vt->cap; ++i) {
@@ -759,13 +868,10 @@ static bool vote_table_grow(vote_table *vt) {
     vt->slots = next;
     vt->cap = next_cap;
     vt->on_heap = true;
-    return true;
+    return ROT_OK;
 }
 
-static void vote_table_add(vote_table *vt, uint16_t part_slot, int32_t ox, int32_t oy) {
-    if (vt->count * 2U >= vt->cap && !vote_table_grow(vt)) {
-        return;
-    }
+static rot_status vote_table_add(vote_table *vt, uint16_t part_slot, int32_t ox, int32_t oy) {
     uint64_t xy = pack_xy(ox, oy);
     size_t mask = vt->cap - 1U;
     size_t pos = vote_hash(xy, part_slot, mask);
@@ -774,16 +880,30 @@ static void vote_table_add(vote_table *vt, uint16_t part_slot, int32_t ox, int32
             if (vt->slots[pos].votes < UINT32_MAX) {
                 vt->slots[pos].votes++;
             }
-            return;
+            return ROT_OK;
         }
         pos = (pos + 1U) & mask;
     }
+
+    if (vt->count * 2U >= vt->cap) {
+        rot_status st = vote_table_grow(vt);
+        if (st != ROT_OK) {
+            return st;
+        }
+        mask = vt->cap - 1U;
+        pos = vote_hash(xy, part_slot, mask);
+        while (vt->slots[pos].part_slot != ROT_PART_EMPTY) {
+            pos = (pos + 1U) & mask;
+        }
+    }
+
     vt->slots[pos] = (vote_slot){
         .xy = xy,
         .part_slot = part_slot,
         .votes = 1U,
     };
     vt->count++;
+    return ROT_OK;
 }
 
 static int compare_offset_desc(const void *lhs, const void *rhs) {
@@ -824,31 +944,38 @@ static bool offset_is_distinct(const rot_offset *chosen, size_t count, rot_offse
     return true;
 }
 
-static size_t collect_ranked_offsets(const rot_anchor_index *index, const vote_table *vt, uint32_t min_votes,
-                                     rot_offset *out, size_t found, size_t capacity) {
+static rot_status collect_ranked_offsets(const rot_anchor_index *index, const vote_table *vt, uint32_t min_votes,
+                                         bool exact_votes, rot_offset *out, size_t found, size_t capacity,
+                                         size_t *out_found) {
     size_t n = 0;
     for (size_t i = 0; i < vt->cap; ++i) {
         uint32_t v = vt->slots[i].votes;
-        if (vt->slots[i].part_slot != ROT_PART_EMPTY &&
-            ((min_votes > 1U && v >= min_votes) || (min_votes == 1U && v == 1U))) {
+        if (vt->slots[i].part_slot != ROT_PART_EMPTY && (exact_votes ? v == min_votes : v >= min_votes)) {
             n++;
         }
     }
     if (n == 0) {
-        return found;
+        *out_found = found;
+        return ROT_OK;
     }
 
     rot_offset stack_buf[256];
-    rot_offset *cands = n <= 256U ? stack_buf : malloc(n * sizeof *cands);
-    if (cands == NULL) {
-        return found;
+    rot_offset *cands = stack_buf;
+    if (n > 256U) {
+        if (n > SIZE_MAX / sizeof *cands) {
+            return ROT_ERR_OVERFLOW;
+        }
+        cands = malloc(n * sizeof *cands);
+        if (cands == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
     }
 
     size_t k = 0;
     for (size_t i = 0; i < vt->cap; ++i) {
         uint32_t v = vt->slots[i].votes;
         uint16_t ps = vt->slots[i].part_slot;
-        if (ps != ROT_PART_EMPTY && ((min_votes > 1U && v >= min_votes) || (min_votes == 1U && v == 1U))) {
+        if (ps != ROT_PART_EMPTY && (exact_votes ? v == min_votes : v >= min_votes)) {
             cands[k++] = (rot_offset){
                 .part = index->parts[ps - 1U].id,
                 .x = unpack_x(vt->slots[i].xy),
@@ -867,14 +994,76 @@ static size_t collect_ranked_offsets(const rot_anchor_index *index, const vote_t
     if (cands != stack_buf) {
         free(cands);
     }
-    return found;
+    *out_found = found;
+    return ROT_OK;
 }
 
-size_t rot_anchor_index_locate(const rot_anchor_index *index, const rot_anchor_list *list, rot_offset *out,
-                               size_t capacity) {
-    if (index == NULL || list == NULL || out == NULL || capacity == 0 || list->count == 0 || list->items == NULL ||
-        index->count == 0) {
-        return 0;
+static rot_status locate_probe_batch(const rot_anchor_index *index, const rot_anchor_list *list, vote_table *vt) {
+    const anchor_slot *slots = index->slots;
+    size_t cap = index->cap;
+    uint64_t level_mask = index->level_mask;
+
+    uint64_t batch_tags[ROT_PROBE_BATCH];
+    size_t batch_home[ROT_PROBE_BATCH];
+    uint32_t batch_ax[ROT_PROBE_BATCH];
+    uint32_t batch_ay[ROT_PROBE_BATCH];
+    size_t i = 0;
+
+    while (i < list->count) {
+        size_t bn = 0;
+        while (i < list->count && bn < ROT_PROBE_BATCH) {
+            uint64_t tag = key_to_tag(list->items[i].key);
+            if ((tag & level_mask) == 0) {
+                size_t home = slot_home(tag, cap);
+                ROT_PREFETCH_R(&slots[home]);
+                batch_tags[bn] = tag;
+                batch_home[bn] = home;
+                batch_ax[bn] = list->items[i].x;
+                batch_ay[bn] = list->items[i].y;
+                bn++;
+            }
+            ++i;
+        }
+        for (size_t b = 0; b < bn; ++b) {
+            uint64_t tag = batch_tags[b];
+            size_t pos = batch_home[b];
+            while (slots[pos].key_and_part != 0) {
+                uint64_t kp = slots[pos].key_and_part;
+                if (slot_tag(kp) == tag) {
+                    uint16_t ps = slot_part(kp);
+                    if (ps == ROT_PART_SATURATED) {
+                        break;
+                    }
+                    int64_t ox = (int64_t)slots[pos].x - (int64_t)batch_ax[b];
+                    int64_t oy = (int64_t)slots[pos].y - (int64_t)batch_ay[b];
+                    if (ox >= INT32_MIN && ox <= INT32_MAX && oy >= INT32_MIN && oy <= INT32_MAX) {
+                        rot_status st = vote_table_add(vt, ps, (int32_t)ox, (int32_t)oy);
+                        if (st != ROT_OK) {
+                            return st;
+                        }
+                    }
+                }
+                pos = pos + 1U == cap ? 0 : pos + 1U;
+            }
+        }
+    }
+    return ROT_OK;
+}
+
+rot_status rot_anchor_index_locate_min(const rot_anchor_index *index, const rot_anchor_list *list, uint32_t min_votes,
+                                       rot_offset *out, size_t capacity, size_t *out_count) {
+    if (index == NULL || list == NULL || out_count == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (capacity > 0 && out == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (list->count > 0 && list->items == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (capacity == 0 || list->count == 0 || index->count == 0) {
+        *out_count = 0;
+        return ROT_OK;
     }
 
     vote_slot stack_slots[ROT_VOTE_STACK_CAP] = {0};
@@ -885,44 +1074,36 @@ size_t rot_anchor_index_locate(const rot_anchor_index *index, const rot_anchor_l
         .on_heap = false,
     };
 
-    const anchor_slot *slots = index->slots;
-    size_t cap = index->cap;
-    uint64_t level_mask = index->level_mask;
-
-    for (size_t i = 0; i < list->count; ++i) {
-        uint64_t tag = key_to_tag(list->items[i].key);
-        if ((tag & level_mask) != 0) {
-            continue;
-        }
-        uint32_t ax = list->items[i].x;
-        uint32_t ay = list->items[i].y;
-        size_t pos = slot_home(tag, cap);
-
-        while (slots[pos].key_and_part != 0) {
-            uint64_t kp = slots[pos].key_and_part;
-            if (slot_tag(kp) == tag) {
-                uint16_t ps = slot_part(kp);
-                if (ps == ROT_PART_SATURATED) {
-                    break;
-                }
-                int64_t ox = (int64_t)slots[pos].x - (int64_t)ax;
-                int64_t oy = (int64_t)slots[pos].y - (int64_t)ay;
-                if (ox >= INT32_MIN && ox <= INT32_MAX && oy >= INT32_MIN && oy <= INT32_MAX) {
-                    vote_table_add(&vt, ps, (int32_t)ox, (int32_t)oy);
-                }
+    rot_status st = locate_probe_batch(index, list, &vt);
+    size_t found = 0;
+    if (st == ROT_OK) {
+        if (min_votes >= 2U) {
+            st = collect_ranked_offsets(index, &vt, min_votes, false, out, 0, capacity, &found);
+        } else {
+            st = collect_ranked_offsets(index, &vt, 2U, false, out, 0, capacity, &found);
+            if (st == ROT_OK && found < capacity) {
+                st = collect_ranked_offsets(index, &vt, 1U, true, out, found, capacity, &found);
             }
-            pos = pos + 1U == cap ? 0 : pos + 1U;
         }
     }
 
-    size_t found = collect_ranked_offsets(index, &vt, 2U, out, 0, capacity);
-    if (found < capacity) {
-        found = collect_ranked_offsets(index, &vt, 1U, out, found, capacity);
-    }
     if (vt.on_heap) {
         free(vt.slots);
     }
-    return found;
+    if (st != ROT_OK) {
+        return st;
+    }
+    *out_count = found;
+    return ROT_OK;
+}
+
+size_t rot_anchor_index_locate(const rot_anchor_index *index, const rot_anchor_list *list, rot_offset *out,
+                               size_t capacity) {
+    size_t count = 0;
+    if (rot_anchor_index_locate_min(index, list, 1U, out, capacity, &count) != ROT_OK) {
+        return 0;
+    }
+    return count;
 }
 
 static bool probe_has_placement(const rot_anchor_index *index, uint64_t tag, uint16_t part_slot, int32_t x, int32_t y) {
@@ -939,13 +1120,34 @@ static bool probe_has_placement(const rot_anchor_index *index, uint64_t tag, uin
     return false;
 }
 
-void rot_anchor_index_join(rot_anchor_index *index, uint32_t from, uint32_t to, int32_t dx, int32_t dy) {
-    if (index == NULL || (from == to && dx == 0 && dy == 0)) {
-        return;
+static bool part_shift_fits(const rot_anchor_index *index, uint16_t from_slot, int32_t dx, int32_t dy) {
+    for (size_t i = 0; i < index->cap; ++i) {
+        uint64_t kp = index->slots[i].key_and_part;
+        if (kp == 0 || slot_part(kp) != from_slot) {
+            continue;
+        }
+        int64_t nx = (int64_t)index->slots[i].x + (int64_t)dx;
+        int64_t ny = (int64_t)index->slots[i].y + (int64_t)dy;
+        if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+rot_status rot_anchor_index_join_checked(rot_anchor_index *index, uint32_t from, uint32_t to, int32_t dx, int32_t dy) {
+    if (index == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (from == to && dx == 0 && dy == 0) {
+        return ROT_OK;
     }
     uint16_t from_slot = part_find(index, from);
     if (from_slot == ROT_PART_EMPTY) {
-        return;
+        return ROT_OK;
+    }
+    if (!part_shift_fits(index, from_slot, dx, dy)) {
+        return ROT_ERR_OVERFLOW;
     }
 
     uint16_t to_slot = from == to ? from_slot : part_find(index, to);
@@ -956,19 +1158,6 @@ void rot_anchor_index_join(rot_anchor_index *index, uint32_t from, uint32_t to, 
     }
 
     if (!merge_into_existing) {
-        size_t i = 0;
-        while (i < index->cap) {
-            uint64_t kp = index->slots[i].key_and_part;
-            if (kp != 0 && slot_part(kp) == from_slot) {
-                int64_t nx = (int64_t)index->slots[i].x + (int64_t)dx;
-                int64_t ny = (int64_t)index->slots[i].y + (int64_t)dy;
-                if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX) {
-                    delete_slot_at(index, i);
-                    continue;
-                }
-            }
-            ++i;
-        }
         for (size_t j = 0; j < index->cap; ++j) {
             uint64_t kp = index->slots[j].key_and_part;
             if (kp != 0 && slot_part(kp) == from_slot) {
@@ -976,7 +1165,7 @@ void rot_anchor_index_join(rot_anchor_index *index, uint32_t from, uint32_t to, 
                 index->slots[j].y += dy;
             }
         }
-        return;
+        return ROT_OK;
     }
 
     size_t i = 0;
@@ -986,23 +1175,24 @@ void rot_anchor_index_join(rot_anchor_index *index, uint32_t from, uint32_t to, 
             ++i;
             continue;
         }
-        int64_t nx = (int64_t)index->slots[i].x + (int64_t)dx;
-        int64_t ny = (int64_t)index->slots[i].y + (int64_t)dy;
-        if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX) {
-            delete_slot_at(index, i);
-            continue;
-        }
+        int32_t nx = (int32_t)((int64_t)index->slots[i].x + (int64_t)dx);
+        int32_t ny = (int32_t)((int64_t)index->slots[i].y + (int64_t)dy);
         uint64_t tag = slot_tag(kp);
-        if (probe_has_placement(index, tag, to_slot, (int32_t)nx, (int32_t)ny)) {
+        if (probe_has_placement(index, tag, to_slot, nx, ny)) {
             delete_slot_at(index, i);
             continue;
         }
         index->slots[i] = (anchor_slot){
             .key_and_part = pack_slot(tag, to_slot),
-            .x = (int32_t)nx,
-            .y = (int32_t)ny,
+            .x = nx,
+            .y = ny,
         };
         ++i;
     }
     index->parts[from_slot - 1U] = (part_entry){0};
+    return ROT_OK;
+}
+
+void rot_anchor_index_join(rot_anchor_index *index, uint32_t from, uint32_t to, int32_t dx, int32_t dy) {
+    (void)rot_anchor_index_join_checked(index, from, to, dx, dy);
 }

@@ -320,6 +320,280 @@ static void test_compare_offsets_and_masks(void) {
     rot_plane_free(&page);
 }
 
+static void ref_hash_frame_rgb(const rot_frame *frame, uint64_t *out_a, uint64_t *out_b) {
+    uint64_t ha = UINT64_C(0xcbf29ce484222325);
+    uint64_t hb = UINT64_C(0x9e3779b97f4a7c15);
+    for (uint32_t y = 0; y < frame->height; ++y) {
+        const uint8_t *row = frame->pixels + (size_t)y * frame->stride;
+        uint64_t rsum = 0U;
+        uint64_t rxor = 0U;
+        for (uint32_t x = 0; x < frame->width; ++x) {
+            const uint8_t *p = row + (size_t)x * 4U;
+            uint32_t r = frame->bgr ? p[2] : p[0];
+            uint32_t g = p[1];
+            uint32_t b = frame->bgr ? p[0] : p[2];
+            uint32_t rgb = r | (g << 8) | (b << 16);
+            rsum += (uint64_t)rgb * ((uint64_t)(x & 255U) + 1U);
+            rxor ^= (uint64_t)rgb << ((x & 7U) * 5U);
+        }
+        ha = (ha ^ rsum) * UINT64_C(0x100000001b3);
+        hb = (hb ^ rxor ^ ((uint64_t)y << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
+    }
+    *out_a = ha;
+    *out_b = hb;
+}
+
+static void test_from_frame_hashed(void) {
+    const uint32_t widths[] = {1, 7, 8, 15, 16, 17, 33, 65, 257};
+    for (size_t wi = 0; wi < sizeof widths / sizeof *widths; ++wi) {
+        uint32_t w = widths[wi];
+        uint32_t h = 7;
+        size_t stride = (size_t)w * 4U + 16U;
+        uint8_t *rgb_buf = calloc(h, stride);
+        uint8_t *bgr_buf = calloc(h, stride);
+        assert(rgb_buf != NULL && bgr_buf != NULL);
+
+        uint32_t st = 300U + (uint32_t)wi;
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t *rr = rgb_buf + (size_t)y * stride;
+            uint8_t *br = bgr_buf + (size_t)y * stride;
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t v = xorshift32(&st);
+                uint8_t r = (uint8_t)(v & 0xFFU);
+                uint8_t g = (uint8_t)((v >> 8) & 0xFFU);
+                uint8_t b = (uint8_t)((v >> 16) & 0xFFU);
+                rr[4U * x + 0] = r;
+                rr[4U * x + 1] = g;
+                rr[4U * x + 2] = b;
+                rr[4U * x + 3] = (uint8_t)((v >> 24) & 0xFFU);
+                br[4U * x + 0] = b;
+                br[4U * x + 1] = g;
+                br[4U * x + 2] = r;
+                br[4U * x + 3] = (uint8_t)(((v >> 24) ^ 0xA5U) & 0xFFU);
+            }
+        }
+
+        rot_plane p_rgb = {0};
+        rot_plane p_bgr = {0};
+        rot_plane p_plain = {0};
+        assert(rot_plane_alloc(w, h, &p_rgb) == ROT_OK);
+        assert(rot_plane_alloc(w, h, &p_bgr) == ROT_OK);
+        assert(rot_plane_alloc(w, h, &p_plain) == ROT_OK);
+
+        rot_frame fr_rgb = {.width = w, .height = h, .stride = stride, .pixels = rgb_buf, .bgr = false};
+        rot_frame fr_bgr = {.width = w, .height = h, .stride = stride, .pixels = bgr_buf, .bgr = true};
+
+        uint64_t ref_a = 0;
+        uint64_t ref_b = 0;
+        ref_hash_frame_rgb(&fr_rgb, &ref_a, &ref_b);
+
+        uint64_t ha_rgb = 0;
+        uint64_t hb_rgb = 0;
+        assert(rot_plane_from_frame_hashed(&fr_rgb, &p_rgb, &ha_rgb, &hb_rgb) == ROT_OK);
+        rot_plane_from_frame(&fr_rgb, &p_plain);
+        assert(rot_plane_equal(&p_rgb, &p_plain));
+        assert(ha_rgb == ref_a && hb_rgb == ref_b);
+
+        uint64_t ha_bgr = 0;
+        uint64_t hb_bgr = 0;
+        assert(rot_plane_from_frame_hashed(&fr_bgr, &p_bgr, &ha_bgr, &hb_bgr) == ROT_OK);
+        assert(rot_plane_equal(&p_rgb, &p_bgr));
+        assert(ha_bgr == ref_a && hb_bgr == ref_b);
+
+        /* Invalid arguments leave output hashes untouched. */
+        uint64_t keep_a = 0x1111U;
+        uint64_t keep_b = 0x2222U;
+        rot_frame bad = fr_rgb;
+        bad.stride = (size_t)w * 4U - 1U;
+        assert(rot_plane_from_frame_hashed(&bad, &p_rgb, &keep_a, &keep_b) == ROT_ERR_INVALID_ARG);
+        assert(rot_plane_from_frame_hashed(NULL, &p_rgb, &keep_a, &keep_b) == ROT_ERR_INVALID_ARG);
+        assert(rot_plane_from_frame_hashed(&fr_rgb, &p_rgb, NULL, &keep_b) == ROT_ERR_INVALID_ARG);
+        assert(keep_a == 0x1111U && keep_b == 0x2222U);
+
+        rot_plane_free(&p_rgb);
+        rot_plane_free(&p_bgr);
+        rot_plane_free(&p_plain);
+        free(rgb_buf);
+        free(bgr_buf);
+    }
+}
+
+static rot_agreement ref_compare_naive(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
+                                       const uint8_t *b_mask, int32_t dx, int32_t dy) {
+    rot_agreement agg = {0};
+    int64_t ax0 = dx > 0 ? (int64_t)dx : 0;
+    int64_t ay0 = dy > 0 ? (int64_t)dy : 0;
+    int64_t ax1 = (int64_t)a->width < (int64_t)b->width + dx ? (int64_t)a->width : (int64_t)b->width + dx;
+    int64_t ay1 = (int64_t)a->height < (int64_t)b->height + dy ? (int64_t)a->height : (int64_t)b->height + dy;
+    if (ax0 >= ax1 || ay0 >= ay1) {
+        return agg;
+    }
+    for (int64_t by = (ay0 / 16) * 16; by < ay1; by += 16) {
+        int64_t y0 = by < ay0 ? ay0 : by;
+        int64_t y1 = by + 16 < ay1 ? by + 16 : ay1;
+        for (int64_t bx = (ax0 / 16) * 16; bx < ax1; bx += 16) {
+            int64_t x0 = bx < ax0 ? ax0 : bx;
+            int64_t x1 = bx + 16 < ax1 ? bx + 16 : ax1;
+            uint32_t u = 0;
+            uint32_t eq = 0;
+            uint32_t sa = 0;
+            uint32_t sb = 0;
+            uint32_t saa = 0;
+            uint32_t sbb = 0;
+            uint32_t sab = 0;
+            for (int64_t y = y0; y < y1; ++y) {
+                for (int64_t x = x0; x < x1; ++x) {
+                    size_t ao = (size_t)y * a->width + (size_t)x;
+                    size_t bo = (size_t)(y - dy) * b->width + (size_t)(x - dx);
+                    if ((a_mask != NULL && a_mask[ao] != 0) || (b_mask != NULL && b_mask[bo] != 0)) {
+                        continue;
+                    }
+                    uint32_t va = a->luma[ao];
+                    uint32_t vb = b->luma[bo];
+                    u++;
+                    sa += va;
+                    sb += vb;
+                    saa += va * va;
+                    sbb += vb * vb;
+                    sab += va * vb;
+                    eq += (uint32_t)(va == vb);
+                }
+            }
+            agg.overlap += u;
+            if (u < 128U) {
+                continue;
+            }
+            uint64_t n = u;
+            uint64_t thr = UINT64_C(9) * n * n;
+            uint64_t va = n * saa - (uint64_t)sa * sa;
+            uint64_t vb = n * sbb - (uint64_t)sb * sb;
+            if (va <= thr && vb <= thr) {
+                continue;
+            }
+            agg.textured++;
+            if (va <= thr || vb <= thr) {
+                continue;
+            }
+            if (eq * 16U >= u * 15U) {
+                agg.equal++;
+            }
+            int64_t cab = (int64_t)(n * sab) - (int64_t)((uint64_t)sa * sb);
+            if (cab > 0 && 25.0 * (double)cab * (double)cab >= 9.0 * (double)va * (double)vb) {
+                agg.alike++;
+            }
+        }
+    }
+    return agg;
+}
+
+static void test_uint32_block_bounds(void) {
+    /* Verify rot_plane_step_block handles ranges right up to UINT32_MAX without wrap. */
+    const uint32_t ranges[][2] = {
+        {UINT32_MAX - 20U, UINT32_MAX},
+        {UINT32_MAX - 16U, UINT32_MAX},
+        {UINT32_MAX - 15U, UINT32_MAX},
+        {UINT32_MAX - 1U, UINT32_MAX},
+        {0xFFFFFFE0U, 0xFFFFFFF0U},
+        {0U, 32U},
+        {3U, 37U},
+    };
+    for (size_t i = 0; i < sizeof ranges / sizeof *ranges; ++i) {
+        uint32_t lo = ranges[i][0];
+        uint32_t hi = ranges[i][1];
+        uint32_t cursor = (lo / 16U) * 16U;
+        uint32_t prev_end = lo;
+        uint64_t covered = 0;
+        uint32_t s = 0;
+        uint32_t e = 0;
+        while (rot_plane_step_block(&cursor, lo, hi, &s, &e)) {
+            assert(s == prev_end && s < e && e <= hi && (e - s) <= 16U);
+            covered += (uint64_t)(e - s);
+            prev_end = e;
+        }
+        assert(prev_end == hi && covered == (uint64_t)(hi - lo));
+    }
+    uint32_t empty_cur = 16U;
+    uint32_t dummy_s = 0;
+    uint32_t dummy_e = 0;
+    assert(!rot_plane_step_block(&empty_cur, 16U, 16U, &dummy_s, &dummy_e));
+
+    /* Non-allocating extreme-header check with zero overlap and NULL/zero guards. */
+    uint8_t tiny_buf[16] = {0};
+    rot_plane huge = {.width = UINT32_MAX, .height = 1, .luma = tiny_buf};
+    rot_plane small = {.width = 16, .height = 1, .luma = tiny_buf};
+    rot_agreement g = rot_plane_compare(&huge, NULL, &small, NULL, -16, 0);
+    assert(g.overlap == 0 && g.textured == 0 && g.equal == 0 && g.alike == 0);
+    g = rot_plane_compare(NULL, NULL, &small, NULL, 0, 0);
+    assert(g.overlap == 0);
+    rot_plane zero_p = {.width = 0, .height = 10, .luma = tiny_buf};
+    g = rot_plane_compare(&zero_p, NULL, &small, NULL, 0, 0);
+    assert(g.overlap == 0);
+}
+
+static void test_mask_states_and_parity(void) {
+    /* MASK_ALL skip, SWAR nonzero byte edge cases, and masked/unmasked exact parity. */
+    rot_plane a = {0};
+    rot_plane b = {0};
+    assert(rot_plane_alloc(50, 50, &a) == ROT_OK);
+    assert(rot_plane_alloc(50, 50, &b) == ROT_OK);
+    fill_pattern(&a, 2026);
+    memcpy(b.luma, a.luma, 50U * 50U);
+
+    uint8_t *ma = calloc(50U * 50U, 1);
+    uint8_t *mb = calloc(50U * 50U, 1);
+    assert(ma != NULL && mb != NULL);
+
+    rot_agreement unm = rot_plane_compare(&a, NULL, &b, NULL, 3, 5);
+    rot_agreement zero_m = rot_plane_compare(&a, ma, &b, mb, 3, 5);
+    assert(unm.overlap == zero_m.overlap && unm.textured == zero_m.textured && unm.equal == zero_m.equal &&
+           unm.alike == zero_m.alike);
+
+    /* Fill masks with mixed nonzero bytes (1, 0x7F, 0x80, 0xFF) to test SWAR MASK_ALL detection. */
+    const uint8_t nz_vals[4] = {1, 0x7F, 0x80, 0xFF};
+    for (size_t i = 0; i < 50U * 50U; ++i) {
+        ma[i] = nz_vals[i & 3U];
+    }
+    rot_agreement all_m = rot_plane_compare(&a, ma, &b, NULL, 0, 0);
+    assert(all_m.overlap == 0 && all_m.textured == 0 && all_m.equal == 0 && all_m.alike == 0);
+
+    /* Punch a single zero byte at SWAR lane boundaries inside a 16x16 masked block. */
+    const uint32_t probe_pos[][2] = {{0, 0}, {7, 0}, {8, 0}, {15, 0}, {15, 15}};
+    for (size_t i = 0; i < sizeof probe_pos / sizeof *probe_pos; ++i) {
+        size_t idx = (size_t)probe_pos[i][1] * 50U + probe_pos[i][0];
+        uint8_t saved = ma[idx];
+        ma[idx] = 0;
+        rot_agreement one = rot_plane_compare(&a, ma, &b, NULL, 0, 0);
+        assert(one.overlap == 1 && one.textured == 0);
+        ma[idx] = saved;
+    }
+
+    /* Mixed MASK_NONE / MASK_PARTIAL / MASK_ALL across full and partial edge blocks. */
+    memset(ma, 0, 50U * 50U);
+    memset(mb, 0, 50U * 50U);
+    memset(ma, 1, 16U * 50U);
+    for (uint32_t y = 20; y < 50; ++y) {
+        for (uint32_t x = 24; x < 50; ++x) {
+            mb[(size_t)y * 50U + x] = (uint8_t)((x + y) % 3U == 0U ? 2U : 0U);
+        }
+    }
+    for (uint32_t y = 0; y < 50; ++y) {
+        for (uint32_t x = 0; x < 50; ++x) {
+            if (((x + y) & 7U) == 0U) {
+                b.luma[(size_t)y * 50U + x] ^= 12U;
+            }
+        }
+    }
+    rot_agreement got = rot_plane_compare(&a, ma, &b, mb, 3, 5);
+    rot_agreement want = ref_compare_naive(&a, ma, &b, mb, 3, 5);
+    assert(got.overlap == want.overlap && got.textured == want.textured && got.equal == want.equal &&
+           got.alike == want.alike);
+
+    free(ma);
+    free(mb);
+    rot_plane_free(&a);
+    rot_plane_free(&b);
+}
+
 static void bench_compare(void) {
     const struct {
         uint32_t w;
@@ -355,6 +629,22 @@ static void bench_compare(void) {
             }
         }
 
+        uint8_t *mask33 = calloc((size_t)w * h, 1);
+        assert(mask33 != NULL);
+        memset(mask33, 1, (size_t)w * (h / 3U));
+        rot_agreement mwarm = rot_plane_compare(&a, mask33, &b, NULL, 0, 0);
+        double best_mcmp = 1e9;
+        for (int r = 0; r < runs; ++r) {
+            double t0 = now_ms();
+            rot_agreement g = rot_plane_compare(&a, mask33, &b, NULL, 0, 0);
+            double dt = now_ms() - t0;
+            assert(g.overlap == mwarm.overlap && g.equal == mwarm.equal);
+            if (dt < best_mcmp) {
+                best_mcmp = dt;
+            }
+        }
+        free(mask33);
+
         uint8_t *rgba = calloc((size_t)w * h, 4U);
         assert(rgba != NULL);
         rot_frame fr = {
@@ -364,8 +654,11 @@ static void bench_compare(void) {
             .pixels = rgba,
             .bgr = false,
         };
-        rot_plane_from_frame(&fr, &b);
+        uint64_t ha = 0;
+        uint64_t hb = 0;
+        assert(rot_plane_from_frame_hashed(&fr, &b, &ha, &hb) == ROT_OK);
         double best_luma = 1e9;
+        double best_hashed = 1e9;
         for (int r = 0; r < runs; ++r) {
             double t0 = now_ms();
             rot_plane_from_frame(&fr, &b);
@@ -373,11 +666,17 @@ static void bench_compare(void) {
             if (dt < best_luma) {
                 best_luma = dt;
             }
+            t0 = now_ms();
+            assert(rot_plane_from_frame_hashed(&fr, &b, &ha, &hb) == ROT_OK);
+            dt = now_ms() - t0;
+            if (dt < best_hashed) {
+                best_hashed = dt;
+            }
         }
         free(rgba);
 
-        printf("plane %ux%u: from_frame=%.3f ms compare=%.3f ms (blocks=%u)\n", w, h, best_luma, best_cmp,
-               warm.textured);
+        printf("plane %ux%u: from_frame=%.3f ms hashed=%.3f ms compare=%.3f ms masked33=%.3f ms (blocks=%u)\n", w, h,
+               best_luma, best_hashed, best_cmp, best_mcmp, warm.textured);
         rot_plane_free(&a);
         rot_plane_free(&b);
     }
@@ -386,8 +685,11 @@ static void bench_compare(void) {
 int main(void) {
     test_alloc_and_equal();
     test_from_frame();
+    test_from_frame_hashed();
     test_compare_thresholds();
     test_compare_offsets_and_masks();
+    test_uint32_block_bounds();
+    test_mask_states_and_parity();
     bench_compare();
     return 0;
 }

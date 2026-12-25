@@ -761,6 +761,339 @@ static void test_join_and_multiparts(void) {
     rot_plane_free(&doc);
 }
 
+static void assert_anchor_lists_equal(const rot_anchor_list *a, const rot_anchor_list *b) {
+    assert(a->count == b->count);
+    for (size_t i = 0; i < a->count; ++i) {
+        assert(a->items[i].key == b->items[i].key);
+        assert(a->items[i].x == b->items[i].x);
+        assert(a->items[i].y == b->items[i].y);
+    }
+}
+
+static void test_scalar_avx2_parity(void) {
+    const uint32_t widths[] = {24, 31, 32, 33, 47, 48, 63, 64, 129, 420};
+    const uint32_t masks[] = {0U, 0x1U, 0x7U, 0xFFU};
+    rot_anchor_list fast = {0};
+    rot_anchor_list scalar = {0};
+
+    for (size_t wi = 0; wi < sizeof widths / sizeof *widths; ++wi) {
+        uint32_t w = widths[wi];
+        uint32_t h = 40U + (uint32_t)wi * 7U;
+        rot_plane p = {0};
+        assert(rot_plane_alloc(w, h, &p) == ROT_OK);
+        uint32_t st = 900U + (uint32_t)wi;
+        for (size_t i = 0; i < (size_t)w * h; ++i) {
+            p.luma[i] = (uint8_t)(rng_next(&st) & 0xFFU);
+        }
+        uint8_t *mask = calloc((size_t)w * h, 1);
+        assert(mask != NULL);
+        if (w >= 40U) {
+            for (uint32_t y = 8; y < 24; ++y) {
+                memset(mask + (size_t)y * w + 10U, 1, 12U);
+            }
+        }
+        for (size_t mi = 0; mi < sizeof masks / sizeof *masks; ++mi) {
+            assert(rot_anchors_find_level(&p, NULL, masks[mi], &fast) == ROT_OK);
+            assert(rot_anchors_find_level_scalar(&p, NULL, masks[mi], &scalar) == ROT_OK);
+            assert_anchor_lists_equal(&fast, &scalar);
+
+            assert(rot_anchors_find_level(&p, mask, masks[mi], &fast) == ROT_OK);
+            assert(rot_anchors_find_level_scalar(&p, mask, masks[mi], &scalar) == ROT_OK);
+            assert_anchor_lists_equal(&fast, &scalar);
+        }
+        free(mask);
+        rot_plane_free(&p);
+    }
+    rot_anchors_free(&fast);
+    rot_anchors_free(&scalar);
+}
+
+static void test_probe_before_halve(void) {
+    /* Discover exact max_load for a 1024-byte index, then verify non-growing inserts never halve. */
+    rot_anchor_index *probe = NULL;
+    assert(rot_anchor_index_open(1024, &probe) == ROT_OK);
+    size_t max_load = 0;
+    for (uint64_t k = 1; k < 200; ++k) {
+        rot_anchor item = {.key = k, .x = (uint32_t)k, .y = 0};
+        rot_anchor_list one = {.items = &item, .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(probe, &one, 1, 0, 0) == ROT_OK);
+        if (rot_anchor_index_level(probe) > 0) {
+            break;
+        }
+        max_load++;
+    }
+    rot_anchor_index_close(probe);
+    assert(max_load >= 10U && max_load < 100U);
+
+    rot_anchor_index *idx = NULL;
+    assert(rot_anchor_index_open(1024, &idx) == ROT_OK);
+    /* Place 4 copies of key 999999 plus (max_load - 4) unique keys so count == max_load at level 0. */
+    for (uint32_t i = 0; i < 4U; ++i) {
+        rot_anchor sat = {.key = 999999U, .x = i * 10U, .y = 0};
+        rot_anchor_list one = {.items = &sat, .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 0, 0) == ROT_OK);
+    }
+    for (size_t i = 0; i < max_load - 4U; ++i) {
+        rot_anchor u = {.key = 1000U + (uint64_t)i, .x = (uint32_t)i, .y = 1};
+        rot_anchor_list one = {.items = &u, .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 0, 0) == ROT_OK);
+    }
+    assert(rot_anchor_index_level(idx) == 0U);
+
+    /* Duplicate insertion at count == max_load must not halve. */
+    rot_anchor dup = {.key = 1000U, .x = 0, .y = 1};
+    rot_anchor_list dup_l = {.items = &dup, .count = 1, .capacity = 1};
+    assert(rot_anchor_index_add(idx, &dup_l, 1, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_level(idx) == 0U);
+
+    /* 5th placement of key 999999 saturates and shrinks count by 3 without halving. */
+    rot_anchor sat5 = {.key = 999999U, .x = 40U, .y = 0};
+    rot_anchor_list sat5_l = {.items = &sat5, .count = 1, .capacity = 1};
+    assert(rot_anchor_index_add(idx, &sat5_l, 1, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_level(idx) == 0U);
+
+    /* Refill the 3 freed slots back to max_load; inserting a 6th already-saturated key must not halve. */
+    for (size_t i = 0; i < 3U; ++i) {
+        rot_anchor refill = {.key = 5000U + (uint64_t)i, .x = (uint32_t)i, .y = 2};
+        rot_anchor_list one = {.items = &refill, .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 0, 0) == ROT_OK);
+    }
+    assert(rot_anchor_index_level(idx) == 0U);
+    rot_anchor sat6 = {.key = 999999U, .x = 50U, .y = 0};
+    rot_anchor_list sat6_l = {.items = &sat6, .count = 1, .capacity = 1};
+    assert(rot_anchor_index_add(idx, &sat6_l, 1, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_level(idx) == 0U);
+
+    /* One more truly new unique key now exceeds max_load and triggers level 1. */
+    rot_anchor trigger = {.key = 777777U, .x = 0, .y = 3};
+    rot_anchor_list trig_l = {.items = &trigger, .count = 1, .capacity = 1};
+    assert(rot_anchor_index_add(idx, &trig_l, 1, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_level(idx) >= 1U);
+    assert(rot_anchor_index_level_mask(idx) == ((UINT32_C(1) << rot_anchor_index_level(idx)) - 1U));
+
+    rot_anchor_index_close(idx);
+}
+
+static void test_add_atomicity_and_part_cap(void) {
+    rot_anchor_index *idx = NULL;
+    assert(rot_anchor_index_open(511, &idx) == ROT_ERR_INVALID_ARG);
+    assert(rot_anchor_index_open(512, &idx) == ROT_OK);
+
+    rot_anchor items[3] = {
+        {.key = 101, .x = 10, .y = 0},
+        {.key = 102, .x = 20, .y = 0},
+        {.key = 103, .x = 100, .y = 0},
+    };
+    rot_anchor_list list = {.items = items, .count = 3, .capacity = 3};
+    for (uint32_t part = 100; part < 120; ++part) {
+        assert(rot_anchor_index_add(idx, &list, part, INT32_MAX - 50, 0) == ROT_ERR_OVERFLOW);
+    }
+
+    /* Neither earlier valid items nor part slots were leaked by failed adds. */
+    rot_anchor_list prefix = {.items = items, .count = 2, .capacity = 2};
+    rot_offset hit = {0};
+    size_t cnt = 99;
+    assert(rot_anchor_index_locate_min(idx, &prefix, 1U, &hit, 1, &cnt) == ROT_OK && cnt == 0U);
+
+    for (uint32_t part = 1; part <= 16U; ++part) {
+        rot_anchor single = {.key = 200U + part, .x = 1, .y = 1};
+        rot_anchor_list sl = {.items = &single, .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &sl, part, 0, 0) == ROT_OK);
+    }
+    rot_anchor extra = {.key = 999, .x = 1, .y = 1};
+    rot_anchor_list extra_l = {.items = &extra, .count = 1, .capacity = 1};
+    assert(rot_anchor_index_add(idx, &extra_l, 17U, 0, 0) == ROT_ERR_NO_MEMORY);
+
+    rot_anchor_index_close(idx);
+}
+
+static void test_find_level_exact_equivalence(void) {
+    rot_anchor_index *idx = NULL;
+    assert(rot_anchor_index_open(16384, &idx) == ROT_OK);
+    rot_plane page = {0};
+    assert(rot_plane_alloc(900, 800, &page) == ROT_OK);
+    rot_anchor_list list = {0};
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        draw_text_page(&page, 1200U + i);
+        assert(rot_anchors_find(&page, NULL, &list) == ROT_OK);
+        assert(rot_anchor_index_add(idx, &list, 1, 0, (int32_t)(i * 800U)) == ROT_OK);
+    }
+    uint32_t lvl = rot_anchor_index_level(idx);
+    uint32_t lmask = rot_anchor_index_level_mask(idx);
+    assert(lvl >= 2U && lmask == ((UINT32_C(1) << lvl) - 1U));
+
+    /* Build a small unique probe plane whose anchors won't trigger another halving. */
+    rot_plane probe = {0};
+    assert(rot_plane_alloc(120, 120, &probe) == ROT_OK);
+    uint32_t st = 424242U;
+    for (size_t i = 0; i < (size_t)120 * 120; ++i) {
+        probe.luma[i] = (uint8_t)(rng_next(&st) & 0xFFU);
+    }
+    uint8_t *pmask = calloc((size_t)120 * 120, 1);
+    assert(pmask != NULL);
+    memset(pmask, 1, 20U * 120U);
+
+    rot_anchor_list full = {0};
+    rot_anchor_list filtered = {0};
+    assert(rot_anchors_find(&probe, pmask, &full) == ROT_OK);
+    assert(rot_anchors_find_level(&probe, pmask, lmask, &filtered) == ROT_OK);
+    assert(full.count > 0 && filtered.count > 0 && filtered.count < full.count);
+
+    /* Add full list to idx at a fresh part without halving, then confirm exact retention equivalence. */
+    assert(rot_anchor_index_add(idx, &full, 777U, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_level(idx) == lvl);
+
+    size_t fi = 0;
+    for (size_t i = 0; i < full.count; ++i) {
+        rot_anchor_list one = {.items = &full.items[i], .count = 1, .capacity = 1};
+        rot_offset hits[4] = {0};
+        size_t nh = 0;
+        assert(rot_anchor_index_locate_min(idx, &one, 1U, hits, 4, &nh) == ROT_OK);
+        bool retained = false;
+        for (size_t h = 0; h < nh; ++h) {
+            if (hits[h].part == 777U && hits[h].x == 0 && hits[h].y == 0) {
+                retained = true;
+            }
+        }
+        if (retained) {
+            assert(fi < filtered.count);
+            assert(filtered.items[fi].key == full.items[i].key);
+            assert(filtered.items[fi].x == full.items[i].x);
+            assert(filtered.items[fi].y == full.items[i].y);
+            fi++;
+        }
+    }
+    assert(fi == filtered.count);
+
+    /* Locating with full vs filtered anchors produces identical offsets and votes. */
+    rot_offset h_full[4] = {0};
+    rot_offset h_filt[4] = {0};
+    size_t nf = 0;
+    size_t nl = 0;
+    assert(rot_anchor_index_locate_min(idx, &full, 2U, h_full, 4, &nf) == ROT_OK);
+    assert(rot_anchor_index_locate_min(idx, &filtered, 2U, h_filt, 4, &nl) == ROT_OK);
+    assert(nf == nl && nf >= 1U);
+    for (size_t i = 0; i < nf; ++i) {
+        assert(h_full[i].part == h_filt[i].part && h_full[i].x == h_filt[i].x && h_full[i].y == h_filt[i].y &&
+               h_full[i].votes == h_filt[i].votes);
+    }
+
+    free(pmask);
+    rot_anchors_free(&full);
+    rot_anchors_free(&filtered);
+    rot_anchors_free(&list);
+    rot_plane_free(&probe);
+    rot_plane_free(&page);
+    rot_anchor_index_close(idx);
+}
+
+static void test_locate_min_and_heap(void) {
+    /* Locate min_votes filtering + >512 vote-table heap growth + >256 candidate heap sort. */
+    rot_anchor_index *idx = NULL;
+    assert(rot_anchor_index_open(256U * 1024U, &idx) == ROT_OK);
+
+    rot_anchor query_items[610];
+    size_t qn = 0;
+    for (uint32_t i = 0; i < 5U; ++i) {
+        query_items[qn] = (rot_anchor){.key = 10000U + i, .x = i * 5U, .y = 0};
+        rot_anchor_list one = {.items = &query_items[qn], .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 100, 100) == ROT_OK);
+        qn++;
+    }
+    for (uint32_t i = 0; i < 2U; ++i) {
+        query_items[qn] = (rot_anchor){.key = 20000U + i, .x = i * 5U, .y = 10};
+        rot_anchor_list one = {.items = &query_items[qn], .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 200, 200) == ROT_OK);
+        qn++;
+    }
+    for (uint32_t i = 0; i < 600U; ++i) {
+        query_items[qn] = (rot_anchor){.key = 30000U + i, .x = 0, .y = 20};
+        rot_anchor_list one = {.items = &query_items[qn], .count = 1, .capacity = 1};
+        assert(rot_anchor_index_add(idx, &one, 1, 1000 + (int32_t)(i * 10U), 0) == ROT_OK);
+        qn++;
+    }
+
+    rot_anchor_list qlist = {.items = query_items, .count = qn, .capacity = qn};
+    rot_offset hits[300] = {0};
+    size_t count = 0;
+
+    assert(rot_anchor_index_locate_min(idx, &qlist, 2U, hits, 32, &count) == ROT_OK);
+    assert(count == 2U && hits[0].x == 100 && hits[0].votes == 5U && hits[1].x == 200 && hits[1].votes == 2U);
+
+    assert(rot_anchor_index_locate_min(idx, &qlist, 3U, hits, 32, &count) == ROT_OK);
+    assert(count == 1U && hits[0].x == 100 && hits[0].votes == 5U);
+
+    assert(rot_anchor_index_locate_min(idx, &qlist, 1U, hits, 300, &count) == ROT_OK);
+    assert(count == 300U && hits[0].votes == 5U && hits[1].votes == 2U && hits[2].votes == 1U);
+    assert(hits[299].votes == 1U);
+
+    size_t keep_cnt = 77U;
+    assert(rot_anchor_index_locate_min(NULL, &qlist, 1U, hits, 4, &keep_cnt) == ROT_ERR_INVALID_ARG);
+    assert(rot_anchor_index_locate_min(idx, &qlist, 1U, NULL, 4, &keep_cnt) == ROT_ERR_INVALID_ARG);
+    assert(keep_cnt == 77U);
+    rot_anchor_index_close(idx);
+}
+
+static void test_periodic_saturation_and_join_overflow(void) {
+    /* Strictly periodic grid saturates interior anchors into ROT_PART_SATURATED (0 votes). */
+    rot_anchor_index *idx = NULL;
+    rot_offset hits[4] = {0};
+    size_t count = 0;
+    rot_plane grid = {0};
+    rot_plane interior = {0};
+    assert(rot_plane_alloc(320, 320, &grid) == ROT_OK);
+    assert(rot_plane_alloc(160, 160, &interior) == ROT_OK);
+    uint8_t tile[32][32];
+    uint32_t st = 31337U;
+    for (uint32_t y = 0; y < 32U; ++y) {
+        for (uint32_t x = 0; x < 32U; ++x) {
+            tile[y][x] = (uint8_t)(rng_next(&st) & 0xFFU);
+        }
+    }
+    for (uint32_t y = 0; y < 320U; ++y) {
+        for (uint32_t x = 0; x < 320U; ++x) {
+            grid.luma[(size_t)y * 320U + x] = tile[y & 31U][x & 31U];
+        }
+    }
+    crop_plane(&grid, 64, 64, &interior);
+    rot_anchor_list gl = {0};
+    rot_anchor_list il = {0};
+    assert(rot_anchors_find(&grid, NULL, &gl) == ROT_OK && gl.count > 0);
+    assert(rot_anchors_find(&interior, NULL, &il) == ROT_OK && il.count > 0);
+    assert(rot_anchor_index_open(256U * 1024U, &idx) == ROT_OK);
+    assert(rot_anchor_index_add(idx, &gl, 0, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_locate_min(idx, &il, 1U, hits, 4, &count) == ROT_OK && count == 0U);
+    rot_anchor_index_close(idx);
+    rot_anchors_free(&gl);
+    rot_anchors_free(&il);
+    rot_plane_free(&grid);
+    rot_plane_free(&interior);
+
+    /* Checked join rejects coordinate overflow atomically without deleting or renaming part 2. */
+    assert(rot_anchor_index_open(65536, &idx) == ROT_OK);
+    rot_anchor p_items[2] = {
+        {.key = 8001, .x = 10, .y = 10},
+        {.key = 8002, .x = 20, .y = 20},
+    };
+    rot_anchor_list pl = {.items = p_items, .count = 2, .capacity = 2};
+    assert(rot_anchor_index_add(idx, &pl, 1, 0, 0) == ROT_OK);
+    assert(rot_anchor_index_add(idx, &pl, 2, INT32_MAX - 50, 0) == ROT_OK);
+    assert(rot_anchor_index_join_checked(NULL, 2, 1, 0, 0) == ROT_ERR_INVALID_ARG);
+    assert(rot_anchor_index_join_checked(idx, 2, 1, 100, 0) == ROT_ERR_OVERFLOW);
+    assert(rot_anchor_index_join_checked(idx, 2, 2, 100, 0) == ROT_ERR_OVERFLOW);
+
+    assert(rot_anchor_index_locate_min(idx, &pl, 2U, hits, 4, &count) == ROT_OK && count == 2U);
+    bool saw_part2 = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (hits[i].part == 2U && hits[i].x == INT32_MAX - 50 && hits[i].y == 0 && hits[i].votes == 2U) {
+            saw_part2 = true;
+        }
+    }
+    assert(saw_part2);
+    rot_anchor_index_close(idx);
+}
+
 static void bench_one_kind(const char *kind, bool is_map) {
     const struct {
         uint32_t w;
@@ -854,6 +1187,12 @@ int main(void) {
     test_table_random_shifts();
     test_halving_and_200mp();
     test_join_and_multiparts();
+    test_scalar_avx2_parity();
+    test_probe_before_halve();
+    test_add_atomicity_and_part_cap();
+    test_find_level_exact_equivalence();
+    test_locate_min_and_heap();
+    test_periodic_saturation_and_join_overflow();
     bench_one_kind("text", false);
     bench_one_kind("map", true);
     return 0;
