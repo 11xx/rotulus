@@ -8,29 +8,31 @@
 #include <stdint.h>
 
 /*
- * Catalogue of capture scenes, their requirements table, frame paths, and effects.
- * Every requirement is expressed as data in SC_SCENES[].
+ * Catalogue of capture scenes, their requirements table, composable effects, and frame paths.
+ * Every requirement is expressed as data in SC_SCENES[] (or derived from truth for random scenes).
  */
 
-typedef enum sc_effect_kind {
+enum {
     SC_EFF_NONE = 0,
-    SC_EFF_FADE_TOP,
-    SC_EFF_FADE_BOTTOM,
-    SC_EFF_FADE_BOTH,
-    SC_EFF_FIXED_HEADER,
-    SC_EFF_FIXED_FOOTER,
-    SC_EFF_FIXED_BOTH,
-    SC_EFF_FLOATING_UI,
-    SC_EFF_POINTER_STILL,
-    SC_EFF_POINTER_MOVING,
-    SC_EFF_ANIM_PICTURE,
-    SC_EFF_FADE_IN_CONTENT,
-    SC_EFF_LATE_IMAGES,
-    SC_EFF_SCROLLBAR,
-    SC_EFF_VIDEO,
-    SC_EFF_FRACTIONAL,
-    SC_EFF_FLICKER,
-} sc_effect_kind;
+    SC_EFF_FADE_TOP = 1u << 0,
+    SC_EFF_FADE_BOTTOM = 1u << 1,
+    SC_EFF_FIXED_HEADER = 1u << 2,
+    SC_EFF_FIXED_FOOTER = 1u << 3,
+    SC_EFF_FLOATING_UI = 1u << 4,
+    SC_EFF_POINTER_STILL = 1u << 5,
+    SC_EFF_POINTER_MOVING = 1u << 6,
+    SC_EFF_ANIM_PICTURE = 1u << 7,
+    SC_EFF_FADE_IN_CONTENT = 1u << 8,
+    SC_EFF_LATE_IMAGES = 1u << 9,
+    SC_EFF_SCROLLBAR = 1u << 10,
+    SC_EFF_VIDEO = 1u << 11,
+    SC_EFF_FRACTIONAL = 1u << 12,
+    SC_EFF_FLICKER = 1u << 13,
+    SC_EFF_GLASS_HEADER = 1u << 14,
+    SC_EFF_SHRINK_HEADER = 1u << 15,
+    SC_EFF_AUTOHIDE_HEADER = 1u << 16,
+    SC_EFF_CAROUSEL = 1u << 17,
+};
 
 typedef enum sc_path_kind {
     SC_PATH_PLAIN_DOWN = 0,
@@ -53,6 +55,20 @@ typedef enum sc_path_kind {
     SC_PATH_MILLION,
     SC_PATH_STILL,
     SC_PATH_CHAT_REPEAT,
+    SC_PATH_AMBIG_CHAT_CONT,
+    SC_PATH_AMBIG_CHAT_JUMP,
+    SC_PATH_AMBIG_TABLE_CONT,
+    SC_PATH_AMBIG_TABLE_JUMP,
+    SC_PATH_AMBIG_GRID_CONT,
+    SC_PATH_AMBIG_GRID_JUMP,
+    SC_PATH_MAP_VIDEO_DIAG,
+    SC_PATH_AUTOHIDE_SCROLL,
+    SC_PATH_WHEEL_60FPS,
+    SC_PATH_TOUCHPAD_FLING,
+    SC_PATH_OVERSHOOT_BOUNCE,
+    SC_PATH_REVERSALS,
+    SC_PATH_DROPPED_FRAMES,
+    SC_PATH_CUSTOM,
 } sc_path_kind;
 
 typedef struct sc_requirement {
@@ -80,7 +96,7 @@ typedef struct sc_spec {
     uint32_t view_w;
     uint32_t view_h;
     sc_path_kind path_kind;
-    sc_effect_kind effect_kind;
+    uint32_t effects;
     uint32_t crf; /* for SC_EFF_VIDEO */
     sc_requirement req;
 } sc_spec;
@@ -100,6 +116,8 @@ const sc_spec *sc_scene_spec_at(size_t index);
 const sc_spec *sc_scene_spec_find(const char *name);
 
 bool sc_scene_open(const sc_spec *spec, sc_scene **out);
+bool sc_scene_open_custom(const sc_spec *spec, const sc_step_truth *steps, size_t step_count, bool two_docs,
+                          sc_scene **out);
 void sc_scene_close(sc_scene *scene);
 
 const sc_spec *sc_scene_spec(const sc_scene *scene);
@@ -119,20 +137,36 @@ void sc_scene_truth_band(const sc_scene *scene, uint32_t doc_index, int32_t x, i
 bool sc_scene_pixel_matches(const sc_scene *scene, uint32_t doc_index, int32_t gx, int32_t gy, const uint8_t got[4],
                             const uint8_t truth[4], uint8_t tol);
 
+/* Internal path builder shared with scenes_paths.c. */
+typedef bool (*sc_push_step_fn)(void *ctx, double x, double y, uint32_t doc_idx, uint32_t group, bool blank);
+bool sc_build_named_path(const sc_spec *sp, sc_push_step_fn push, void *ctx);
+
 /* Internal effect helpers shared with scenes_effects.c. */
-void sc_effect_apply_fade(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, sc_rgba bg, bool top, bool bottom);
-void sc_effect_draw_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font);
-void sc_effect_draw_footer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font);
+uint32_t sc_header_height(uint32_t view_h);
+uint32_t sc_footer_height(uint32_t view_h);
+void sc_effect_apply_fade(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, sc_rgba bg, uint32_t top_offset,
+                          bool top, bool bottom);
+void sc_effect_draw_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font, uint32_t hdr_h);
+void sc_effect_draw_footer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font, uint32_t foot_h);
+void sc_effect_draw_glass_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font,
+                                 uint32_t hdr_h);
+void sc_effect_draw_shrink_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font,
+                                  bool expanded);
 void sc_effect_draw_floating_ui(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font);
 void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int32_t px, int32_t py);
 void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, double frac);
+void sc_effect_draw_carousel(uint8_t *rgba, uint32_t vw, uint32_t vh, size_t stride, const sc_font *font, int32_t doc_x,
+                             int32_t doc_y, int32_t box_x, int32_t box_y, int32_t box_w, int32_t box_h,
+                             uint32_t frame_idx);
 void sc_effect_apply_flicker(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int delta);
-void sc_effect_sample_blur_rgb24(const uint8_t *src_rgba, uint32_t sw, uint32_t sh, size_t src_stride, double sub_y,
-                                 uint32_t vw, uint32_t vh, uint8_t *dst_rgb24);
+void sc_effect_sample_blur_2d_rgb24(const uint8_t *src_rgba, uint32_t sw, uint32_t sh, size_t src_stride, double sub_x,
+                                    double sub_y, uint32_t vw, uint32_t vh, uint8_t *dst_rgb24);
 
 enum {
     SC_HEADER_H = 56,
     SC_FOOTER_H = 48,
+    SC_SHRINK_BIG_H = 88,
+    SC_SHRINK_SMALL_H = 48,
     SC_SCROLLBAR_W = 16,
     SC_SEARCH_X = 16,
     SC_SEARCH_Y = 16,
@@ -141,6 +175,8 @@ enum {
     SC_FAB_W = 48,
     SC_FAB_H = 48,
     SC_FAB_MARGIN = 24,
+    SC_CAROUSEL_Y = 680,
+    SC_CAROUSEL_H = 180,
 };
 
 #endif

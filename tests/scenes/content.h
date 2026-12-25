@@ -30,6 +30,9 @@ typedef enum sc_doc_kind {
     SC_DOC_CHAT,
     SC_DOC_CODE,
     SC_DOC_MILLION,
+    SC_DOC_AMBIG_CHAT,
+    SC_DOC_IDENTICAL_TABLE,
+    SC_DOC_CALENDAR_GRID,
 } sc_doc_kind;
 
 typedef struct sc_doc_config {
@@ -94,5 +97,11 @@ void sc_draw_thick_line(uint8_t *rgba, uint32_t bw, uint32_t bh, size_t stride, 
 
 /* Renders a full map into a newly allocated RGBA buffer (w * h * 4 bytes). */
 uint8_t *sc_map_generate(uint64_t seed, uint32_t w, uint32_t h, const sc_font *label_font);
+
+/* Renders an identical-row table or 2D equal-cell calendar grid rect on the fly. */
+void sc_draw_identical_table_rect(const sc_font *body, uint32_t doc_h, int32_t ox, int32_t oy, uint32_t w, uint32_t h,
+                                  uint8_t *rgba, size_t stride);
+void sc_draw_calendar_grid_rect(const sc_font *body, const sc_font *small, uint32_t doc_w, uint32_t doc_h, int32_t ox,
+                                int32_t oy, uint32_t w, uint32_t h, uint8_t *rgba, size_t stride);
 
 #endif

@@ -1,6 +1,8 @@
 #include "scenes.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint8_t clamp_u8(int v) {
@@ -13,14 +15,33 @@ static uint8_t clamp_u8(int v) {
     return (uint8_t)v;
 }
 
-void sc_effect_apply_fade(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, sc_rgba bg, bool top, bool bottom) {
+uint32_t sc_header_height(uint32_t view_h) {
+    if (view_h >= 360U) {
+        return SC_HEADER_H;
+    }
+    uint32_t h = (view_h / 6U) & ~7U;
+    return h < 24U ? 24U : h;
+}
+
+uint32_t sc_footer_height(uint32_t view_h) {
+    if (view_h >= 360U) {
+        return SC_FOOTER_H;
+    }
+    uint32_t h = (view_h / 7U) & ~7U;
+    return h < 24U ? 24U : h;
+}
+
+void sc_effect_apply_fade(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, sc_rgba bg, uint32_t top_offset,
+                          bool top, bool bottom) {
+    uint32_t usable = h > top_offset ? h - top_offset : 0U;
     uint32_t band = 70U;
-    if (band > h / 2U) {
-        band = h / 2U;
+    if (band > usable / 3U) {
+        band = usable / 3U;
     }
     if (top && band > 1U) {
-        for (uint32_t y = 0; y < band; ++y) {
-            float a = (float)y / (float)(band - 1U);
+        for (uint32_t i = 0; i < band; ++i) {
+            uint32_t y = top_offset + i;
+            float a = (float)i / (float)(band - 1U);
             float inv = 1.0f - a;
             uint8_t *row = rgba + (size_t)y * stride;
             for (uint32_t x = 0; x < w; ++x) {
@@ -47,36 +68,127 @@ void sc_effect_apply_fade(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, 
     }
 }
 
-void sc_effect_draw_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font) {
-    sc_fill_rect(rgba, w, h, stride, 0, 0, (int32_t)w, SC_HEADER_H, (sc_rgba){36, 44, 60, 255});
-    sc_fill_rect(rgba, w, h, stride, 0, SC_HEADER_H - 2, (int32_t)w, 2, (sc_rgba){72, 118, 192, 255});
-    sc_font_draw(font, rgba, w, h, stride, 18, 18, "Field Notes   Archive   Settings", (sc_rgba){238, 242, 248, 255});
+void sc_effect_draw_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font, uint32_t hdr_h) {
+    if (hdr_h > h) {
+        hdr_h = h;
+    }
+    sc_fill_rect(rgba, w, h, stride, 0, 0, (int32_t)w, (int32_t)hdr_h, (sc_rgba){36, 44, 60, 255});
+    sc_fill_rect(rgba, w, h, stride, 0, (int32_t)hdr_h - 2, (int32_t)w, 2, (sc_rgba){72, 118, 192, 255});
+    int32_t ty = (int32_t)(hdr_h / 2U) - 8;
+    sc_font_draw(font, rgba, w, h, stride, 14, ty > 2 ? ty : 2, "Field Notes   Archive   Settings",
+                 (sc_rgba){238, 242, 248, 255});
 }
 
-void sc_effect_draw_footer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font) {
-    int32_t y0 = (int32_t)h - SC_FOOTER_H;
-    sc_fill_rect(rgba, w, h, stride, 0, y0, (int32_t)w, SC_FOOTER_H, (sc_rgba){236, 238, 244, 255});
+void sc_effect_draw_footer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font, uint32_t foot_h) {
+    if (foot_h > h) {
+        foot_h = h;
+    }
+    int32_t y0 = (int32_t)(h - foot_h);
+    sc_fill_rect(rgba, w, h, stride, 0, y0, (int32_t)w, (int32_t)foot_h, (sc_rgba){236, 238, 244, 255});
     sc_fill_rect(rgba, w, h, stride, 0, y0, (int32_t)w, 1, (sc_rgba){194, 198, 208, 255});
-    sc_font_draw(font, rgba, w, h, stride, 18, y0 + 16, "Page 1 of 4   Status: Ready", (sc_rgba){64, 70, 84, 255});
+    int32_t ty = y0 + (int32_t)(foot_h / 2U) - 7;
+    sc_font_draw(font, rgba, w, h, stride, 14, ty, "Page 1 of 4   Status: Ready", (sc_rgba){64, 70, 84, 255});
+}
+
+static void box_blur_band(uint8_t *rgba, uint32_t w, uint32_t band_h, size_t stride, int radius) {
+    uint8_t *tmp = malloc((size_t)band_h * w * 4U);
+    if (tmp == NULL) {
+        return;
+    }
+    int span = 2 * radius + 1;
+    for (uint32_t y = 0; y < band_h; ++y) {
+        const uint8_t *src = rgba + (size_t)y * stride;
+        uint8_t *dst = tmp + (size_t)y * w * 4U;
+        for (uint32_t x = 0; x < w; ++x) {
+            int acc[3] = {0, 0, 0};
+            for (int k = -radius; k <= radius; ++k) {
+                int sx = (int)x + k;
+                if (sx < 0) {
+                    sx = 0;
+                } else if (sx >= (int)w) {
+                    sx = (int)w - 1;
+                }
+                acc[0] += src[sx * 4 + 0];
+                acc[1] += src[sx * 4 + 1];
+                acc[2] += src[sx * 4 + 2];
+            }
+            dst[x * 4U + 0U] = (uint8_t)(acc[0] / span);
+            dst[x * 4U + 1U] = (uint8_t)(acc[1] / span);
+            dst[x * 4U + 2U] = (uint8_t)(acc[2] / span);
+            dst[x * 4U + 3U] = 255U;
+        }
+    }
+    for (uint32_t y = 0; y < band_h; ++y) {
+        uint8_t *dst = rgba + (size_t)y * stride;
+        for (uint32_t x = 0; x < w; ++x) {
+            int acc[3] = {0, 0, 0};
+            for (int k = -radius; k <= radius; ++k) {
+                int sy = (int)y + k;
+                if (sy < 0) {
+                    sy = 0;
+                } else if (sy >= (int)band_h) {
+                    sy = (int)band_h - 1;
+                }
+                const uint8_t *p = tmp + ((size_t)sy * w + x) * 4U;
+                acc[0] += p[0];
+                acc[1] += p[1];
+                acc[2] += p[2];
+            }
+            dst[x * 4U + 0U] = (uint8_t)(acc[0] / span);
+            dst[x * 4U + 1U] = (uint8_t)(acc[1] / span);
+            dst[x * 4U + 2U] = (uint8_t)(acc[2] / span);
+        }
+    }
+    free(tmp);
+}
+
+void sc_effect_draw_glass_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font,
+                                 uint32_t hdr_h) {
+    if (hdr_h > h) {
+        hdr_h = h;
+    }
+    box_blur_band(rgba, w, hdr_h, stride, 5);
+    sc_fill_rect(rgba, w, h, stride, 0, 0, (int32_t)w, (int32_t)hdr_h, (sc_rgba){34, 42, 58, 150});
+    sc_fill_rect(rgba, w, h, stride, 0, (int32_t)hdr_h - 1, (int32_t)w, 1, (sc_rgba){98, 114, 146, 200});
+    int32_t ty = (int32_t)(hdr_h / 2U) - 8;
+    sc_font_draw(font, rgba, w, h, stride, 14, ty > 2 ? ty : 2, "Session Stream   Filters   Search",
+                 (sc_rgba){238, 244, 252, 255});
+}
+
+void sc_effect_draw_shrink_header(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font,
+                                  bool expanded) {
+    uint32_t hdr_h = expanded ? SC_SHRINK_BIG_H : SC_SHRINK_SMALL_H;
+    if (hdr_h > h) {
+        hdr_h = h;
+    }
+    sc_fill_rect(rgba, w, h, stride, 0, 0, (int32_t)w, (int32_t)hdr_h, (sc_rgba){34, 48, 72, 255});
+    sc_fill_rect(rgba, w, h, stride, 0, (int32_t)hdr_h - 2, (int32_t)w, 2, (sc_rgba){94, 144, 218, 255});
+    if (expanded) {
+        sc_font_draw(font, rgba, w, h, stride, 18, 18, "Field Ledger   Annual Report", (sc_rgba){246, 248, 252, 255});
+        sc_font_draw(font, rgba, w, h, stride, 18, 50, "Summary   Charts   Export   Help",
+                     (sc_rgba){186, 204, 230, 255});
+    } else {
+        sc_font_draw(font, rgba, w, h, stride, 18, 16, "Field Ledger   Compact", (sc_rgba){242, 246, 252, 255});
+    }
 }
 
 void sc_effect_draw_floating_ui(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, const sc_font *font) {
-    sc_fill_rrect(rgba, w, h, stride, SC_SEARCH_X, SC_SEARCH_Y, SC_SEARCH_W, SC_SEARCH_H, 8,
-                  (sc_rgba){252, 252, 254, 255});
-    sc_stroke_rrect(rgba, w, h, stride, SC_SEARCH_X, SC_SEARCH_Y, SC_SEARCH_W, SC_SEARCH_H, 8,
-                    (sc_rgba){140, 148, 164, 255});
+    int32_t sw = (int32_t)w > SC_SEARCH_W + 40 ? SC_SEARCH_W : (int32_t)w / 2;
+    sc_fill_rrect(rgba, w, h, stride, SC_SEARCH_X, SC_SEARCH_Y, sw, SC_SEARCH_H, 8, (sc_rgba){252, 252, 254, 255});
+    sc_stroke_rrect(rgba, w, h, stride, SC_SEARCH_X, SC_SEARCH_Y, sw, SC_SEARCH_H, 8, (sc_rgba){140, 148, 164, 255});
     sc_font_draw(font, rgba, w, h, stride, SC_SEARCH_X + 14, SC_SEARCH_Y + 12, "Search map...",
                  (sc_rgba){110, 116, 128, 255});
 
     int32_t fx = (int32_t)w - SC_FAB_W - SC_FAB_MARGIN;
     int32_t fy = (int32_t)h - SC_FAB_H - SC_FAB_MARGIN;
-    sc_fill_rrect(rgba, w, h, stride, fx, fy, SC_FAB_W, SC_FAB_H, 12, (sc_rgba){44, 108, 196, 255});
-    sc_fill_rect(rgba, w, h, stride, fx + 22, fy + 12, 4, 24, (sc_rgba){255, 255, 255, 255});
-    sc_fill_rect(rgba, w, h, stride, fx + 12, fy + 22, 24, 4, (sc_rgba){255, 255, 255, 255});
+    if (fx > 0 && fy > 0) {
+        sc_fill_rrect(rgba, w, h, stride, fx, fy, SC_FAB_W, SC_FAB_H, 12, (sc_rgba){44, 108, 196, 255});
+        sc_fill_rect(rgba, w, h, stride, fx + 22, fy + 12, 4, 24, (sc_rgba){255, 255, 255, 255});
+        sc_fill_rect(rgba, w, h, stride, fx + 12, fy + 22, 24, 4, (sc_rgba){255, 255, 255, 255});
+    }
 }
 
 void sc_effect_draw_pointer(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int32_t px, int32_t py) {
-    /* 16x22 crisp arrow pointer: 'W' white outline, 'B' black interior. */
     static const char *const SHAPE[20] = {
         "W               ", "WW              ", "WBW             ", "WBBW            ", "WBBBW           ",
         "WBBBBW          ", "WBBBBBW         ", "WBBBBBBW        ", "WBBBBBBBW       ", "WBBBBBBBBW      ",
@@ -130,6 +242,40 @@ void sc_effect_draw_scrollbar(uint8_t *rgba, uint32_t w, uint32_t h, size_t stri
     sc_fill_rrect(rgba, w, h, stride, sx + 3, ty, SC_SCROLLBAR_W - 6, thumb_h, 4, (sc_rgba){138, 144, 158, 255});
 }
 
+void sc_effect_draw_carousel(uint8_t *rgba, uint32_t vw, uint32_t vh, size_t stride, const sc_font *font, int32_t doc_x,
+                             int32_t doc_y, int32_t box_x, int32_t box_y, int32_t box_w, int32_t box_h,
+                             uint32_t frame_idx) {
+    int32_t rx = box_x - doc_x;
+    int32_t ry = box_y - doc_y;
+    if (ry + box_h <= 0 || ry >= (int32_t)vh || rx + box_w <= 0 || rx >= (int32_t)vw) {
+        return;
+    }
+    sc_fill_rrect(rgba, vw, vh, stride, rx, ry, box_w, box_h, 8, (sc_rgba){236, 239, 245, 255});
+    static const sc_rgba CARDS[5] = {
+        {74, 130, 198, 255}, {198, 102, 84, 255}, {80, 162, 118, 255}, {160, 100, 188, 255}, {204, 148, 62, 255},
+    };
+    int32_t card_w = 136;
+    int32_t gap = 14;
+    int32_t pitch = card_w + gap;
+    int32_t shift = (int32_t)(frame_idx * 14U) % (pitch * 5);
+    for (int k = -1; k < 10; ++k) {
+        int32_t cx = rx + 12 + k * pitch - shift;
+        if (cx + card_w <= rx + 4 || cx >= rx + box_w - 4) {
+            continue;
+        }
+        int32_t clip_x0 = cx < rx + 6 ? rx + 6 : cx;
+        int32_t clip_x1 = cx + card_w > rx + box_w - 6 ? rx + box_w - 6 : cx + card_w;
+        int idx = ((k % 5) + 5) % 5;
+        sc_fill_rect(rgba, vw, vh, stride, clip_x0, ry + 14, clip_x1 - clip_x0, box_h - 28, CARDS[idx]);
+        if (cx >= rx + 10 && cx + 80 <= rx + box_w - 6) {
+            char label[24];
+            snprintf(label, sizeof label, "Slide %d", idx + 1);
+            sc_font_draw(font, rgba, vw, vh, stride, cx + 12, ry + box_h / 2 - 8, label, (sc_rgba){250, 250, 254, 255});
+        }
+    }
+    sc_stroke_rrect(rgba, vw, vh, stride, rx, ry, box_w, box_h, 8, (sc_rgba){176, 184, 198, 255});
+}
+
 void sc_effect_apply_flicker(uint8_t *rgba, uint32_t w, uint32_t h, size_t stride, int delta) {
     if (delta == 0) {
         return;
@@ -145,45 +291,64 @@ void sc_effect_apply_flicker(uint8_t *rgba, uint32_t w, uint32_t h, size_t strid
     }
 }
 
-void sc_effect_sample_blur_rgb24(const uint8_t *src_rgba, uint32_t sw, uint32_t sh, size_t src_stride, double sub_y,
-                                 uint32_t vw, uint32_t vh, uint8_t *dst_rgb24) {
-    /* 3x3 Gaussian kernel for sigma = 0.45 over linearly shifted sub-pixel rows. */
+void sc_effect_sample_blur_2d_rgb24(const uint8_t *src_rgba, uint32_t sw, uint32_t sh, size_t src_stride, double sub_x,
+                                    double sub_y, uint32_t vw, uint32_t vh, uint8_t *dst_rgb24) {
+    /* Separable 3-tap Gaussian (sigma = 0.45) over bilinear sub-pixel shifted image. */
     static const float K[3] = {0.072f, 0.856f, 0.072f};
+    float fx = (float)sub_x;
     float fy = (float)sub_y;
+    float ix = 1.0f - fx;
     float iy = 1.0f - fy;
-    for (uint32_t y = 0; y < vh; ++y) {
-        uint8_t *out_row = dst_rgb24 + (size_t)y * vw * 3U;
+    float *tmp = malloc((size_t)(vh + 2U) * vw * 3U * sizeof *tmp);
+    if (tmp == NULL) {
+        return;
+    }
+    for (uint32_t y = 0; y < vh + 2U; ++y) {
+        int sy0 = (int)y - 1;
+        if (sy0 < 0) {
+            sy0 = 0;
+        }
+        if (sy0 >= (int)sh - 1) {
+            sy0 = (int)sh - 2;
+        }
+        const uint8_t *r0 = src_rgba + (size_t)sy0 * src_stride;
+        const uint8_t *r1 = src_rgba + (size_t)(sy0 + 1) * src_stride;
+        float *trow = tmp + (size_t)y * vw * 3U;
         for (uint32_t x = 0; x < vw; ++x) {
             float acc[3] = {0.0f, 0.0f, 0.0f};
-            for (int ky = -1; ky <= 1; ++ky) {
-                int sy0 = (int)y + ky;
-                if (sy0 < 0) {
-                    sy0 = 0;
+            for (int kx = -1; kx <= 1; ++kx) {
+                int sx0 = (int)x + kx;
+                if (sx0 < 0) {
+                    sx0 = 0;
                 }
-                if (sy0 >= (int)sh - 1) {
-                    sy0 = (int)sh - 2;
+                if (sx0 >= (int)sw - 1) {
+                    sx0 = (int)sw - 2;
                 }
-                const uint8_t *r0 = src_rgba + (size_t)sy0 * src_stride;
-                const uint8_t *r1 = src_rgba + (size_t)(sy0 + 1) * src_stride;
-                for (int kx = -1; kx <= 1; ++kx) {
-                    int sx = (int)x + kx;
-                    if (sx < 0) {
-                        sx = 0;
-                    }
-                    if (sx >= (int)sw) {
-                        sx = (int)sw - 1;
-                    }
-                    float w = K[ky + 1] * K[kx + 1];
-                    const uint8_t *p0 = r0 + (size_t)sx * 4U;
-                    const uint8_t *p1 = r1 + (size_t)sx * 4U;
-                    acc[0] += w * ((float)p0[0] * iy + (float)p1[0] * fy);
-                    acc[1] += w * ((float)p0[1] * iy + (float)p1[1] * fy);
-                    acc[2] += w * ((float)p0[2] * iy + (float)p1[2] * fy);
+                float w = K[kx + 1];
+                const uint8_t *p00 = r0 + (size_t)sx0 * 4U;
+                const uint8_t *p10 = r0 + (size_t)(sx0 + 1) * 4U;
+                const uint8_t *p01 = r1 + (size_t)sx0 * 4U;
+                const uint8_t *p11 = r1 + (size_t)(sx0 + 1) * 4U;
+                for (int c = 0; c < 3; ++c) {
+                    float top = (float)p00[c] * ix + (float)p10[c] * fx;
+                    float bot = (float)p01[c] * ix + (float)p11[c] * fx;
+                    acc[c] += w * (top * iy + bot * fy);
                 }
             }
-            out_row[x * 3U + 0U] = clamp_u8((int)(acc[0] + 0.5f));
-            out_row[x * 3U + 1U] = clamp_u8((int)(acc[1] + 0.5f));
-            out_row[x * 3U + 2U] = clamp_u8((int)(acc[2] + 0.5f));
+            trow[x * 3U + 0U] = acc[0];
+            trow[x * 3U + 1U] = acc[1];
+            trow[x * 3U + 2U] = acc[2];
         }
     }
+    for (uint32_t y = 0; y < vh; ++y) {
+        const float *t0 = tmp + (size_t)y * vw * 3U;
+        const float *t1 = tmp + (size_t)(y + 1U) * vw * 3U;
+        const float *t2 = tmp + (size_t)(y + 2U) * vw * 3U;
+        uint8_t *out_row = dst_rgb24 + (size_t)y * vw * 3U;
+        for (uint32_t i = 0; i < vw * 3U; ++i) {
+            float v = K[0] * t0[i] + K[1] * t1[i] + K[2] * t2[i];
+            out_row[i] = clamp_u8((int)(v + 0.5f));
+        }
+    }
+    free(tmp);
 }

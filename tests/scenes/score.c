@@ -41,12 +41,37 @@ typedef struct step_tracker {
     uint32_t followed;
     uint32_t lost;
     uint32_t false_joins;
+    sc_first_wrong first_wrong;
 } step_tracker;
 
 static double now_ms(void) {
     struct timespec ts = {0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static bool is_2d_doc(const sc_spec *sp) {
+    return sp->doc_kind == SC_DOC_MAP || sp->doc_kind == SC_DOC_CALENDAR_GRID;
+}
+
+static bool is_horizontal_doc(const sc_spec *sp) {
+    return sp->path_kind == SC_PATH_SIDEWAYS || (!is_2d_doc(sp) && sp->doc_w > sp->view_w && sp->doc_h == sp->view_h);
+}
+
+static const char *event_name(rot_page_event ev) {
+    switch (ev) {
+    case ROT_PAGE_SAME:
+        return "same";
+    case ROT_PAGE_FOLLOWED:
+        return "followed";
+    case ROT_PAGE_LOST:
+        return "lost";
+    case ROT_PAGE_BROKEN:
+        return "broken";
+    case ROT_PAGE_JOINED:
+        return "joined";
+    }
+    return "unknown";
 }
 
 double sc_peak_rss_mb(void) {
@@ -69,6 +94,54 @@ double sc_peak_rss_mb(void) {
     return 0.0;
 }
 
+/* Computes percentage of frame idx overlapping any earlier frame on the same document. */
+static double compute_prev_overlap_pct(const sc_scene *sc, size_t idx) {
+    if (idx == 0U) {
+        return 0.0;
+    }
+    const sc_spec *sp = sc_scene_spec(sc);
+    sc_step_truth cur = sc_scene_step(sc, idx);
+    uint32_t step = (sp->view_w > 640U || sp->view_h > 640U) ? 8U : 4U;
+    uint64_t hit = 0;
+    uint64_t tot = 0;
+    size_t start = idx > 128U ? idx - 128U : 0U;
+    for (uint32_t py = 0; py < sp->view_h; py += step) {
+        double gy = cur.y + (double)py;
+        for (uint32_t px = 0; px < sp->view_w; px += step) {
+            double gx = cur.x + (double)px;
+            tot += 1U;
+            for (size_t j = idx; j-- > start;) {
+                sc_step_truth prev = sc_scene_step(sc, j);
+                if (prev.doc_index == cur.doc_index && gx >= prev.x && gx < prev.x + (double)sp->view_w &&
+                    gy >= prev.y && gy < prev.y + (double)sp->view_h) {
+                    hit += 1U;
+                    break;
+                }
+            }
+        }
+    }
+    return tot > 0U ? (double)hit * 100.0 / (double)tot : 0.0;
+}
+
+static void note_first_wrong(step_tracker *tr, const sc_scene *sc, size_t idx, double exp_x, double exp_y,
+                             rot_page_step step, const char *why) {
+    if (tr->first_wrong.valid) {
+        return;
+    }
+    tr->first_wrong = (sc_first_wrong){
+        .valid = true,
+        .frame = (uint32_t)idx,
+        .expected_x = exp_x,
+        .expected_y = exp_y,
+        .reported_x = step.x,
+        .reported_y = step.y,
+        .reported_part = step.part,
+        .event = step.event,
+        .overlap_prev_pct = compute_prev_overlap_pct(sc, idx),
+        .why = why,
+    };
+}
+
 static part_track *find_track(step_tracker *tr, uint32_t part_id) {
     for (size_t i = 0; i < tr->count; ++i) {
         if (tr->parts[i].active && tr->parts[i].part_id == part_id) {
@@ -76,6 +149,16 @@ static part_track *find_track(step_tracker *tr, uint32_t part_id) {
         }
     }
     return NULL;
+}
+
+static bool has_group_track(const step_tracker *tr, uint32_t doc_idx, uint32_t group) {
+    for (size_t i = 0; i < tr->count; ++i) {
+        if (tr->parts[i].active && !tr->parts[i].absorbed && tr->parts[i].doc_index == doc_idx &&
+            tr->parts[i].truth_group == group) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static part_track *open_track(step_tracker *tr, uint32_t part_id, sc_step_truth st, rot_page_step step, size_t frame) {
@@ -100,11 +183,68 @@ static part_track *open_track(step_tracker *tr, uint32_t part_id, sc_step_truth 
     return pt;
 }
 
-static void record_step(step_tracker *tr, const sc_spec *sp, size_t idx, sc_step_truth st, rot_page_step step) {
+static void update_prev_state(step_tracker *tr, sc_step_truth st, uint32_t part_id) {
+    tr->has_prev = true;
+    tr->prev_part = part_id;
+    tr->prev_tx = st.x;
+    tr->prev_ty = st.y;
+    tr->prev_group = st.truth_group;
+    tr->prev_doc = st.doc_index;
+}
+
+static void record_placed_step(step_tracker *tr, const sc_scene *sc, size_t idx, sc_step_truth st, rot_page_step step) {
+    const sc_spec *sp = sc_scene_spec(sc);
     double fj_thresh = sp->req.require_exact_pixels ? 4.0 : 12.0;
+    if (step.event == ROT_PAGE_JOINED && tr->has_prev && tr->prev_part != step.part) {
+        part_track *old = find_track(tr, tr->prev_part);
+        if (old != NULL) {
+            old->absorbed = true;
+            if (old->truth_group != st.truth_group || old->doc_index != st.doc_index) {
+                tr->false_joins += 1U;
+                note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
+            }
+        }
+    }
+    part_track *pt = find_track(tr, step.part);
+    if (pt == NULL) {
+        open_track(tr, step.part, st, step, idx);
+    } else {
+        double exp_x = st.x - pt->origin_x;
+        double exp_y = st.y - pt->origin_y;
+        if (st.truth_group != pt->truth_group || st.doc_index != pt->doc_index) {
+            tr->false_joins += 1U;
+            note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
+        }
+        double err = hypot((double)step.x - exp_x, (double)step.y - exp_y);
+        if (err > tr->max_err) {
+            tr->max_err = err;
+        }
+        tr->sum_err += err;
+        tr->followed += 1U;
+        if (err >= fj_thresh) {
+            tr->false_joins += 1U;
+            note_first_wrong(tr, sc, idx, exp_x, exp_y, step, "false-join");
+        } else if (err > sp->req.max_place_err_px + 1e-9) {
+            note_first_wrong(tr, sc, idx, exp_x, exp_y, step, "place-err");
+        }
+        pt->last_frame = idx;
+    }
+    update_prev_state(tr, st, step.part);
+}
+
+static void record_step(step_tracker *tr, const sc_scene *sc, size_t idx, sc_step_truth st, rot_page_step step) {
+    const sc_spec *sp = sc_scene_spec(sc);
+    double fj_thresh = sp->req.require_exact_pixels ? 4.0 : 12.0;
+    part_track *prev_pt = tr->has_prev ? find_track(tr, tr->prev_part) : NULL;
+    double rel_x = prev_pt != NULL ? (st.x - prev_pt->origin_x) : st.x;
+    double rel_y = prev_pt != NULL ? (st.y - prev_pt->origin_y) : st.y;
+
     switch (step.event) {
     case ROT_PAGE_LOST:
         tr->lost += 1U;
+        if (tr->lost > sp->req.max_lost_frames) {
+            note_first_wrong(tr, sc, idx, rel_x, rel_y, step, "lost");
+        }
         return;
     case ROT_PAGE_SAME:
         if (!tr->has_prev) {
@@ -112,6 +252,7 @@ static void record_step(step_tracker *tr, const sc_spec *sp, size_t idx, sc_step
         } else if (!st.blank_view) {
             if (st.truth_group != tr->prev_group || st.doc_index != tr->prev_doc) {
                 tr->false_joins += 1U;
+                note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
             }
             double err = hypot(st.x - tr->prev_tx, st.y - tr->prev_ty);
             if (err > tr->max_err) {
@@ -121,74 +262,35 @@ static void record_step(step_tracker *tr, const sc_spec *sp, size_t idx, sc_step
             tr->followed += 1U;
             if (err >= fj_thresh) {
                 tr->false_joins += 1U;
+                note_first_wrong(tr, sc, idx, rel_x, rel_y, step, "false-join");
+            } else if (err > sp->req.max_place_err_px + 1e-9) {
+                note_first_wrong(tr, sc, idx, rel_x, rel_y, step, "place-err");
             }
         }
-        tr->has_prev = true;
-        tr->prev_part = step.part;
-        tr->prev_tx = st.x;
-        tr->prev_ty = st.y;
-        tr->prev_group = st.truth_group;
-        tr->prev_doc = st.doc_index;
+        update_prev_state(tr, st, step.part);
         return;
     case ROT_PAGE_BROKEN:
+        if (sp->req.expected_breaks == 0U && has_group_track(tr, st.doc_index, st.truth_group)) {
+            note_first_wrong(tr, sc, idx, rel_x, rel_y, step, "unexpected-break");
+        }
         open_track(tr, step.part, st, step, idx);
-        tr->has_prev = true;
-        tr->prev_part = step.part;
-        tr->prev_tx = st.x;
-        tr->prev_ty = st.y;
-        tr->prev_group = st.truth_group;
-        tr->prev_doc = st.doc_index;
+        update_prev_state(tr, st, step.part);
         return;
     case ROT_PAGE_FOLLOWED:
-    case ROT_PAGE_JOINED: {
-        if (step.event == ROT_PAGE_JOINED && tr->has_prev && tr->prev_part != step.part) {
-            part_track *old = find_track(tr, tr->prev_part);
-            if (old != NULL) {
-                old->absorbed = true;
-                if (old->truth_group != st.truth_group || old->doc_index != st.doc_index) {
-                    tr->false_joins += 1U;
-                }
-            }
-        }
-        part_track *pt = find_track(tr, step.part);
-        if (pt == NULL) {
-            open_track(tr, step.part, st, step, idx);
-        } else {
-            if (st.truth_group != pt->truth_group || st.doc_index != pt->doc_index) {
-                tr->false_joins += 1U;
-            }
-            double ex = ((double)step.x + pt->origin_x) - st.x;
-            double ey = ((double)step.y + pt->origin_y) - st.y;
-            double err = hypot(ex, ey);
-            if (err > tr->max_err) {
-                tr->max_err = err;
-            }
-            tr->sum_err += err;
-            tr->followed += 1U;
-            if (err >= fj_thresh) {
-                tr->false_joins += 1U;
-            }
-            pt->last_frame = idx;
-        }
-        tr->has_prev = true;
-        tr->prev_part = step.part;
-        tr->prev_tx = st.x;
-        tr->prev_ty = st.y;
-        tr->prev_group = st.truth_group;
-        tr->prev_doc = st.doc_index;
+    case ROT_PAGE_JOINED:
+        record_placed_step(tr, sc, idx, st, step);
         return;
-    }
     }
 }
 
 typedef struct shown_info {
     uint64_t shown_pixels;
-    uint8_t *mask_2d; /* non-NULL only for 2D map scenes (1 bit per pixel) */
+    uint8_t *mask_2d; /* non-NULL only for 2D scenes (1 bit per pixel) */
     uint32_t mask_w;
     uint32_t mask_h;
 } shown_info;
 
-static bool build_shown_map(const sc_scene *sc, shown_info *out) {
+static bool build_shown_2d(const sc_scene *sc, shown_info *out) {
     const sc_spec *sp = sc_scene_spec(sc);
     size_t n = sc_scene_frame_count(sc);
     size_t bits = (size_t)sp->doc_w * sp->doc_h;
@@ -226,82 +328,66 @@ static bool build_shown_map(const sc_scene *sc, shown_info *out) {
     return true;
 }
 
-static uint64_t shown_vertical_doc_rows(const sc_scene *sc, uint32_t doc_idx) {
-    const sc_spec *sp = sc_scene_spec(sc);
-    size_t n = sc_scene_frame_count(sc);
-    int32_t seg0_a = 0x7FFFFFFF;
-    int32_t seg0_b = -1;
-    int32_t seg1_a = 0x7FFFFFFF;
-    int32_t seg1_b = -1;
-    for (size_t i = 0; i < n; ++i) {
-        sc_step_truth st = sc_scene_step(sc, i);
-        if (st.doc_index != doc_idx) {
-            continue;
-        }
-        int32_t y0 = (int32_t)floor(st.y + 0.5);
-        int32_t y1 = y0 + (int32_t)sp->view_h;
-        if (st.truth_group == 0U) {
-            if (y0 < seg0_a) {
-                seg0_a = y0;
-            }
-            if (y1 > seg0_b) {
-                seg0_b = y1;
+typedef struct span_1d {
+    int32_t lo;
+    int32_t hi;
+} span_1d;
+
+static int cmp_span(const void *a, const void *b) {
+    const span_1d *sa = a;
+    const span_1d *sb = b;
+    return (sa->lo > sb->lo) - (sa->lo < sb->lo);
+}
+
+static uint64_t union_1d_spans(span_1d *spans, size_t count) {
+    if (count == 0U) {
+        return 0U;
+    }
+    qsort(spans, count, sizeof *spans, cmp_span);
+    uint64_t total = 0;
+    int32_t cur_lo = spans[0].lo;
+    int32_t cur_hi = spans[0].hi;
+    for (size_t i = 1U; i < count; ++i) {
+        if (spans[i].lo <= cur_hi) {
+            if (spans[i].hi > cur_hi) {
+                cur_hi = spans[i].hi;
             }
         } else {
-            if (y0 < seg1_a) {
-                seg1_a = y0;
-            }
-            if (y1 > seg1_b) {
-                seg1_b = y1;
-            }
+            total += (uint64_t)(cur_hi - cur_lo);
+            cur_lo = spans[i].lo;
+            cur_hi = spans[i].hi;
         }
     }
-    if (seg0_b > seg0_a && seg1_b > seg1_a) {
-        if (seg1_a <= seg0_b && seg0_a <= seg1_b) {
-            int32_t lo = seg0_a < seg1_a ? seg0_a : seg1_a;
-            int32_t hi = seg0_b > seg1_b ? seg0_b : seg1_b;
-            return (uint64_t)(hi - lo);
-        }
-        return (uint64_t)(seg0_b - seg0_a) + (uint64_t)(seg1_b - seg1_a);
-    }
-    if (seg0_b > seg0_a) {
-        return (uint64_t)(seg0_b - seg0_a);
-    }
-    return seg1_b > seg1_a ? (uint64_t)(seg1_b - seg1_a) : 0U;
+    return total + (uint64_t)(cur_hi - cur_lo);
 }
 
 static bool build_shown_info(const sc_scene *sc, shown_info *out) {
     *out = (shown_info){0};
     const sc_spec *sp = sc_scene_spec(sc);
-    if (sp->doc_kind == SC_DOC_MAP) {
-        return build_shown_map(sc, out);
+    if (is_2d_doc(sp)) {
+        return build_shown_2d(sc, out);
     }
     size_t n = sc_scene_frame_count(sc);
-    for (uint32_t d = 0; d < 2U; ++d) {
-        if (sp->path_kind == SC_PATH_SIDEWAYS) {
-            int32_t min_x = 0x7FFFFFFF;
-            int32_t max_x = -1;
-            for (size_t i = 0; i < n; ++i) {
-                sc_step_truth st = sc_scene_step(sc, i);
-                if (st.doc_index != d) {
-                    continue;
-                }
-                int32_t x0 = (int32_t)floor(st.x + 0.5);
-                int32_t x1 = x0 + (int32_t)sp->view_w;
-                if (x0 < min_x) {
-                    min_x = x0;
-                }
-                if (x1 > max_x) {
-                    max_x = x1;
-                }
-            }
-            if (max_x > min_x) {
-                out->shown_pixels += (uint64_t)(max_x - min_x) * sp->view_h;
-            }
-        } else {
-            out->shown_pixels += shown_vertical_doc_rows(sc, d) * sp->view_w;
-        }
+    span_1d *spans = malloc(n * sizeof *spans);
+    if (spans == NULL) {
+        return false;
     }
+    bool horiz = is_horizontal_doc(sp);
+    for (uint32_t d = 0; d < 2U; ++d) {
+        size_t scount = 0;
+        for (size_t i = 0; i < n; ++i) {
+            sc_step_truth st = sc_scene_step(sc, i);
+            if (st.doc_index != d) {
+                continue;
+            }
+            int32_t p0 = horiz ? (int32_t)floor(st.x + 0.5) : (int32_t)floor(st.y + 0.5);
+            int32_t len = (int32_t)(horiz ? sp->view_w : sp->view_h);
+            spans[scount++] = (span_1d){.lo = p0, .hi = p0 + len};
+        }
+        uint64_t extent = union_1d_spans(spans, scount);
+        out->shown_pixels += extent * (horiz ? sp->view_h : sp->view_w);
+    }
+    free(spans);
     return true;
 }
 
@@ -344,9 +430,54 @@ static void resolve_part_aligns(const step_tracker *tr, size_t part_count, sc_pa
     }
 }
 
+static void compare_band_rows(const sc_scene *sc, uint32_t doc_idx, int32_t tx0, int32_t ty0, uint32_t pw, uint32_t bh,
+                              const uint8_t *got_buf, size_t got_stride, const uint8_t *truth_buf, size_t t_stride,
+                              const shown_info *shown, uint8_t tol, bool exact_req, sc_result *res) {
+    for (uint32_t r = 0; r < bh; ++r) {
+        const uint8_t *grow = got_buf + (size_t)r * got_stride;
+        const uint8_t *trow = truth_buf + (size_t)r * t_stride;
+        uint64_t row_diff_px = 0;
+        uint64_t row_err_sum = 0;
+        uint64_t row_seen = 0;
+        for (uint32_t c = 0; c < pw; ++c) {
+            const uint8_t *gp = grow + (size_t)c * 4U;
+            const uint8_t *tp = trow + (size_t)c * 4U;
+            int32_t gx = tx0 + (int32_t)c;
+            int32_t gy = ty0 + (int32_t)r;
+            if (gp[3] != 0U) {
+                res->seen_pixels += 1U;
+                res->total_pixels += 1U;
+                row_seen += 1U;
+                int m = 0;
+                for (int ch = 0; ch < 3; ++ch) {
+                    int d = (int)gp[ch] - (int)tp[ch];
+                    if (d < 0) {
+                        d = -d;
+                    }
+                    if (d > m) {
+                        m = d;
+                    }
+                }
+                row_err_sum += (uint64_t)m;
+                if (!mask_is_shown(shown, gx, gy) || !sc_scene_pixel_matches(sc, doc_idx, gx, gy, gp, tp, tol)) {
+                    res->diff_pixels += 1U;
+                    row_diff_px += 1U;
+                }
+            }
+        }
+        res->total_rows += 1U;
+        bool row_bad =
+            exact_req ? (row_diff_px > 0U) : (row_seen > 0U && row_err_sum > row_seen * (uint64_t)(tol / 2U));
+        if (row_bad) {
+            res->diff_rows += 1U;
+        }
+    }
+}
+
 static bool verify_pixels(const sc_scene *sc, const rot_row_source *src, const rot_page_part *parts, size_t part_count,
                           const sc_part_align *aligns, const shown_info *shown, sc_result *res) {
     uint8_t tol = sc_scene_spec(sc)->req.pixel_tol;
+    bool exact_req = sc_scene_spec(sc)->req.require_exact_pixels;
     size_t got_stride = (size_t)src->width * 4U;
     uint8_t *got_buf = calloc((size_t)VERIFY_BAND_ROWS, got_stride);
     uint8_t *truth_buf = calloc((size_t)VERIFY_BAND_ROWS, got_stride);
@@ -369,11 +500,9 @@ static bool verify_pixels(const sc_scene *sc, const rot_row_source *src, const r
             free(truth_buf);
             return false;
         }
-        uint32_t doc_idx = aligns[k].doc_index;
         int32_t tx0 = b.x0 + aligns[k].origin_x;
         int32_t ty0 = b.y0 + aligns[k].origin_y;
         size_t t_stride = (size_t)pw * 4U;
-
         for (uint32_t ry = 0; ry < ph; ry += VERIFY_BAND_ROWS) {
             uint32_t bh = (ry + VERIFY_BAND_ROWS <= ph) ? VERIFY_BAND_ROWS : (ph - ry);
             if (src->read(src->context, parts[k].y_start + ry, bh, got_buf, got_stride) != ROT_OK) {
@@ -382,48 +511,9 @@ static bool verify_pixels(const sc_scene *sc, const rot_row_source *src, const r
                 free(truth_buf);
                 return false;
             }
-            sc_scene_truth_band(sc, doc_idx, tx0, ty0 + (int32_t)ry, pw, bh, truth_buf, t_stride);
-            bool exact_req = sc_scene_spec(sc)->req.require_exact_pixels;
-            for (uint32_t r = 0; r < bh; ++r) {
-                const uint8_t *grow = got_buf + (size_t)r * got_stride;
-                const uint8_t *trow = truth_buf + (size_t)r * t_stride;
-                uint64_t row_diff_px = 0;
-                uint64_t row_err_sum = 0;
-                uint64_t row_seen = 0;
-                for (uint32_t c = 0; c < pw; ++c) {
-                    const uint8_t *gp = grow + (size_t)c * 4U;
-                    const uint8_t *tp = trow + (size_t)c * 4U;
-                    int32_t gx = tx0 + (int32_t)c;
-                    int32_t gy = ty0 + (int32_t)(ry + r);
-                    if (gp[3] != 0U) {
-                        res->seen_pixels += 1U;
-                        res->total_pixels += 1U;
-                        row_seen += 1U;
-                        int m = 0;
-                        for (int ch = 0; ch < 3; ++ch) {
-                            int d = (int)gp[ch] - (int)tp[ch];
-                            if (d < 0) {
-                                d = -d;
-                            }
-                            if (d > m) {
-                                m = d;
-                            }
-                        }
-                        row_err_sum += (uint64_t)m;
-                        if (!mask_is_shown(shown, gx, gy) ||
-                            !sc_scene_pixel_matches(sc, doc_idx, gx, gy, gp, tp, tol)) {
-                            res->diff_pixels += 1U;
-                            row_diff_px += 1U;
-                        }
-                    }
-                }
-                res->total_rows += 1U;
-                bool row_bad =
-                    exact_req ? (row_diff_px > 0U) : (row_seen > 0U && row_err_sum > row_seen * (uint64_t)(tol / 2U));
-                if (row_bad) {
-                    res->diff_rows += 1U;
-                }
-            }
+            sc_scene_truth_band(sc, aligns[k].doc_index, tx0, ty0 + (int32_t)ry, pw, bh, truth_buf, t_stride);
+            compare_band_rows(sc, aligns[k].doc_index, tx0, ty0 + (int32_t)ry, pw, bh, got_buf, got_stride, truth_buf,
+                              t_stride, shown, tol, exact_req, res);
         }
     }
     free(got_buf);
@@ -526,10 +616,12 @@ static bool feed_frames(sc_scene *sc, const sc_spec *sp, const sc_page_ops *ops,
             res->worst_ms = dt;
         }
         if (st != ROT_OK) {
+            sc_step_truth cur = sc_scene_step(sc, i);
+            note_first_wrong(tracker, sc, i, cur.x, cur.y, step, "add-err");
             snprintf(res->reason, sizeof res->reason, "rot_page_add failed at frame %zu (%s)", i, rot_status_name(st));
             return false;
         }
-        record_step(tracker, sp, i, sc_scene_step(sc, i), step);
+        record_step(tracker, sc, i, sc_scene_step(sc, i), step);
     }
     res->avg_ms = nframes > 0U ? sum_add_ms / (double)nframes : 0.0;
     return true;
@@ -537,6 +629,7 @@ static bool feed_frames(sc_scene *sc, const sc_spec *sp, const sc_page_ops *ops,
 
 static void finish_and_score(const sc_scene *sc, const sc_spec *spec, const sc_page_ops *ops, rot_page *page,
                              const step_tracker *tracker, const sc_run_opts *opts, sc_result *res) {
+    res->first_wrong = tracker->first_wrong;
     rot_row_source src = {0};
     rot_status fst = ops->finish(page, true, 1.0, &src);
     if (fst != ROT_OK) {
@@ -550,10 +643,11 @@ static void finish_and_score(const sc_scene *sc, const sc_spec *spec, const sc_p
     res->max_place_err_px = tracker->max_err;
     res->mean_place_err_px = tracker->followed > 0U ? tracker->sum_err / (double)tracker->followed : 0.0;
     res->false_joins = tracker->false_joins;
-    if (res->parts < spec->req.expected_parts && res->false_joins == 0U) {
+    res->lost_frames = tracker->lost;
+    if (res->parts < spec->req.expected_parts && res->false_joins == 0U &&
+        res->lost_frames <= spec->req.max_lost_frames) {
         res->false_joins = spec->req.expected_parts - res->parts;
     }
-    res->lost_frames = tracker->lost;
 
     sc_part_align aligns[MAX_TRACKED_PARTS];
     size_t cap_parts = part_count < MAX_TRACKED_PARTS ? part_count : MAX_TRACKED_PARTS;
@@ -573,26 +667,15 @@ static void finish_and_score(const sc_scene *sc, const sc_spec *spec, const sc_p
     free(shown.mask_2d);
 }
 
-sc_result sc_run_scene(const sc_spec *spec, const sc_run_opts *opts) {
+sc_result sc_run_scene_open(sc_scene *sc, const sc_run_opts *opts) {
+    const sc_spec *spec = sc_scene_spec(sc);
     sc_result res = {.spec = spec};
-    if (spec == NULL) {
-        snprintf(res.reason, sizeof res.reason, "null scene spec");
-        return res;
-    }
     if (spec->req.uses_ffmpeg && !sc_ffmpeg_available()) {
         res.skipped = true;
         snprintf(res.reason, sizeof res.reason, "ffmpeg not found in PATH");
         return res;
     }
     const sc_page_ops *ops = (opts != NULL && opts->ops != NULL) ? opts->ops : &DEFAULT_OPS;
-    sc_scene *sc = NULL;
-    double t_open = now_ms();
-    if (!sc_scene_open(spec, &sc)) {
-        snprintf(res.reason, sizeof res.reason, "failed to open scene");
-        return res;
-    }
-    res.gen_ms += now_ms() - t_open;
-
     size_t nframes = sc_scene_frame_count(sc);
     res.frames = (uint32_t)nframes;
     size_t stride = (size_t)spec->view_w * 4U;
@@ -613,6 +696,7 @@ sc_result sc_run_scene(const sc_spec *spec, const sc_run_opts *opts) {
 
     step_tracker tracker = {0};
     if (!feed_frames(sc, spec, ops, page, vpipe, frame_buf, stride, &tracker, &res)) {
+        res.first_wrong = tracker.first_wrong;
         goto cleanup;
     }
     free(frame_buf);
@@ -635,10 +719,34 @@ cleanup:
     if (page != NULL) {
         ops->close(page);
     }
-    sc_scene_close(sc);
     if (res.peak_rss_mb == 0.0) {
         res.peak_rss_mb = sc_peak_rss_mb();
     }
+    return res;
+}
+
+sc_result sc_run_scene(const sc_spec *spec, const sc_run_opts *opts) {
+    sc_result res = {.spec = spec};
+    if (spec == NULL) {
+        snprintf(res.reason, sizeof res.reason, "null scene spec");
+        return res;
+    }
+    if (spec->req.uses_ffmpeg && !sc_ffmpeg_available()) {
+        res.skipped = true;
+        snprintf(res.reason, sizeof res.reason, "ffmpeg not found in PATH");
+        return res;
+    }
+    sc_scene *sc = NULL;
+    double t_open = now_ms();
+    if (!sc_scene_open(spec, &sc)) {
+        snprintf(res.reason, sizeof res.reason, "failed to open scene");
+        return res;
+    }
+    double open_ms = now_ms() - t_open;
+    res = sc_run_scene_open(sc, opts);
+    res.gen_ms += open_ms;
+    res.spec = spec;
+    sc_scene_close(sc);
     return res;
 }
 
@@ -687,21 +795,30 @@ bool sc_bench_generator(const sc_spec *spec, size_t *out_frames, double *out_gen
 void sc_format_result_line(const sc_result *res, char *buf, size_t cap) {
     const char *tag = res->skipped ? "SKIP" : (res->passed ? "PASS" : "FAIL");
     if (res->skipped) {
-        snprintf(buf, cap, "%-4s %-22s %s", tag, res->spec->name, res->reason);
+        snprintf(buf, cap, "%-4s %-24s %s", tag, res->spec->name, res->reason);
         return;
     }
     double seen_pct = res->shown_pixels > 0U ? (double)res->seen_pixels * 100.0 / (double)res->shown_pixels : 0.0;
-    snprintf(buf, cap,
-             "%-4s %-22s p=%u/%u b=%u/%u err=%.2fpx diff=%llur/%llupx seen=%.1f%% fj=%u lost=%u %.2f/%.2fms %.1fMB%s%s",
-             tag, res->spec->name, res->parts, res->spec->req.expected_parts, res->breaks,
-             res->spec->req.expected_breaks, res->max_place_err_px, (unsigned long long)res->diff_rows,
-             (unsigned long long)res->diff_pixels, seen_pct, res->false_joins, res->lost_frames, res->avg_ms,
-             res->worst_ms, res->peak_rss_mb, res->reason[0] != '\0' ? " [" : "", res->reason);
-    if (res->reason[0] != '\0') {
-        size_t len = strlen(buf);
-        if (len + 2U < cap) {
-            buf[len] = ']';
-            buf[len + 1U] = '\0';
+    int n = snprintf(
+        buf, cap,
+        "%-4s %-24s p=%u/%u b=%u/%u err=%.2fpx diff=%llur/%llupx seen=%.1f%% fj=%u lost=%u %.2f/%.2fms %.1fMB", tag,
+        res->spec->name, res->parts, res->spec->req.expected_parts, res->breaks, res->spec->req.expected_breaks,
+        res->max_place_err_px, (unsigned long long)res->diff_rows, (unsigned long long)res->diff_pixels, seen_pct,
+        res->false_joins, res->lost_frames, res->avg_ms, res->worst_ms, res->peak_rss_mb);
+    if (n < 0 || (size_t)n >= cap) {
+        return;
+    }
+    size_t pos = (size_t)n;
+    if (res->reason[0] != '\0' && pos + 4U < cap) {
+        int m = snprintf(buf + pos, cap - pos, " [%s]", res->reason);
+        if (m > 0) {
+            pos += (size_t)m;
         }
+    }
+    if (!res->passed && res->first_wrong.valid && pos + 8U < cap) {
+        const sc_first_wrong *fw = &res->first_wrong;
+        snprintf(buf + pos, cap - pos, " f#%u exp=(%.1f,%.1f) got=p%u(%d,%d) ev=%s ov=%.1f%%", fw->frame,
+                 fw->expected_x, fw->expected_y, fw->reported_part, fw->reported_x, fw->reported_y,
+                 event_name(fw->event), fw->overlap_prev_pct);
     }
 }

@@ -30,6 +30,19 @@ typedef struct sc_run_opts {
     bool ignore_rss_limit; /* for sanitizer runs whose own shadow/quarantine exceeds 100 MB */
 } sc_run_opts;
 
+typedef struct sc_first_wrong {
+    bool valid;
+    uint32_t frame;
+    double expected_x;
+    double expected_y;
+    int32_t reported_x;
+    int32_t reported_y;
+    uint32_t reported_part;
+    rot_page_event event;
+    double overlap_prev_pct;
+    const char *why;
+} sc_first_wrong;
+
 typedef struct sc_result {
     const sc_spec *spec;
     bool passed;
@@ -51,6 +64,7 @@ typedef struct sc_result {
     double worst_ms;
     double gen_ms;
     double peak_rss_mb;
+    sc_first_wrong first_wrong;
     char reason[160];
 } sc_result;
 
@@ -60,8 +74,9 @@ typedef struct sc_part_align {
     int32_t origin_y;
 } sc_part_align;
 
-/* Runs and scores one scene against opts->ops (or linked rot_page_*). */
+/* Runs and scores one scene spec or an already-opened scene against opts->ops (or linked rot_page_*). */
 sc_result sc_run_scene(const sc_spec *spec, const sc_run_opts *opts);
+sc_result sc_run_scene_open(sc_scene *sc, const sc_run_opts *opts);
 
 /* Benchmarks generator cost for one scene without running the page engine. */
 bool sc_bench_generator(const sc_spec *spec, size_t *out_frames, double *out_gen_ms, bool *out_skipped);

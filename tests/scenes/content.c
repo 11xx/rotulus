@@ -422,6 +422,30 @@ static bool build_chat(sc_doc *doc, sc_rng *rng) {
     return true;
 }
 
+static bool build_ambig_chat(sc_doc *doc, sc_rng *rng) {
+    int32_t y = 16;
+    if (!add_chat_block(doc, rng, &y, 2U)) {
+        return false;
+    }
+    /* Three identical 7-message (770 px > 560 px view) blocks separated by unique sections. */
+    uint64_t repeat_seed = sc_rng_next(rng);
+    for (int copy = 0; copy < 3; ++copy) {
+        sc_rng rr = {.state = repeat_seed};
+        if (!add_chat_block(doc, &rr, &y, 7U)) {
+            return false;
+        }
+        if (copy < 2 && !add_chat_block(doc, rng, &y, 4U)) {
+            return false;
+        }
+    }
+    while (y + 110 < (int32_t)doc->cfg.height) {
+        if (!add_chat_block(doc, rng, &y, 1U)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool sc_doc_open(const sc_doc_config *cfg, sc_doc **out) {
     if (cfg == NULL || out == NULL || cfg->width == 0 || cfg->height == 0) {
         return false;
@@ -456,6 +480,8 @@ bool sc_doc_open(const sc_doc_config *cfg, sc_doc **out) {
         break;
     case SC_DOC_TABLE:
     case SC_DOC_MILLION:
+    case SC_DOC_IDENTICAL_TABLE:
+    case SC_DOC_CALENDAR_GRID:
         ok = true;
         break;
     case SC_DOC_MAP:
@@ -464,6 +490,9 @@ bool sc_doc_open(const sc_doc_config *cfg, sc_doc **out) {
         break;
     case SC_DOC_CHAT:
         ok = build_chat(doc, &rng);
+        break;
+    case SC_DOC_AMBIG_CHAT:
+        ok = build_ambig_chat(doc, &rng);
         break;
     case SC_DOC_CODE:
         ok = build_code(doc, &rng);
@@ -544,13 +573,22 @@ static void draw_picture(const sc_doc *doc, const doc_elem *e, int32_t ox, int32
     sc_fill_rrect(rgba, w, h, stride, rx, ry, e->w, e->h, 8, base);
     sc_rng pr = {.state = e->pic_seed};
     for (int k = 0; k < 4; ++k) {
-        int32_t cx = rx + 24 + (int32_t)sc_rng_u32(&pr, (uint32_t)(e->w > 48 ? e->w - 48 : 8));
-        int32_t cy = ry + 16 + (int32_t)sc_rng_u32(&pr, (uint32_t)(e->h > 32 ? e->h - 32 : 8));
-        float rad = (float)(12 + (int32_t)sc_rng_u32(&pr, 24U));
+        int32_t max_r = (e->h / 4 < 22) ? (e->h / 4) : 22;
+        if (max_r < 4) {
+            max_r = 4;
+        }
+        int32_t rad_i = 4 + (int32_t)sc_rng_u32(&pr, (uint32_t)max_r);
+        int32_t pad_x = rad_i + 4;
+        int32_t pad_y = rad_i + 4;
+        int32_t span_x = e->w > pad_x * 2 ? e->w - pad_x * 2 : 1;
+        int32_t span_y = e->h > pad_y * 2 ? e->h - pad_y * 2 : 1;
+        int32_t cx = rx + pad_x + (int32_t)sc_rng_u32(&pr, (uint32_t)span_x);
+        int32_t cy = ry + pad_y + (int32_t)sc_rng_u32(&pr, (uint32_t)span_y);
+        float rad = (float)rad_i;
         if (animated) {
             float phase = (float)anim_frame * 0.45f + (float)k * 1.57f;
-            cx = rx + e->w / 2 + (int32_t)(cosf(phase) * (float)(e->w / 3));
-            cy = ry + e->h / 2 + (int32_t)(sinf(phase * 1.3f) * (float)(e->h / 3));
+            cx = rx + e->w / 2 + (int32_t)(cosf(phase) * (float)(span_x / 2));
+            cy = ry + e->h / 2 + (int32_t)(sinf(phase * 1.3f) * (float)(span_y / 2));
         }
         sc_rgba c = {
             (uint8_t)((e->accent.r + k * 45 + (animated ? (int)anim_frame * 17 : 0)) & 0xFF),
@@ -722,6 +760,14 @@ void sc_doc_render_rect(const sc_doc *doc, int32_t x, int32_t y, uint32_t w, uin
         draw_table_rect(doc, x, y, w, h, rgba, stride);
         return;
     }
+    if (doc->cfg.kind == SC_DOC_IDENTICAL_TABLE) {
+        sc_draw_identical_table_rect(&doc->body, doc->cfg.height, x, y, w, h, rgba, stride);
+        return;
+    }
+    if (doc->cfg.kind == SC_DOC_CALENDAR_GRID) {
+        sc_draw_calendar_grid_rect(&doc->body, &doc->small, doc->cfg.width, doc->cfg.height, x, y, w, h, rgba, stride);
+        return;
+    }
     if (doc->cfg.kind == SC_DOC_MILLION) {
         draw_million_rect(doc, x, y, w, h, rgba, stride);
         return;
@@ -729,10 +775,10 @@ void sc_doc_render_rect(const sc_doc *doc, int32_t x, int32_t y, uint32_t w, uin
 
     for (size_t i = 0; i < doc->elem_count; ++i) {
         const doc_elem *e = &doc->elems[i];
-        if (e->y + e->h + 8 < y || e->y - 8 > y + (int32_t)h) {
+        if (e->y + e->h + 24 < y || e->y - 24 > y + (int32_t)h) {
             continue;
         }
-        if (e->x + e->w + 16 < x || e->x - 16 > x + (int32_t)w) {
+        if (e->x + e->w + 24 < x || e->x - 24 > x + (int32_t)w) {
             continue;
         }
         draw_elem(doc, e, x, y, w, h, rgba, stride, opts);

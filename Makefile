@@ -44,8 +44,9 @@ ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 libjxl libjxl_th
 ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4 libjxl libjxl_threads)
 
 SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/content_map.c \
-	tests/scenes/content.c tests/scenes/video_pipe.c tests/scenes/scenes_effects.c \
-	tests/scenes/scenes.c tests/scenes/score_png.c tests/scenes/score.c
+	tests/scenes/content_grid.c tests/scenes/content.c tests/scenes/video_pipe.c \
+	tests/scenes/scenes_effects.c tests/scenes/scenes_paths.c tests/scenes/scenes.c \
+	tests/scenes/random_scene.c tests/scenes/score_png.c tests/scenes/score.c
 SCENES_HDRS := $(wildcard tests/scenes/*.h)
 SCENES_PAGE_SRCS := $(if $(wildcard src/engine/page.c),$(ENGINE_SRCS),tests/scenes/standin_page.c)
 SCENES_LIBS := $(if $(wildcard src/engine/page.c),$(ENGINE_LIBS),$(PKG_PNG_LIBS))
@@ -80,7 +81,10 @@ build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRC
 scenes: build/scenes/runner
 	./build/scenes/runner
 
-.PHONY: engine-test stream-test scenes all check core-test sanitized corpus install clean
+scenes-random: build/scenes/runner
+	./build/scenes/runner --random 0 --seconds 30 --seed 1
+
+.PHONY: engine-test stream-test scenes scenes-random all check core-test sanitized corpus install clean
 
 all: build/rotulus
 

@@ -52,13 +52,13 @@ static const sc_spec SC_SCENES[] = {
     {"06b_fade_bottom", "bottom 70 px edge fades in and out", 107, SC_DOC_ARTICLE, 480, 2600, 480, 560,
      SC_PATH_PLAIN_DOWN, SC_EFF_FADE_BOTTOM, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"06c_fade_both", "top and bottom 70 px edges fade", 108, SC_DOC_ARTICLE, 480, 2600, 480, 560, SC_PATH_PLAIN_DOWN,
-     SC_EFF_FADE_BOTH, 0, REQ_EXACT(1, 0, 0, 1.0)},
+     SC_EFF_FADE_TOP | SC_EFF_FADE_BOTTOM, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"07a_fixed_header", "fixed 56 px header over scrolling page", 109, SC_DOC_ARTICLE, 480, 2600, 480, 560,
      SC_PATH_PLAIN_DOWN, SC_EFF_FIXED_HEADER, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"07b_fixed_footer", "fixed 48 px footer over scrolling page", 110, SC_DOC_ARTICLE, 480, 2600, 480, 560,
      SC_PATH_PLAIN_DOWN, SC_EFF_FIXED_FOOTER, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"07c_fixed_both", "fixed header and footer over scrolling page", 111, SC_DOC_ARTICLE, 480, 2600, 480, 560,
-     SC_PATH_PLAIN_DOWN, SC_EFF_FIXED_BOTH, 0, REQ_EXACT(1, 0, 0, 1.0)},
+     SC_PATH_PLAIN_DOWN, SC_EFF_FIXED_HEADER | SC_EFF_FIXED_FOOTER, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"08_floating_ui", "floating search box and button over map", 112, SC_DOC_MAP, 1400, 1400, 480, 560,
      SC_PATH_FLOATING_MAP, SC_EFF_FLOATING_UI, 0, REQ_EXACT(1, 0, 0, 1.0)},
     {"09a_pointer_still", "pointer resting in middle of view", 113, SC_DOC_ARTICLE, 480, 2400, 480, 560,
@@ -149,6 +149,41 @@ static const sc_spec SC_SCENES[] = {
      REQ_EXACT(1, 0, 0, 1.0)},
     {"25_repeated_chat", "chat list with identical repeated blocks", 132, SC_DOC_CHAT, 480, 3000, 480, 560,
      SC_PATH_CHAT_REPEAT, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"26a_ambig_chat_cont", "chat repeat taller than view, continuous", 201, SC_DOC_AMBIG_CHAT, 480, 4200, 480, 560,
+     SC_PATH_AMBIG_CHAT_CONT, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"26b_ambig_chat_jump", "chat repeat taller than view, jump to copy", 202, SC_DOC_AMBIG_CHAT, 480, 4200, 480, 560,
+     SC_PATH_AMBIG_CHAT_JUMP, SC_EFF_NONE, 0, REQ_EXACT(2, 1, 6, 0.90)},
+    {"27a_ambig_table_cont", "table with identical-row page, continuous", 203, SC_DOC_IDENTICAL_TABLE, 480, 2600, 480,
+     560, SC_PATH_AMBIG_TABLE_CONT, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"27b_ambig_table_jump", "table with identical-row pages, jump", 204, SC_DOC_IDENTICAL_TABLE, 480, 3000, 480, 560,
+     SC_PATH_AMBIG_TABLE_JUMP, SC_EFF_NONE, 0, REQ_EXACT(2, 1, 6, 0.90)},
+    {"28a_ambig_grid_cont", "equal-cell calendar grid, continuous 2D", 205, SC_DOC_CALENDAR_GRID, 1400, 1400, 480, 560,
+     SC_PATH_AMBIG_GRID_CONT, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"28b_ambig_grid_jump", "equal-cell calendar grid, jump into grid", 206, SC_DOC_CALENDAR_GRID, 1800, 1800, 480, 560,
+     SC_PATH_AMBIG_GRID_JUMP, SC_EFF_NONE, 0, REQ_EXACT(2, 1, 6, 0.88)},
+    {"29_combo_hdr_fade_anim", "fixed header + faded edges + animated pic", 207, SC_DOC_ARTICLE, 480, 2400, 480, 560,
+     SC_PATH_PLAIN_DOWN, SC_EFF_FIXED_HEADER | SC_EFF_FADE_TOP | SC_EFF_FADE_BOTTOM | SC_EFF_ANIM_PICTURE, 0,
+     REQ_EXACT(1, 0, 0, 1.0)},
+    {"30_combo_map_btn_video", "map with fixed buttons moving diagonally in video", 208, SC_DOC_MAP, 1400, 1400, 480,
+     560, SC_PATH_MAP_VIDEO_DIAG, SC_EFF_FLOATING_UI | SC_EFF_VIDEO, 28, REQ_VIDEO(2.0, 44, 0.12, 0.065, 0, 0.98)},
+    {"31_combo_dark_glass_hdr", "dark theme with translucent blurred header", 209, SC_DOC_TERMINAL, 480, 2400, 480, 560,
+     SC_PATH_PLAIN_DOWN, SC_EFF_GLASS_HEADER, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"32_combo_shrink_hdr", "header that shrinks after first scroll", 210, SC_DOC_ARTICLE, 480, 2400, 480, 560,
+     SC_PATH_PLAIN_DOWN, SC_EFF_SHRINK_HEADER, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"33_combo_autohide_hdr", "header hides going down and returns going up", 211, SC_DOC_ARTICLE, 480, 2400, 480, 560,
+     SC_PATH_AUTOHIDE_SCROLL, SC_EFF_AUTOHIDE_HEADER, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"34_combo_carousel", "sideways carousel inside downward page", 212, SC_DOC_ARTICLE, 480, 2400, 480, 560,
+     SC_PATH_PLAIN_DOWN, SC_EFF_CAROUSEL, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"35_real_wheel_60fps", "smooth 60 fps wheel scroll with 1..40 px steps", 213, SC_DOC_ARTICLE, 480, 2600, 480, 560,
+     SC_PATH_WHEEL_60FPS, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"36_real_touchpad_fling", "touchpad flings with 300 px steps", 214, SC_DOC_ARTICLE, 480, 2800, 480, 560,
+     SC_PATH_TOUCHPAD_FLING, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"37_real_overshoot_bounce", "overshoot and elastic bounce at ends", 215, SC_DOC_ARTICLE, 480, 2600, 480, 560,
+     SC_PATH_OVERSHOOT_BOUNCE, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"38_real_reversals", "direction reversals every few frames", 216, SC_DOC_CODE, 480, 2600, 480, 560,
+     SC_PATH_REVERSALS, SC_EFF_NONE, 0, REQ_EXACT(1, 0, 0, 1.0)},
+    {"39_real_dropped_frames", "survivable frame drops then non-overlap stall", 217, SC_DOC_ARTICLE, 480, 3000, 480,
+     560, SC_PATH_DROPPED_FRAMES, SC_EFF_NONE, 0, REQ_EXACT(2, 1, 3, 0.95)},
 };
 
 enum {
@@ -156,6 +191,7 @@ enum {
 };
 
 struct sc_scene {
+    sc_spec spec_storage;
     const sc_spec *spec;
     sc_doc *docs[2];
     uint32_t doc_count;
@@ -170,7 +206,12 @@ struct sc_scene {
     uint8_t *video_scratch;
     int32_t anim_pic_idx;
     sc_block_info anim_box;
-    uint8_t *overlay_ref; /* view_w * view_h * 4 for fixed/floating truth checks */
+    uint8_t *overlay_ref;
+    uint8_t *glass_ref;
+    uint32_t hdr_h;
+    uint32_t foot_h;
+    int32_t carousel_y;
+    int32_t carousel_h;
 };
 
 size_t sc_scene_spec_count(void) {
@@ -178,10 +219,7 @@ size_t sc_scene_spec_count(void) {
 }
 
 const sc_spec *sc_scene_spec_at(size_t index) {
-    if (index >= (size_t)SC_SCENE_COUNT) {
-        return NULL;
-    }
-    return &SC_SCENES[index];
+    return index < (size_t)SC_SCENE_COUNT ? &SC_SCENES[index] : NULL;
 }
 
 const sc_spec *sc_scene_spec_find(const char *name) {
@@ -196,7 +234,8 @@ const sc_spec *sc_scene_spec_find(const char *name) {
     return NULL;
 }
 
-static bool push_step(sc_scene *sc, double x, double y, uint32_t doc_idx, uint32_t group, bool blank) {
+static bool push_step_cb(void *ctx, double x, double y, uint32_t doc_idx, uint32_t group, bool blank) {
+    sc_scene *sc = ctx;
     if (sc->step_count == sc->step_cap) {
         size_t next = sc->step_cap == 0 ? 64 : sc->step_cap * 2;
         sc_step_truth *buf = realloc(sc->steps, next * sizeof *buf);
@@ -216,294 +255,14 @@ static bool push_step(sc_scene *sc, double x, double y, uint32_t doc_idx, uint32
     return true;
 }
 
-static bool build_linear_y(sc_scene *sc, sc_rng *rng, uint32_t y0, uint32_t y1, uint32_t min_step, uint32_t max_step,
-                           uint32_t doc_idx, uint32_t group) {
-    uint32_t y = y0;
-    if (!push_step(sc, 0.0, (double)y, doc_idx, group, false)) {
-        return false;
-    }
-    while (y < y1) {
-        uint32_t step = min_step + sc_rng_u32(rng, max_step - min_step + 1U);
-        y = (y + step > y1) ? y1 : y + step;
-        if (!push_step(sc, 0.0, (double)y, doc_idx, group, false)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool build_path_2d(sc_scene *sc) {
-    const sc_spec *sp = sc->spec;
-    if (sp->path_kind == SC_PATH_MAP_DIAG_L) {
-        for (int y = 0; y <= 560; y += 40) {
-            if (!push_step(sc, 520.0, (double)y, 0, 0, false)) {
-                return false;
-            }
-        }
-        for (int x = 560; x <= 1080; x += 40) {
-            if (!push_step(sc, (double)x, 560.0, 0, 0, false)) {
-                return false;
-            }
-        }
-        for (int k = 1; k <= 12; ++k) {
-            if (!push_step(sc, (double)(1080 - k * 45), (double)(560 + k * 38), 0, 0, false)) {
-                return false;
-            }
-        }
-        for (int k = 1; k <= 10; ++k) {
-            if (!push_step(sc, (double)(540 - k * 40), 1016.0, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (sp->path_kind == SC_PATH_MAP_CIRCLES) {
-        double cx = 460.0;
-        double cy = 420.0;
-        double rad = 320.0;
-        for (int k = 0; k <= 40; ++k) {
-            double ang = (double)k * (6.283185307179586 / 40.0);
-            int ix = (int)floor(cx + cos(ang) * rad + 0.5);
-            int iy = (int)floor(cy + sin(ang) * rad + 0.5);
-            if (!push_step(sc, (double)ix, (double)iy, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    /* SC_PATH_FLOATING_MAP: loop sweeps all directions around map centre. */
-    for (int y = 120; y <= 680; y += 56) {
-        if (!push_step(sc, 200.0, (double)y, 0, 0, false)) {
-            return false;
-        }
-    }
-    for (int x = 256; x <= 760; x += 56) {
-        if (!push_step(sc, (double)x, 680.0, 0, 0, false)) {
-            return false;
-        }
-    }
-    for (int y = 624; y >= 120; y -= 56) {
-        if (!push_step(sc, 760.0, (double)y, 0, 0, false)) {
-            return false;
-        }
-    }
-    for (int x = 704; x >= 200; x -= 56) {
-        if (!push_step(sc, (double)x, 120.0, 0, 0, false)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool build_path_breaks(sc_scene *sc, sc_rng *rng) {
-    const sc_spec *sp = sc->spec;
-    uint32_t max_y = sp->doc_h - sp->view_h;
-    if (sp->path_kind == SC_PATH_JUMP_NO_OVERLAP) {
-        return build_linear_y(sc, rng, 0, 600, 48, 64, 0, 0) && build_linear_y(sc, rng, 1600, max_y, 48, 64, 0, 1);
-    }
-    if (sp->path_kind == SC_PATH_JUMP_THEN_FILL) {
-        if (!build_linear_y(sc, rng, 0, 480, 56, 64, 0, 0)) {
-            return false;
-        }
-        if (!build_linear_y(sc, rng, 1320, 1620, 56, 64, 0, 0)) {
-            return false;
-        }
-        for (int y = 1560; y >= 420; y -= 60) {
-            if (!push_step(sc, 0.0, (double)y, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (sp->path_kind == SC_PATH_TABLE_ROWS) {
-        uint32_t y = 0;
-        if (!push_step(sc, 0.0, 0.0, 0, 0, false)) {
-            return false;
-        }
-        while (y < max_y) {
-            uint32_t rows = 1U + sc_rng_u32(rng, 3U);
-            uint32_t step = rows * 28U;
-            y = (y + step > max_y) ? max_y : y + step;
-            if (!push_step(sc, 0.0, (double)y, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (sp->path_kind == SC_PATH_TABLE_JUMP) {
-        for (uint32_t y = 0; y <= 448U; y += 56U) {
-            if (!push_step(sc, 0.0, (double)y, 0, 0, false)) {
-                return false;
-            }
-        }
-        for (uint32_t y = 1456U; y <= 2128U; y += 56U) {
-            if (!push_step(sc, 0.0, (double)y, 0, 1, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (sp->path_kind == SC_PATH_BLANK_STRETCH) {
-        for (uint32_t y = 0; y <= max_y; y += 56U) {
-            bool blank = (y >= 900U && y + sp->view_h <= 1680U);
-            uint32_t group = (y >= 1120U) ? 1U : 0U;
-            if (!push_step(sc, 0.0, (double)y, 0, group, blank)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    /* SC_PATH_UNRELATED_PAGES */
-    return build_linear_y(sc, rng, 0, max_y, 50, 65, 0, 0) && build_linear_y(sc, rng, 0, max_y, 50, 65, 1, 1);
-}
-
-static bool build_video_path(sc_scene *sc, uint32_t max_y) {
-    for (int k = 0; k < 5; ++k) {
-        if (!push_step(sc, 0.0, 0.0, 0, 0, false)) {
-            return false;
-        }
-    }
-    double span = (double)(max_y - 2U);
-    for (int i = 0; i < 70; ++i) {
-        double t = (double)i / 69.0;
-        double ease = t * t * (3.0 - 2.0 * t);
-        double wob = 0.015 * sin(t * 12.56637) * t * (1.0 - t);
-        double y = (ease + wob) * span;
-        if (y < 0.0) {
-            y = 0.0;
-        }
-        if (y > span) {
-            y = span;
-        }
-        if (!push_step(sc, 0.0, y, 0, 0, false)) {
-            return false;
-        }
-    }
-    for (int k = 0; k < 5; ++k) {
-        if (!push_step(sc, 0.0, span, 0, 0, false)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool build_path_special(sc_scene *sc, sc_rng *rng) {
-    const sc_spec *sp = sc->spec;
-    uint32_t max_y = sp->doc_h - sp->view_h;
-    switch (sp->path_kind) {
-    case SC_PATH_FAST_UP_DOWN: {
-        static const uint32_t YS[] = {
-            0, 150, 320, 480, 660, 840, 1020, 800, 520, 240, 0, 220, 460, 720, 980, 1240, 1500, 1760, 1940, 2040,
-        };
-        for (size_t i = 0; i < sizeof YS / sizeof *YS; ++i) {
-            if (!push_step(sc, 0.0, (double)YS[i], 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case SC_PATH_SIDEWAYS:
-        for (uint32_t x = 0; x <= sp->doc_w - sp->view_w; x += 64U) {
-            if (!push_step(sc, (double)x, 0.0, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    case SC_PATH_SLOW_DWELL:
-        if (!build_linear_y(sc, rng, 0, max_y, 32, 40, 0, 0)) {
-            return false;
-        }
-        for (int k = 0; k < 6; ++k) {
-            if (!push_step(sc, 0.0, (double)max_y, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    case SC_PATH_VIDEO_EASED:
-        return build_video_path(sc, max_y);
-    case SC_PATH_FRACTIONAL: {
-        double y = 0.0;
-        while (y < (double)max_y - 1.0) {
-            if (!push_step(sc, 0.0, y, 0, 0, false)) {
-                return false;
-            }
-            y += 37.25 + (double)sc_rng_u32(rng, 11U) * 0.35;
-        }
-        return push_step(sc, 0.0, (double)max_y, 0, 0, false);
-    }
-    case SC_PATH_TINY:
-        return build_linear_y(sc, rng, 0, max_y, 24, 34, 0, 0);
-    case SC_PATH_LARGE:
-        return build_linear_y(sc, rng, 0, max_y, 440, 520, 0, 0);
-    case SC_PATH_MILLION:
-        for (uint32_t y = 0; y < max_y; y += 900U) {
-            if (!push_step(sc, 0.0, (double)y, 0, 0, false)) {
-                return false;
-            }
-        }
-        return push_step(sc, 0.0, (double)max_y, 0, 0, false);
-    case SC_PATH_STILL:
-        for (int i = 0; i < 20; ++i) {
-            if (!push_step(sc, 0.0, 0.0, 0, 0, false)) {
-                return false;
-            }
-        }
-        return true;
-    case SC_PATH_CHAT_REPEAT:
-        return build_linear_y(sc, rng, 0, max_y, 44, 56, 0, 0);
-    case SC_PATH_PLAIN_DOWN:
-    case SC_PATH_MAP_DIAG_L:
-    case SC_PATH_MAP_CIRCLES:
-    case SC_PATH_FLOATING_MAP:
-    case SC_PATH_JUMP_NO_OVERLAP:
-    case SC_PATH_JUMP_THEN_FILL:
-    case SC_PATH_TABLE_ROWS:
-    case SC_PATH_TABLE_JUMP:
-    case SC_PATH_BLANK_STRETCH:
-    case SC_PATH_UNRELATED_PAGES:
-        return build_linear_y(sc, rng, 0, max_y, 40, 68, 0, 0);
-    }
-    return false;
-}
-
-static bool build_path(sc_scene *sc) {
-    sc_rng rng = {.state = sc->spec->seed ^ UINT64_C(0x517CC1B727220A95)};
-    switch (sc->spec->path_kind) {
-    case SC_PATH_MAP_DIAG_L:
-    case SC_PATH_MAP_CIRCLES:
-    case SC_PATH_FLOATING_MAP:
-        return build_path_2d(sc);
-    case SC_PATH_JUMP_NO_OVERLAP:
-    case SC_PATH_JUMP_THEN_FILL:
-    case SC_PATH_TABLE_ROWS:
-    case SC_PATH_TABLE_JUMP:
-    case SC_PATH_BLANK_STRETCH:
-    case SC_PATH_UNRELATED_PAGES:
-        return build_path_breaks(sc, &rng);
-    case SC_PATH_PLAIN_DOWN:
-    case SC_PATH_FAST_UP_DOWN:
-    case SC_PATH_SIDEWAYS:
-    case SC_PATH_SLOW_DWELL:
-    case SC_PATH_VIDEO_EASED:
-    case SC_PATH_FRACTIONAL:
-    case SC_PATH_TINY:
-    case SC_PATH_LARGE:
-    case SC_PATH_MILLION:
-    case SC_PATH_STILL:
-    case SC_PATH_CHAT_REPEAT:
-        return build_path_special(sc, &rng);
-    }
-    return false;
-}
-
-static bool init_effect_state(sc_scene *sc) {
+static bool init_dynamic_blocks(sc_scene *sc) {
     const sc_spec *sp = sc->spec;
     size_t bcount = sc_doc_block_count(sc->docs[0]);
     size_t pcount = sc_doc_picture_count(sc->docs[0]);
     sc->anim_pic_idx = -1;
 
-    if (sp->effect_kind == SC_EFF_ANIM_PICTURE && pcount > 0) {
-        sc->anim_pic_idx = (pcount > 1) ? 1 : 0;
+    if ((sp->effects & SC_EFF_ANIM_PICTURE) != 0U && pcount > 0U) {
+        sc->anim_pic_idx = (pcount > 1U) ? 1 : 0;
         for (size_t i = 0; i < bcount; ++i) {
             sc_block_info b = sc_doc_block(sc->docs[0], i);
             if (b.is_picture && (int32_t)b.picture_index == sc->anim_pic_idx) {
@@ -512,7 +271,7 @@ static bool init_effect_state(sc_scene *sc) {
             }
         }
     }
-    if (sp->effect_kind == SC_EFF_FADE_IN_CONTENT && bcount > 0) {
+    if ((sp->effects & SC_EFF_FADE_IN_CONTENT) != 0U && bcount > 0U) {
         sc->block_first_frame = malloc(bcount * sizeof *sc->block_first_frame);
         sc->scratch_block_alpha = malloc(bcount);
         if (sc->block_first_frame == NULL || sc->scratch_block_alpha == NULL) {
@@ -522,16 +281,14 @@ static bool init_effect_state(sc_scene *sc) {
             sc_block_info bi = sc_doc_block(sc->docs[0], b);
             sc->block_first_frame[b] = -1;
             for (size_t f = 0; f < sc->step_count; ++f) {
-                double vy0 = sc->steps[f].y;
-                double vy1 = vy0 + (double)sp->view_h;
-                if ((double)bi.y1 > vy0 && (double)bi.y0 < vy1) {
+                if ((double)bi.y1 > sc->steps[f].y && (double)bi.y0 < sc->steps[f].y + (double)sp->view_h) {
                     sc->block_first_frame[b] = (int32_t)f;
                     break;
                 }
             }
         }
     }
-    if (sp->effect_kind == SC_EFF_LATE_IMAGES && pcount > 0) {
+    if ((sp->effects & SC_EFF_LATE_IMAGES) != 0U && pcount > 0U) {
         sc->pic_first_frame = malloc(pcount * sizeof *sc->pic_first_frame);
         sc->scratch_pic_pending = malloc(pcount * sizeof *sc->scratch_pic_pending);
         if (sc->pic_first_frame == NULL || sc->scratch_pic_pending == NULL) {
@@ -546,34 +303,56 @@ static bool init_effect_state(sc_scene *sc) {
                 continue;
             }
             for (size_t f = 0; f < sc->step_count; ++f) {
-                double vy0 = sc->steps[f].y;
-                double vy1 = vy0 + (double)sp->view_h;
-                if ((double)bi.y1 > vy0 && (double)bi.y0 < vy1) {
+                if ((double)bi.y1 > sc->steps[f].y && (double)bi.y0 < sc->steps[f].y + (double)sp->view_h) {
                     sc->pic_first_frame[bi.picture_index] = (int32_t)f;
                     break;
                 }
             }
         }
     }
-    if (sp->effect_kind == SC_EFF_FIXED_HEADER || sp->effect_kind == SC_EFF_FIXED_FOOTER ||
-        sp->effect_kind == SC_EFF_FIXED_BOTH || sp->effect_kind == SC_EFF_FLOATING_UI) {
+    return true;
+}
+
+static bool init_overlay_refs(sc_scene *sc) {
+    const sc_spec *sp = sc->spec;
+    sc->hdr_h = sc_header_height(sp->view_h);
+    sc->foot_h = sc_footer_height(sp->view_h);
+    sc->carousel_h = sp->view_h >= 360U ? SC_CAROUSEL_H : (int32_t)(sp->view_h / 3U);
+    sc->carousel_y =
+        sp->doc_h > (uint32_t)(SC_CAROUSEL_Y + sc->carousel_h + 100) ? SC_CAROUSEL_Y : (int32_t)(sp->doc_h / 3U);
+
+    uint32_t ov_mask =
+        SC_EFF_FIXED_HEADER | SC_EFF_FIXED_FOOTER | SC_EFF_FLOATING_UI | SC_EFF_SHRINK_HEADER | SC_EFF_AUTOHIDE_HEADER;
+    if ((sp->effects & ov_mask) != 0U) {
         sc->overlay_ref = calloc((size_t)sp->view_w * sp->view_h, 4U);
         if (sc->overlay_ref == NULL) {
             return false;
         }
         size_t stride = (size_t)sp->view_w * 4U;
-        if (sp->effect_kind == SC_EFF_FIXED_HEADER || sp->effect_kind == SC_EFF_FIXED_BOTH) {
-            sc_effect_draw_header(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font);
+        if ((sp->effects & (SC_EFF_FIXED_HEADER | SC_EFF_AUTOHIDE_HEADER)) != 0U) {
+            sc_effect_draw_header(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->hdr_h);
         }
-        if (sp->effect_kind == SC_EFF_FIXED_FOOTER || sp->effect_kind == SC_EFF_FIXED_BOTH) {
-            sc_effect_draw_footer(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font);
+        if ((sp->effects & SC_EFF_FIXED_FOOTER) != 0U) {
+            sc_effect_draw_footer(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->foot_h);
         }
-        if (sp->effect_kind == SC_EFF_FLOATING_UI) {
+        if ((sp->effects & SC_EFF_FLOATING_UI) != 0U) {
             sc_effect_draw_floating_ui(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font);
         }
+        if ((sp->effects & SC_EFF_SHRINK_HEADER) != 0U) {
+            sc_effect_draw_shrink_header(sc->overlay_ref, sp->view_w, sp->view_h, stride, &sc->ui_font, true);
+        }
     }
-    if (sp->effect_kind == SC_EFF_VIDEO) {
-        sc->video_scratch = malloc((size_t)sp->view_w * (sp->view_h + 2U) * 4U);
+    if ((sp->effects & SC_EFF_GLASS_HEADER) != 0U) {
+        sc->glass_ref = calloc((size_t)sp->view_w * sc->hdr_h, 4U);
+        if (sc->glass_ref == NULL) {
+            return false;
+        }
+        size_t stride = (size_t)sp->view_w * 4U;
+        sc_doc_render_rect(sc->docs[0], 0, 0, sp->view_w, sc->hdr_h, sc->glass_ref, stride, NULL);
+        sc_effect_draw_glass_header(sc->glass_ref, sp->view_w, sc->hdr_h, stride, &sc->ui_font, sc->hdr_h);
+    }
+    if ((sp->effects & SC_EFF_VIDEO) != 0U) {
+        sc->video_scratch = malloc((size_t)(sp->view_w + 2U) * (sp->view_h + 2U) * 4U);
         if (sc->video_scratch == NULL) {
             return false;
         }
@@ -581,7 +360,8 @@ static bool init_effect_state(sc_scene *sc) {
     return true;
 }
 
-bool sc_scene_open(const sc_spec *spec, sc_scene **out) {
+static bool scene_open_internal(const sc_spec *spec, const sc_step_truth *custom_steps, size_t custom_count,
+                                bool two_docs, sc_scene **out) {
     if (spec == NULL || out == NULL) {
         return false;
     }
@@ -589,26 +369,33 @@ bool sc_scene_open(const sc_spec *spec, sc_scene **out) {
     if (sc == NULL) {
         return false;
     }
-    sc->spec = spec;
+    sc->spec_storage = *spec;
+    sc->spec = &sc->spec_storage;
     if (!sc_font_init(&sc->ui_font, 13.0f, true, false)) {
         sc_scene_close(sc);
         return false;
+    }
+    uint32_t blank_y0 = spec->doc_h / 3U;
+    uint32_t blank_y1 = blank_y0 + spec->view_h + 220U;
+    if (spec->doc_kind == SC_DOC_BLANK_STRETCH && spec->doc_h == 2800U && spec->view_h == 560U) {
+        blank_y0 = 900U;
+        blank_y1 = 1680U;
     }
     sc_doc_config cfg = {
         .kind = spec->doc_kind,
         .seed = spec->seed,
         .width = spec->doc_w,
         .height = spec->doc_h,
-        .font_scale = (spec->effect_kind == SC_EFF_FRACTIONAL) ? 1.25f : 0.0f,
-        .blank_y0 = 900U,
-        .blank_y1 = 1680U,
+        .font_scale = (spec->effects & SC_EFF_FRACTIONAL) != 0U ? 1.25f : 0.0f,
+        .blank_y0 = blank_y0,
+        .blank_y1 = blank_y1,
     };
     if (!sc_doc_open(&cfg, &sc->docs[0])) {
         sc_scene_close(sc);
         return false;
     }
     sc->doc_count = 1U;
-    if (spec->path_kind == SC_PATH_UNRELATED_PAGES) {
+    if (two_docs || spec->path_kind == SC_PATH_UNRELATED_PAGES) {
         cfg.seed = spec->seed ^ UINT64_C(0xF00DBABE12345678);
         if (!sc_doc_open(&cfg, &sc->docs[1])) {
             sc_scene_close(sc);
@@ -616,12 +403,34 @@ bool sc_scene_open(const sc_spec *spec, sc_scene **out) {
         }
         sc->doc_count = 2U;
     }
-    if (!build_path(sc) || !init_effect_state(sc)) {
+    if (custom_steps != NULL) {
+        sc->steps = malloc(custom_count * sizeof *sc->steps);
+        if (sc->steps == NULL) {
+            sc_scene_close(sc);
+            return false;
+        }
+        memcpy(sc->steps, custom_steps, custom_count * sizeof *sc->steps);
+        sc->step_count = custom_count;
+        sc->step_cap = custom_count;
+    } else if (!sc_build_named_path(sc->spec, push_step_cb, sc)) {
+        sc_scene_close(sc);
+        return false;
+    }
+    if (!init_dynamic_blocks(sc) || !init_overlay_refs(sc)) {
         sc_scene_close(sc);
         return false;
     }
     *out = sc;
     return true;
+}
+
+bool sc_scene_open(const sc_spec *spec, sc_scene **out) {
+    return scene_open_internal(spec, NULL, 0, false, out);
+}
+
+bool sc_scene_open_custom(const sc_spec *spec, const sc_step_truth *steps, size_t step_count, bool two_docs,
+                          sc_scene **out) {
+    return scene_open_internal(spec, steps, step_count, two_docs, out);
 }
 
 void sc_scene_close(sc_scene *sc) {
@@ -639,6 +448,7 @@ void sc_scene_close(sc_scene *sc) {
     free(sc->scratch_pic_pending);
     free(sc->video_scratch);
     free(sc->overlay_ref);
+    free(sc->glass_ref);
     free(sc);
 }
 
@@ -654,18 +464,77 @@ sc_step_truth sc_scene_step(const sc_scene *scene, size_t index) {
     return scene->steps[index];
 }
 
+static void apply_post_effects(sc_scene *sc, size_t index, int32_t ix, int32_t iy, sc_rgba bg, uint8_t *rgba,
+                               size_t stride) {
+    const sc_spec *sp = sc->spec;
+    uint32_t eff = sp->effects;
+    if ((eff & SC_EFF_CAROUSEL) != 0U) {
+        int32_t cw = sp->doc_w > 44U ? (int32_t)sp->doc_w - 44 : (int32_t)sp->doc_w - 8;
+        sc_effect_draw_carousel(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, ix, iy, 22, sc->carousel_y, cw,
+                                sc->carousel_h, (uint32_t)index);
+    }
+    if ((eff & (SC_EFF_FADE_TOP | SC_EFF_FADE_BOTTOM)) != 0U) {
+        uint32_t top_off = (eff & SC_EFF_FIXED_HEADER) != 0U ? sc->hdr_h : 0U;
+        bool ftop = (eff & SC_EFF_FADE_TOP) != 0U && iy > 0;
+        bool fbot = (eff & SC_EFF_FADE_BOTTOM) != 0U && (uint32_t)iy + sp->view_h < sp->doc_h;
+        sc_effect_apply_fade(rgba, sp->view_w, sp->view_h, stride, bg, top_off, ftop, fbot);
+    }
+    if ((eff & SC_EFF_FIXED_HEADER) != 0U) {
+        sc_effect_draw_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->hdr_h);
+    }
+    if ((eff & SC_EFF_FIXED_FOOTER) != 0U) {
+        sc_effect_draw_footer(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->foot_h);
+    }
+    if ((eff & SC_EFF_GLASS_HEADER) != 0U) {
+        sc_effect_draw_glass_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->hdr_h);
+    }
+    if ((eff & SC_EFF_SHRINK_HEADER) != 0U) {
+        sc_effect_draw_shrink_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, index == 0U || iy == 0);
+    }
+    if ((eff & SC_EFF_AUTOHIDE_HEADER) != 0U) {
+        bool show = (index == 0U) || (sc->steps[index].y < sc->steps[index - 1U].y);
+        if (show) {
+            sc_effect_draw_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font, sc->hdr_h);
+        }
+    }
+    if ((eff & SC_EFF_FLOATING_UI) != 0U) {
+        sc_effect_draw_floating_ui(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
+    }
+    if ((eff & SC_EFF_POINTER_STILL) != 0U) {
+        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride, (int32_t)sp->view_w / 2, (int32_t)sp->view_h / 2);
+    }
+    if ((eff & SC_EFF_POINTER_MOVING) != 0U) {
+        double t = (double)index * 0.35;
+        int32_t rx = (int32_t)(sp->view_w / 3U);
+        int32_t ry = (int32_t)(sp->view_h / 3U);
+        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride,
+                               (int32_t)(sp->view_w / 2U) + (int32_t)(cos(t) * (double)rx),
+                               (int32_t)(sp->view_h / 2U) + (int32_t)(sin(t * 1.4) * (double)ry));
+    }
+    if ((eff & SC_EFF_SCROLLBAR) != 0U) {
+        double denom = (double)(sp->doc_h - sp->view_h);
+        sc_effect_draw_scrollbar(rgba, sp->view_w, sp->view_h, stride, denom > 0.0 ? sc->steps[index].y / denom : 0.0);
+    }
+    if ((eff & SC_EFF_FLICKER) != 0U) {
+        int delta = (index % 3U == 0U) ? 0 : ((index % 3U == 1U) ? 1 : -1);
+        sc_effect_apply_flicker(rgba, sp->view_w, sp->view_h, stride, delta);
+    }
+}
+
 void sc_scene_render_frame(sc_scene *sc, size_t index, uint8_t *rgba, size_t stride) {
     const sc_spec *sp = sc->spec;
     sc_step_truth st = sc->steps[index];
     const sc_doc *doc = sc->docs[st.doc_index];
 
-    if (sp->effect_kind == SC_EFF_FRACTIONAL) {
+    if ((sp->effects & SC_EFF_FRACTIONAL) != 0U) {
         sc_doc_render_fractional(doc, st.x, st.y, sp->view_w, sp->view_h, rgba, stride);
+        apply_post_effects(sc, index, (int32_t)floor(st.x + 0.5), (int32_t)floor(st.y + 0.5), sc_doc_background(doc),
+                           rgba, stride);
         return;
     }
 
     sc_render_opts opts = {.anim_picture_idx = sc->anim_pic_idx, .anim_frame = (uint32_t)index};
-    if (sp->effect_kind == SC_EFF_FADE_IN_CONTENT && sc->block_first_frame != NULL) {
+    if ((sp->effects & SC_EFF_FADE_IN_CONTENT) != 0U && sc->block_first_frame != NULL) {
         size_t bc = sc_doc_block_count(doc);
         for (size_t b = 0; b < bc; ++b) {
             int32_t first = sc->block_first_frame[b];
@@ -681,7 +550,7 @@ void sc_scene_render_frame(sc_scene *sc, size_t index, uint8_t *rgba, size_t str
         opts.block_alpha = sc->scratch_block_alpha;
         opts.block_alpha_count = bc;
     }
-    if (sp->effect_kind == SC_EFF_LATE_IMAGES && sc->pic_first_frame != NULL) {
+    if ((sp->effects & SC_EFF_LATE_IMAGES) != 0U && sc->pic_first_frame != NULL) {
         size_t pc = sc_doc_picture_count(doc);
         for (size_t p = 0; p < pc; ++p) {
             int32_t first = sc->pic_first_frame[p];
@@ -694,60 +563,7 @@ void sc_scene_render_frame(sc_scene *sc, size_t index, uint8_t *rgba, size_t str
     int32_t ix = (int32_t)floor(st.x + 0.5);
     int32_t iy = (int32_t)floor(st.y + 0.5);
     sc_doc_render_rect(doc, ix, iy, sp->view_w, sp->view_h, rgba, stride, &opts);
-
-    switch (sp->effect_kind) {
-    case SC_EFF_FADE_TOP:
-        sc_effect_apply_fade(rgba, sp->view_w, sp->view_h, stride, sc_doc_background(doc), iy > 0, false);
-        break;
-    case SC_EFF_FADE_BOTTOM:
-        sc_effect_apply_fade(rgba, sp->view_w, sp->view_h, stride, sc_doc_background(doc), false,
-                             (uint32_t)iy + sp->view_h < sp->doc_h);
-        break;
-    case SC_EFF_FADE_BOTH:
-        sc_effect_apply_fade(rgba, sp->view_w, sp->view_h, stride, sc_doc_background(doc), iy > 0,
-                             (uint32_t)iy + sp->view_h < sp->doc_h);
-        break;
-    case SC_EFF_FIXED_HEADER:
-        sc_effect_draw_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
-        break;
-    case SC_EFF_FIXED_FOOTER:
-        sc_effect_draw_footer(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
-        break;
-    case SC_EFF_FIXED_BOTH:
-        sc_effect_draw_header(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
-        sc_effect_draw_footer(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
-        break;
-    case SC_EFF_FLOATING_UI:
-        sc_effect_draw_floating_ui(rgba, sp->view_w, sp->view_h, stride, &sc->ui_font);
-        break;
-    case SC_EFF_POINTER_STILL:
-        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride, (int32_t)sp->view_w / 2, (int32_t)sp->view_h / 2);
-        break;
-    case SC_EFF_POINTER_MOVING: {
-        double t = (double)index * 0.35;
-        int32_t px = (int32_t)(sp->view_w / 2U) + (int32_t)(cos(t) * 140.0);
-        int32_t py = (int32_t)(sp->view_h / 2U) + (int32_t)(sin(t * 1.4) * 160.0);
-        sc_effect_draw_pointer(rgba, sp->view_w, sp->view_h, stride, px, py);
-        break;
-    }
-    case SC_EFF_SCROLLBAR: {
-        double denom = (double)(sp->doc_h - sp->view_h);
-        sc_effect_draw_scrollbar(rgba, sp->view_w, sp->view_h, stride, denom > 0.0 ? st.y / denom : 0.0);
-        break;
-    }
-    case SC_EFF_FLICKER: {
-        int delta = (index % 3U == 0U) ? 0 : ((index % 3U == 1U) ? 1 : -1);
-        sc_effect_apply_flicker(rgba, sp->view_w, sp->view_h, stride, delta);
-        break;
-    }
-    case SC_EFF_NONE:
-    case SC_EFF_ANIM_PICTURE:
-    case SC_EFF_FADE_IN_CONTENT:
-    case SC_EFF_LATE_IMAGES:
-    case SC_EFF_VIDEO:
-    case SC_EFF_FRACTIONAL:
-        break;
-    }
+    apply_post_effects(sc, index, ix, iy, sc_doc_background(doc), rgba, stride);
 }
 
 bool sc_scene_render_video_input(sc_scene *sc, size_t index, uint8_t *rgb24) {
@@ -756,55 +572,89 @@ bool sc_scene_render_video_input(sc_scene *sc, size_t index, uint8_t *rgb24) {
         return false;
     }
     sc_step_truth st = sc->steps[index];
+    int32_t lo_x = (int32_t)floor(st.x);
     int32_t lo_y = (int32_t)floor(st.y);
+    double sub_x = st.x - (double)lo_x;
     double sub_y = st.y - (double)lo_y;
-    size_t s_stride = (size_t)sp->view_w * 4U;
-    sc_doc_render_rect(sc->docs[st.doc_index], 0, lo_y, sp->view_w, sp->view_h + 2U, sc->video_scratch, s_stride, NULL);
-    sc_effect_sample_blur_rgb24(sc->video_scratch, sp->view_w, sp->view_h + 2U, s_stride, sub_y, sp->view_w, sp->view_h,
-                                rgb24);
+    uint32_t sw = sp->view_w + 2U;
+    uint32_t sh = sp->view_h + 2U;
+    size_t s_stride = (size_t)sw * 4U;
+    sc_doc_render_rect(sc->docs[st.doc_index], lo_x, lo_y, sw, sh, sc->video_scratch, s_stride, NULL);
+    sc_effect_sample_blur_2d_rgb24(sc->video_scratch, sw, sh, s_stride, sub_x, sub_y, sp->view_w, sp->view_h, rgb24);
+
+    if ((sp->effects & SC_EFF_FLOATING_UI) != 0U) {
+        size_t v_stride = (size_t)sp->view_w * 4U;
+        for (uint32_t y = 0; y < sp->view_h; ++y) {
+            const uint8_t *sr = rgb24 + (size_t)y * sp->view_w * 3U;
+            uint8_t *dr = sc->video_scratch + (size_t)y * v_stride;
+            for (uint32_t x = 0; x < sp->view_w; ++x) {
+                dr[x * 4U + 0U] = sr[x * 3U + 0U];
+                dr[x * 4U + 1U] = sr[x * 3U + 1U];
+                dr[x * 4U + 2U] = sr[x * 3U + 2U];
+                dr[x * 4U + 3U] = 255U;
+            }
+        }
+        sc_effect_draw_floating_ui(sc->video_scratch, sp->view_w, sp->view_h, v_stride, &sc->ui_font);
+        for (uint32_t y = 0; y < sp->view_h; ++y) {
+            const uint8_t *sr = sc->video_scratch + (size_t)y * v_stride;
+            uint8_t *dr = rgb24 + (size_t)y * sp->view_w * 3U;
+            for (uint32_t x = 0; x < sp->view_w; ++x) {
+                dr[x * 3U + 0U] = sr[x * 4U + 0U];
+                dr[x * 3U + 1U] = sr[x * 4U + 1U];
+                dr[x * 3U + 2U] = sr[x * 4U + 2U];
+            }
+        }
+    }
     return true;
+}
+
+static void copy_overlay_band(const uint8_t *ov, uint32_t vw, int32_t x, int32_t y, uint32_t w, uint32_t h,
+                              int32_t doc_y0, int32_t doc_y1, int32_t ov_y0, uint8_t *rgba, size_t stride) {
+    for (uint32_t py = 0; py < h; ++py) {
+        int32_t gy = y + (int32_t)py;
+        if (gy < doc_y0 || gy >= doc_y1) {
+            continue;
+        }
+        int32_t vy = ov_y0 + (gy - doc_y0);
+        uint8_t *dst = rgba + (size_t)py * stride;
+        const uint8_t *src = ov + (size_t)vy * vw * 4U;
+        for (uint32_t px = 0; px < w; ++px) {
+            int32_t gx = x + (int32_t)px;
+            if (gx >= 0 && gx < (int32_t)vw) {
+                memcpy(dst + (size_t)px * 4U, src + (size_t)gx * 4U, 4U);
+            }
+        }
+    }
 }
 
 void sc_scene_truth_band(const sc_scene *sc, uint32_t doc_index, int32_t x, int32_t y, uint32_t w, uint32_t h,
                          uint8_t *rgba, size_t stride) {
     const sc_spec *sp = sc->spec;
     const sc_doc *doc = sc->docs[doc_index < sc->doc_count ? doc_index : 0U];
-    if (sp->effect_kind == SC_EFF_FRACTIONAL) {
+    if ((sp->effects & SC_EFF_FRACTIONAL) != 0U) {
         sc_doc_render_fractional(doc, (double)x, (double)y, w, h, rgba, stride);
     } else {
         sc_doc_render_rect(doc, x, y, w, h, rgba, stride, NULL);
     }
-    if (sp->effect_kind == SC_EFF_FIXED_HEADER || sp->effect_kind == SC_EFF_FIXED_BOTH) {
-        for (uint32_t py = 0; py < h; ++py) {
-            int32_t gy = y + (int32_t)py;
-            if (gy >= 0 && gy < SC_HEADER_H) {
-                uint8_t *dst = rgba + (size_t)py * stride;
-                const uint8_t *src = sc->overlay_ref + (size_t)gy * sp->view_w * 4U;
-                for (uint32_t px = 0; px < w; ++px) {
-                    int32_t gx = x + (int32_t)px;
-                    if (gx >= 0 && gx < (int32_t)sp->view_w) {
-                        memcpy(dst + (size_t)px * 4U, src + (size_t)gx * 4U, 4U);
-                    }
-                }
-            }
-        }
+    if ((sp->effects & SC_EFF_FIXED_HEADER) != 0U && sc->overlay_ref != NULL) {
+        copy_overlay_band(sc->overlay_ref, sp->view_w, x, y, w, h, 0, (int32_t)sc->hdr_h, 0, rgba, stride);
     }
-    if (sp->effect_kind == SC_EFF_FIXED_FOOTER || sp->effect_kind == SC_EFF_FIXED_BOTH) {
-        int32_t foot_start = (int32_t)sp->doc_h - SC_FOOTER_H;
-        for (uint32_t py = 0; py < h; ++py) {
-            int32_t gy = y + (int32_t)py;
-            if (gy >= foot_start && gy < (int32_t)sp->doc_h) {
-                int32_t vy = (int32_t)sp->view_h - SC_FOOTER_H + (gy - foot_start);
-                uint8_t *dst = rgba + (size_t)py * stride;
-                const uint8_t *src = sc->overlay_ref + (size_t)vy * sp->view_w * 4U;
-                for (uint32_t px = 0; px < w; ++px) {
-                    int32_t gx = x + (int32_t)px;
-                    if (gx >= 0 && gx < (int32_t)sp->view_w) {
-                        memcpy(dst + (size_t)px * 4U, src + (size_t)gx * 4U, 4U);
-                    }
-                }
-            }
-        }
+    if ((sp->effects & SC_EFF_AUTOHIDE_HEADER) != 0U && sc->overlay_ref != NULL) {
+        int32_t lim = (sc->step_count > 1U && sc->steps[1].y > 0.0 && sc->steps[1].y < (double)sc->hdr_h)
+                          ? (int32_t)floor(sc->steps[1].y + 0.5)
+                          : (int32_t)sc->hdr_h;
+        copy_overlay_band(sc->overlay_ref, sp->view_w, x, y, w, h, 0, lim, 0, rgba, stride);
+    }
+    if ((sp->effects & SC_EFF_SHRINK_HEADER) != 0U && sc->overlay_ref != NULL) {
+        copy_overlay_band(sc->overlay_ref, sp->view_w, x, y, w, h, 0, SC_SHRINK_BIG_H, 0, rgba, stride);
+    }
+    if ((sp->effects & SC_EFF_GLASS_HEADER) != 0U && sc->glass_ref != NULL) {
+        copy_overlay_band(sc->glass_ref, sp->view_w, x, y, w, h, 0, (int32_t)sc->hdr_h, 0, rgba, stride);
+    }
+    if ((sp->effects & SC_EFF_FIXED_FOOTER) != 0U && sc->overlay_ref != NULL) {
+        int32_t foot_start = (int32_t)(sp->doc_h - sc->foot_h);
+        copy_overlay_band(sc->overlay_ref, sp->view_w, x, y, w, h, foot_start, (int32_t)sp->doc_h,
+                          (int32_t)(sp->view_h - sc->foot_h), rgba, stride);
     }
 }
 
@@ -824,6 +674,7 @@ static bool px_within_tol(const uint8_t a[4], const uint8_t b[4], uint8_t tol) {
 static bool floating_pixel_never_clean(const sc_scene *sc, int32_t gx, int32_t gy, int32_t *out_vx, int32_t *out_vy) {
     const sc_spec *sp = sc->spec;
     bool seen_under = false;
+    int32_t sw = (int32_t)sp->view_w > SC_SEARCH_W + 40 ? SC_SEARCH_W : (int32_t)sp->view_w / 2;
     int32_t fx = (int32_t)sp->view_w - SC_FAB_W - SC_FAB_MARGIN;
     int32_t fy = (int32_t)sp->view_h - SC_FAB_H - SC_FAB_MARGIN;
     for (size_t i = 0; i < sc->step_count; ++i) {
@@ -832,10 +683,59 @@ static bool floating_pixel_never_clean(const sc_scene *sc, int32_t gx, int32_t g
         if (vx < 0 || vy < 0 || vx >= (int32_t)sp->view_w || vy >= (int32_t)sp->view_h) {
             continue;
         }
-        bool in_search = (vx >= SC_SEARCH_X && vx < SC_SEARCH_X + SC_SEARCH_W && vy >= SC_SEARCH_Y &&
-                          vy < SC_SEARCH_Y + SC_SEARCH_H);
-        bool in_fab = (vx >= fx && vx < fx + SC_FAB_W && vy >= fy && vy < fy + SC_FAB_H);
+        bool in_search =
+            (vx >= SC_SEARCH_X && vx < SC_SEARCH_X + sw && vy >= SC_SEARCH_Y && vy < SC_SEARCH_Y + SC_SEARCH_H);
+        bool in_fab = (fx > 0 && fy > 0 && vx >= fx && vx < fx + SC_FAB_W && vy >= fy && vy < fy + SC_FAB_H);
         if (!in_search && !in_fab) {
+            return false;
+        }
+        seen_under = true;
+        *out_vx = vx;
+        *out_vy = vy;
+    }
+    return seen_under;
+}
+
+static bool chrome_pixel_never_clean(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, int32_t *out_vx,
+                                     int32_t *out_vy, bool *out_glass_or_shrink) {
+    const sc_spec *sp = sc->spec;
+    uint32_t eff = sp->effects;
+    bool seen_under = false;
+    *out_glass_or_shrink = false;
+    for (size_t i = 0; i < sc->step_count; ++i) {
+        if (sc->steps[i].doc_index != doc_index) {
+            continue;
+        }
+        int32_t vx = gx - (int32_t)floor(sc->steps[i].x + 0.5);
+        int32_t vy = gy - (int32_t)floor(sc->steps[i].y + 0.5);
+        if (vx < 0 || vy < 0 || vx >= (int32_t)sp->view_w || vy >= (int32_t)sp->view_h) {
+            continue;
+        }
+        bool covered = false;
+        if ((eff & SC_EFF_FIXED_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
+            covered = true;
+        }
+        if ((eff & SC_EFF_GLASS_HEADER) != 0U && vy < (int32_t)sc->hdr_h) {
+            covered = true;
+            *out_glass_or_shrink = true;
+        }
+        if ((eff & SC_EFF_SHRINK_HEADER) != 0U) {
+            int32_t hh = (i == 0U || (int32_t)floor(sc->steps[i].y + 0.5) == 0) ? SC_SHRINK_BIG_H : SC_SHRINK_SMALL_H;
+            if (vy < hh) {
+                covered = true;
+                *out_glass_or_shrink = true;
+            }
+        }
+        if ((eff & SC_EFF_AUTOHIDE_HEADER) != 0U) {
+            bool show = (i == 0U) || (sc->steps[i].y < sc->steps[i - 1U].y);
+            if (show && vy < (int32_t)sc->hdr_h) {
+                covered = true;
+            }
+        }
+        if ((eff & SC_EFF_FIXED_FOOTER) != 0U && vy >= (int32_t)(sp->view_h - sc->foot_h)) {
+            covered = true;
+        }
+        if (!covered) {
             return false;
         }
         seen_under = true;
@@ -847,22 +747,41 @@ static bool floating_pixel_never_clean(const sc_scene *sc, int32_t gx, int32_t g
 
 bool sc_scene_pixel_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy, const uint8_t got[4],
                             const uint8_t truth[4], uint8_t tol) {
-    (void)doc_index;
     if (px_within_tol(got, truth, tol)) {
         return true;
     }
     const sc_spec *sp = sc->spec;
-    if (sp->effect_kind == SC_EFF_SCROLLBAR && gx >= (int32_t)(sp->view_w - SC_SCROLLBAR_W)) {
-        /* Scrollbar gutter contains track or thumb pixels rather than document content. */
+    uint32_t eff = sp->effects;
+    if ((eff & SC_EFF_SCROLLBAR) != 0U && gx >= (int32_t)(sp->view_w - SC_SCROLLBAR_W)) {
         return got[3] == 255U;
     }
-    if (sp->effect_kind == SC_EFF_ANIM_PICTURE && sc->anim_pic_idx >= 0) {
-        if (gx >= (int32_t)sc->anim_box.x0 && gx < (int32_t)sc->anim_box.x1 && gy >= (int32_t)sc->anim_box.y0 &&
-            gy < (int32_t)sc->anim_box.y1) {
+    if ((eff & SC_EFF_ANIM_PICTURE) != 0U && sc->anim_pic_idx >= 0 && gx >= (int32_t)sc->anim_box.x0 &&
+        gx < (int32_t)sc->anim_box.x1 && gy >= (int32_t)sc->anim_box.y0 && gy < (int32_t)sc->anim_box.y1) {
+        return got[3] == 255U;
+    }
+    if ((eff & SC_EFF_CAROUSEL) != 0U) {
+        int32_t cw = sp->doc_w > 44U ? (int32_t)sp->doc_w - 44 : (int32_t)sp->doc_w - 8;
+        if (gx >= 22 && gx < 22 + cw && gy >= sc->carousel_y && gy < sc->carousel_y + sc->carousel_h) {
             return got[3] == 255U;
         }
     }
-    if (sp->effect_kind == SC_EFF_FLOATING_UI && sc->overlay_ref != NULL) {
+    uint32_t chrome =
+        SC_EFF_FIXED_HEADER | SC_EFF_FIXED_FOOTER | SC_EFF_GLASS_HEADER | SC_EFF_SHRINK_HEADER | SC_EFF_AUTOHIDE_HEADER;
+    if ((eff & chrome) != 0U) {
+        int32_t vx = 0;
+        int32_t vy = 0;
+        bool gs = false;
+        if (chrome_pixel_never_clean(sc, doc_index, gx, gy, &vx, &vy, &gs)) {
+            if (gs) {
+                return got[3] == 255U;
+            }
+            if (sc->overlay_ref != NULL) {
+                const uint8_t *ov = sc->overlay_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
+                return px_within_tol(got, ov, tol);
+            }
+        }
+    }
+    if ((eff & SC_EFF_FLOATING_UI) != 0U && sc->overlay_ref != NULL) {
         int32_t vx = 0;
         int32_t vy = 0;
         if (floating_pixel_never_clean(sc, gx, gy, &vx, &vy)) {
