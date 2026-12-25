@@ -6,9 +6,16 @@ Command-line scroll capture for Wayland, written in C11.
   <img src="docs/images/hero.webp" width="900" alt="Left, a window on a dark purple wallpaper in which an article about medieval scrolls is scrolled inside an amber border; right, the captured image growing downwards until the whole article stands as one long page">
 </p>
 
-Capturing a page taller than its window on Wayland usually means taking several screenshots as you scroll and joining them by hand. Fixed headers and footers repeat across each join and cut through text or drawings, while scrolling too far leaves lines out.
+Capturing a page larger than its window on Wayland usually means taking several screenshots and joining them by hand. Fixed headers, footers, and floating controls repeat across each join and cut through text or drawings, faded panel edges smear across sharp lines, and scrolling too far leaves content out.
 
-A *rotulus* is a medieval scroll written along its length and read by unrolling it downwards. `rotulus scroll` asks for a region with `slurp`, then captures in the background while you scroll. It does not scroll the window and needs nothing from the application: it works from the pixels on screen. Between frames it finds how far the page moved and adds only the new rows, without the mouse pointer. Scrolling back up at an easy pace repeats nothing, and fixed headers and footers are recognised and kept once.
+A *rotulus* is a medieval scroll written along its length and read by unrolling it. `rotulus scroll` asks for a region with `slurp`, then listens for screen changes in one capture session while you scroll. It does not scroll the window and needs nothing from the application: it works from the pixels on screen. It requests pointer-free captures from the compositor (which keeps hardware cursors out of every shot and scroll; software cursors composited into the display remain visible).
+
+The capture engine chooses its strategy automatically per frame with no caller flags:
+
+- **Every direction:** scrolls down, up, sideways, and diagonally, keeping unseen corners transparent rather than guessing.
+- **Exact first, approximate when needed:** exact anchor matching handles crisp desktop content pixel for pixel, and two-axis phase correlation follows pages scrolling inside compressed video or fractional-scale windows (marking averaged parts in JSON).
+- **Clean edges and fixed chrome:** keeps each pixel from its clearest sighting near the middle of the view so faded scroll edges stay sharp, and detects fixed headers, footers, and floating controls so they appear once instead of smearing across the page.
+- **Bounded memory and low idle cost:** tiles compress with LZ4 and spill to an unlinked cache file to stay well under 100 MB however long the page grows, and change-driven capture sleeps with near-zero CPU when the screen is still.
 
 <table>
 <tr>
@@ -21,7 +28,7 @@ A *rotulus* is a medieval scroll written along its length and read by unrolling 
 </tr>
 </table>
 
-Two frames must overlap for the page to be followed. The border stays amber while tracking holds and turns rose when two frames do not overlap. Scroll gently back until it turns amber again and nothing is lost. If capture continues from the new place instead, the missing part is recorded as a gap with its position in the JSON result.
+Two frames must prove their alignment before they join. The border stays amber while tracking holds and turns rose when a frame cannot be placed. Scroll back until it turns amber again and nothing is lost; if you later bridge two separate parts, rotulus joins them back into one. When capture continues elsewhere and a join cannot be proven, rotulus keeps the parts separate, records the gap in JSON, and by default separates them with a break bar carrying plain text and a Data Matrix code (`--no-marks` omits the bar, and `rotulus unmark` strips verified bars later without re-capturing).
 
 <table>
 <tr>
@@ -41,9 +48,9 @@ rotulus scroll       # choose a region with slurp, then scroll
 rotulus scroll       # run again to finish and write the picture
 ```
 
-Because `rotulus scroll` starts a capture and a second run finishes it, one Hyprland binding does both: `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. `rotulus finish` also ends a capture, and `rotulus cancel` discards it.
+Because `rotulus scroll` starts a capture and a second run finishes it, one Hyprland binding does both: `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. `rotulus finish` also ends a capture, `rotulus cancel` discards it, and `rotulus status` reports an active session.
 
-Output is lossless: JPEG XL when `cjxl` is installed, PNG otherwise, saved in `~/Pictures/Screenshots` by default (`-o page.png` picks a file). `rotulus shot` captures a region once with the same output options; see `rotulus --help` for the rest.
+Output is lossless and streamed row by row through built-in `libjxl` and `libpng` (`auto` chooses JPEG XL where it compresses strongly inside the memory cap and PNG on very large or wide transparent pages), saved under `~/Pictures/Screenshots` with collision-safe timestamps by default (`-o page.png` or `-o page.jxl` picks a file). `rotulus shot` captures a region once, `rotulus unmark IMAGE -o OUT` strips break bars from a finished picture, and `rotulus doctor` checks compositor protocols and cache writability; see `rotulus --help` for all options.
 
 ## Strips and JSON
 
@@ -51,17 +58,17 @@ Output is lossless: JPEG XL when `cjxl` is installed, PNG otherwise, saved in `~
 rotulus scroll --strips-dir pages --result-json page.json
 ```
 
-`--strips-dir` also cuts the picture into PNG pages at blank rows so lines of text stay whole; where no blank row is near, neighbouring pages overlap a little instead. `--result-json` writes the size, gaps and pages so OCR programs can read them in order; [fari](https://github.com/11xx/fari), a read-aloud tool, uses this output. See [doc/contract.md](doc/contract.md) for the JSON format and session protocol.
+`--strips-dir` cuts captured parts into lossless PNG pages at quiet rows (never including break bars) and writes `strips.json` before encoding the archive picture so OCR consumers can begin immediately; where no blank row is near, neighbouring strips overlap slightly instead. `--result-json` writes the final dimensions, parts, gaps, and strips atomically once the archive finishes; [fari](https://github.com/11xx/fari), a read-aloud tool, consumes this record. See [doc/contract.md](doc/contract.md) for the JSON schemas, exit codes, and session protocol.
 
 <p align="center">
   <img src="docs/images/strips.webp" width="900" alt="The captured article cut into three PNG pages placed side by side on a dark wallpaper, each cut falling on a blank row between paragraphs and drawings">
 </p>
 
-## Install
+## Install and Library
 
-Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus layer shell for the border; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. At run time it uses `slurp` to choose a region (`cjxl` is optional).
+Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus layer shell for the border; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. At run time it uses `slurp` to choose a region.
 
-Building needs a C11 compiler, `make`, `pkg-config`, `wayland-scanner`, `wayland-protocols`, `libpng`, and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur) and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz and others).
+Building needs a C11 compiler, `make`, `pkg-config`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, `libjxl` (with `libjxl_threads`), and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
 
 ```sh
 for repo in umber gishur umber-shell rotulus; do
@@ -69,6 +76,8 @@ for repo in umber gishur umber-shell rotulus; do
     make -C $repo install PREFIX="$HOME/.local"
 done
 ```
+
+`make install` installs the `rotulus` binary along with the C11/C++26 static library `librotulus.a`, public headers under `include/rotulus/`, and `rotulus.pc` (`pkg-config --cflags --static --libs rotulus`).
 
 `docs/pictures/run.sh` regenerates the pictures above from real captures and fails unless the scroll captures match the page pixel for pixel.
 
