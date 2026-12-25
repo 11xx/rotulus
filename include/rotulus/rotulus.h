@@ -76,6 +76,15 @@ typedef struct rot_image {
     uint8_t *rgba;
 } rot_image;
 
+/* Four bytes a pixel as a compositor hands them over: R, G, B, unused or B, G, R, unused. Always borrowed. */
+typedef struct rot_frame {
+    uint32_t width;
+    uint32_t height;
+    size_t stride;
+    const uint8_t *pixels;
+    bool bgr;
+} rot_frame;
+
 typedef struct rot_gap {
     uint32_t after_y;
     uint32_t rejected_frames;

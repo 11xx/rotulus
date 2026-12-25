@@ -34,10 +34,26 @@ PROTO_OBJS = \
 	build/proto/xdg-output-unstable-v1.o \
 	build/proto/wlr-screencopy-unstable-v1.o
 
+ENGINE_SRCS := $(wildcard src/engine/*.c)
+ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engine/test_*.c))
+ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 libjxl libjxl_threads)
+ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4 libjxl libjxl_threads)
+
 CORE_SRCS = src/image.c src/strips.c src/align.c
 APP_SRCS = $(CORE_SRCS) src/config.c src/cursor.c src/session.c src/wayland_capture.c src/overlay.c src/main.c
 
-.PHONY: all check core-test sanitized corpus install clean
+# Every tests/engine/test_NAME.c is one program linked with the whole engine, plain and sanitized.
+build/engine:
+	mkdir -p build/engine
+
+build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(wildcard src/engine/*.h) $(wildcard tests/engine/*.h) src/image.c include/rotulus/rotulus.h | build/engine
+	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $(PKG_USH_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+
+engine-test: $(ENGINE_TESTS)
+	set -e; for t in $(ENGINE_TESTS); do echo "== $$t"; $$t; $$t.asan; done
+
+.PHONY: engine-test all check core-test sanitized corpus install clean
 
 all: build/rotulus
 
