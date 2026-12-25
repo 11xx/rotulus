@@ -5,11 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/*
- * Native ECC 200 Data Matrix encoder and exact verifier (ISO/IEC 16022).
- * Supports square symbols from 10x10 to 26x26 (1x1 data region) and 32x32 (2x2 regions),
- * ASCII encodation with digit-pair packing, and Reed-Solomon over GF(256) poly 301.
- */
+/* Native ECC 200 Data Matrix encoder and exact verifier (ISO/IEC 16022).
+ * Supports 10x10..26x26 (1x1) and 32x32 (2x2), ASCII/digit-pair packing, RS over GF(256) poly 301. */
 
 enum {
     ROT_DM_MAX_DIM = 32,

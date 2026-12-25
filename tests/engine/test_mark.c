@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -229,7 +230,7 @@ static void test_scales_and_single_pixel_flip(void) {
         assert(found[0].mark.break_count == mark.break_count);
         assert(found[0].mark.lost_frames == mark.lost_frames);
         assert(found[0].mark.rows_above == mark.rows_above);
-        free(found);
+        rot_marks_free(found);
 
         /* Flip one pixel in the Data Matrix plate (quiet zone and interior): must not report intact. */
         uint32_t mod_px = bar_h / 40U;
@@ -351,7 +352,7 @@ static void test_two_bars_and_embedded_picture(void) {
 
 static void test_width_thresholds_and_determinism(void) {
     const rot_mark mark = {.break_number = 1, .break_count = 3, .lost_frames = 1, .rows_above = 512};
-    const uint32_t widths[] = {40U, 79U, 80U, 120U, 239U, 240U, 320U, 400U, 900U, 8000U};
+    const uint32_t widths[] = {1U, 2U, 3U, 4U, 15U, 16U, 40U, 79U, 80U, 120U, 239U, 240U, 320U, 400U, 900U, 8000U};
 
     for (size_t i = 0; i < sizeof widths / sizeof widths[0]; ++i) {
         uint32_t w = widths[i];
@@ -495,6 +496,188 @@ static void test_error_paths(void) {
     mem_source ms = {.width = 200U, .height = 200U, .fail_status = ROT_ERR_IO};
     rot_row_source failing = {.width = 200U, .height = 200U, .context = &ms, .read = mem_source_read};
     assert(rot_marks_find(&failing, &found, &count) == ROT_ERR_IO);
+    rot_marks_free(NULL);
+}
+
+typedef struct draw_worker_arg {
+    uint32_t width;
+    double scale;
+    rot_mark mark;
+    const uint8_t *expected;
+    size_t bytes;
+} draw_worker_arg;
+
+static void *draw_worker_main(void *opaque) {
+    const draw_worker_arg *arg = opaque;
+    size_t stride = (size_t)arg->width * 4U;
+    uint8_t *buf = malloc(arg->bytes);
+    assert(buf != NULL);
+    for (int i = 0; i < 4; ++i) {
+        assert(rot_mark_draw(&arg->mark, arg->width, arg->scale, buf, stride) == ROT_OK);
+        assert(memcmp(buf, arg->expected, arg->bytes) == 0);
+    }
+    free(buf);
+    return NULL;
+}
+
+static void test_concurrent_draw(void) {
+    const uint32_t widths[8] = {320U, 640U, 900U, 1200U, 900U, 480U, 1024U, 800U};
+    const double scales[8] = {1.0, 1.5, 1.0, 2.0, 2.0, 1.0, 1.25, 1.5};
+    draw_worker_arg args[8];
+    uint8_t *refs[8];
+    pthread_t threads[8];
+
+    for (size_t i = 0; i < 8U; ++i) {
+        rot_mark m = {
+            .break_number = (uint32_t)(i + 1U),
+            .break_count = 8U,
+            .lost_frames = (uint32_t)(i * 2U),
+            .rows_above = (uint32_t)(1000U + i * 250U),
+        };
+        uint32_t h = rot_mark_height(widths[i], scales[i]);
+        size_t stride = (size_t)widths[i] * 4U;
+        size_t bytes = (size_t)h * stride;
+        refs[i] = malloc(bytes);
+        assert(refs[i] != NULL);
+        assert(rot_mark_draw(&m, widths[i], scales[i], refs[i], stride) == ROT_OK);
+        args[i] = (draw_worker_arg){
+            .width = widths[i],
+            .scale = scales[i],
+            .mark = m,
+            .expected = refs[i],
+            .bytes = bytes,
+        };
+    }
+    for (size_t i = 0; i < 8U; ++i) {
+        assert(pthread_create(&threads[i], NULL, draw_worker_main, &args[i]) == 0);
+    }
+    for (size_t i = 0; i < 8U; ++i) {
+        assert(pthread_join(threads[i], NULL) == 0);
+        free(refs[i]);
+    }
+}
+
+static void test_embedded_nul_payload_rejected(void) {
+    uint32_t w = 320U;
+    uint32_t h = rot_mark_height(w, 1.0);
+    size_t stride = (size_t)w * 4U;
+    uint8_t *buf = malloc((size_t)h * stride);
+    assert(buf != NULL);
+
+    const rot_mark valid = {.break_number = 1, .break_count = 1, .lost_frames = 0, .rows_above = 0};
+    assert(rot_mark_draw(&valid, w, 1.0, buf, stride) == ROT_OK);
+
+    static const char spoof[] = "rotulus:1:break=1/1;lost=0;above=0\0EXTRA";
+    size_t spoof_len = sizeof spoof - 1U;
+    rot_dm_symbol sym = {0};
+    assert(rot_dm_encode(spoof, spoof_len, &sym));
+    char decoded[128] = {0};
+    size_t decoded_len = 0;
+    assert(rot_dm_decode(&sym, decoded, sizeof decoded, &decoded_len));
+    assert(decoded_len == spoof_len && strlen(decoded) < decoded_len);
+
+    /* Overwrite the Data Matrix plate with the embedded-NUL symbol. */
+    uint32_t mod_px = h / 40U;
+    uint32_t plate_mod = sym.cols <= 26U ? 30U : 34U;
+    uint32_t plate_size = plate_mod * mod_px;
+    uint32_t plate_x = 6U * mod_px;
+    uint32_t plate_y = (h - plate_size) / 2U;
+    for (uint32_t y = plate_y; y < plate_y + plate_size; ++y) {
+        uint8_t *row = buf + (size_t)y * stride;
+        for (uint32_t x = plate_x; x < plate_x + plate_size; ++x) {
+            row[(size_t)x * 4U + 0U] = 255U;
+            row[(size_t)x * 4U + 1U] = 255U;
+            row[(size_t)x * 4U + 2U] = 255U;
+            row[(size_t)x * 4U + 3U] = 255U;
+        }
+    }
+    uint32_t dm_x = plate_x + ((plate_mod - sym.cols) / 2U) * mod_px;
+    uint32_t dm_y = plate_y + ((plate_mod - sym.rows) / 2U) * mod_px;
+    for (uint8_t r = 0; r < sym.rows; ++r) {
+        for (uint8_t c = 0; c < sym.cols; ++c) {
+            if (rot_dm_get(&sym, r, c) == 0U) {
+                continue;
+            }
+            for (uint32_t dy = 0; dy < mod_px; ++dy) {
+                uint8_t *row = buf + (size_t)(dm_y + r * mod_px + dy) * stride;
+                for (uint32_t dx = 0; dx < mod_px; ++dx) {
+                    uint32_t x = dm_x + c * mod_px + dx;
+                    row[(size_t)x * 4U + 0U] = 28U;
+                    row[(size_t)x * 4U + 1U] = 32U;
+                    row[(size_t)x * 4U + 2U] = 38U;
+                    row[(size_t)x * 4U + 3U] = 255U;
+                }
+            }
+        }
+    }
+
+    mem_source ms;
+    rot_row_source src = make_mem_source(&ms, buf, w, h, stride);
+    rot_mark_found *found = NULL;
+    size_t count = 99U;
+    assert(rot_marks_find(&src, &found, &count) == ROT_OK);
+    assert(count == 0U && found == NULL);
+    free(buf);
+}
+
+typedef struct wide_adv_source {
+    uint32_t width;
+    uint32_t height;
+    uint32_t bar_y;
+    uint32_t bar_h;
+    const uint8_t *bar_rgba;
+    uint64_t total_rows_read;
+} wide_adv_source;
+
+static rot_status wide_adv_read(void *ctx, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
+    wide_adv_source *ws = ctx;
+    ws->total_rows_read += rows;
+    size_t row_bytes = (size_t)ws->width * 4U;
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t gy = y + r;
+        uint8_t *dst = rgba + (size_t)r * stride;
+        if (gy >= ws->bar_y && gy < ws->bar_y + ws->bar_h) {
+            memcpy(dst, ws->bar_rgba + (size_t)(gy - ws->bar_y) * row_bytes, row_bytes);
+            continue;
+        }
+        /* Alternate outer_edge and ink rows to trigger candidate edges on every even row. */
+        uint8_t c0 = ((gy & 1U) == 0U) ? 250U : 28U;
+        uint8_t c1 = ((gy & 1U) == 0U) ? 248U : 32U;
+        uint8_t c2 = ((gy & 1U) == 0U) ? 244U : 38U;
+        for (uint32_t x = 0; x < ws->width; ++x) {
+            dst[(size_t)x * 4U + 0U] = c0;
+            dst[(size_t)x * 4U + 1U] = c1;
+            dst[(size_t)x * 4U + 2U] = c2;
+            dst[(size_t)x * 4U + 3U] = 255U;
+        }
+    }
+    return ROT_OK;
+}
+
+static void test_wide_image_sliding_band(void) {
+    uint32_t w = 5000U;
+    uint32_t h = 800U;
+    uint32_t bar_y = 350U;
+    uint32_t bar_h = rot_mark_height(w, 1.0);
+    size_t stride = (size_t)w * 4U;
+    uint8_t *bar = malloc((size_t)bar_h * stride);
+    assert(bar != NULL);
+
+    const rot_mark m = {.break_number = 1, .break_count = 1, .lost_frames = 2, .rows_above = 350};
+    assert(rot_mark_draw(&m, w, 1.0, bar, stride) == ROT_OK);
+
+    wide_adv_source ws = {.width = w, .height = h, .bar_y = bar_y, .bar_h = bar_h, .bar_rgba = bar};
+    rot_row_source src = {.width = w, .height = h, .has_unseen = false, .context = &ws, .read = wide_adv_read};
+    rot_mark_found *found = NULL;
+    size_t count = 0;
+    assert(rot_marks_find(&src, &found, &count) == ROT_OK);
+    assert(count == 1U && found[0].rows.y0 == bar_y && found[0].rows.y1 == bar_y + bar_h);
+    assert(found[0].mark.lost_frames == 2U);
+    /* Sliding carry ensures every row is read at most once despite adversarial candidate edges. */
+    assert(ws.total_rows_read == h);
+
+    rot_marks_free(found);
+    free(bar);
 }
 
 int main(void) {
@@ -506,6 +689,9 @@ int main(void) {
     test_two_bars_and_embedded_picture();
     test_width_thresholds_and_determinism();
     test_band_streaming_100mb();
+    test_concurrent_draw();
+    test_embedded_nul_payload_rejected();
+    test_wide_image_sliding_band();
     test_error_paths();
     printf("test_mark: all tests passed\n");
     return 0;

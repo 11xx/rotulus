@@ -460,3 +460,7 @@ rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config
     *out_count = ws.count;
     return ROT_OK;
 }
+
+void rot_strips_free(rot_strip *strips) {
+    free(strips);
+}

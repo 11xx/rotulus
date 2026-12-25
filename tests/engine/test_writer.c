@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,6 +231,12 @@ static void test_format_selection(const char *dir) {
     assert(rot_picture_format("page.out", ROT_FMT_JXL, &huge_rgb) == ROT_FMT_JXL);
     assert(rot_picture_format("page.png", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
     assert(rot_picture_format("-", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
+
+    /* Huge dimensions must not overflow uint64_t into JXL profile 0. */
+    rot_row_source huge_ovf1 = {.width = 1U << 31, .height = 1U << 31, .has_unseen = false};
+    rot_row_source huge_ovf2 = {.width = UINT32_MAX, .height = UINT32_MAX, .has_unseen = false};
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_ovf1) == ROT_FMT_PNG);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_ovf2) == ROT_FMT_PNG);
 
     /* Extensionless ROT_FMT_AUTO actually writes JXL for small RGB and PNG for wide RGBA > 2 MiB. */
     gen_source gs_jxl = {.width = 200U, .height = 200U, .has_unseen = false};
@@ -619,7 +626,8 @@ static void test_strips_fallback_and_cancel(const char *dir) {
     assert(strips[0].cut_kind == ROT_CUT_OVERLAP);
     assert(strips[0].y_end - strips[1].y_start == 16U);
     assert(strips[count - 1U].cut_kind == ROT_CUT_END);
-    free(strips);
+    rot_strips_free(strips);
+    rot_strips_free(NULL);
 
     /* Cancellation between strips cleans up partial strip files. */
     char sdir4[2048];
@@ -868,6 +876,316 @@ static void test_peak_memory(const char *dir) {
     wait_child_ok(lane_b, p4);
 }
 
+static void write_jxl_with_large_box(const char *path, uint32_t w, uint32_t h, const uint8_t *rgba) {
+    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    assert(enc != NULL);
+    assert(JxlEncoderUseBoxes(enc) == JXL_ENC_SUCCESS);
+
+    size_t box_sz = 100U * 1024U;
+    uint8_t *box = malloc(box_sz);
+    assert(box != NULL);
+    memset(box, 'X', box_sz);
+    assert(JxlEncoderAddBox(enc, "xml ", box, box_sz, JXL_FALSE) == JXL_ENC_SUCCESS);
+    free(box);
+
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = w;
+    info.ysize = h;
+    info.bits_per_sample = 8;
+    info.uses_original_profile = JXL_TRUE;
+    info.num_color_channels = 3;
+    assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
+    JxlColorEncoding ce;
+    JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+    assert(JxlEncoderSetColorEncoding(enc, &ce) == JXL_ENC_SUCCESS);
+
+    JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
+    assert(JxlEncoderSetFrameLossless(fs, JXL_TRUE) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 1) == JXL_ENC_SUCCESS);
+
+    uint8_t *rgb = malloc((size_t)w * h * 3U);
+    assert(rgb != NULL);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        rgb[i * 3U + 0U] = rgba[i * 4U + 0U];
+        rgb[i * 3U + 1U] = rgba[i * 4U + 1U];
+        rgb[i * 3U + 2U] = rgba[i * 4U + 2U];
+    }
+    JxlPixelFormat fmt = {.num_channels = 3U, .data_type = JXL_TYPE_UINT8, .endianness = JXL_NATIVE_ENDIAN};
+    assert(JxlEncoderAddImageFrame(fs, &fmt, rgb, (size_t)w * h * 3U) == JXL_ENC_SUCCESS);
+    free(rgb);
+    JxlEncoderCloseInput(enc);
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    uint8_t out[65536];
+    JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+    while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        uint8_t *next = out;
+        size_t avail = sizeof out;
+        st = JxlEncoderProcessOutput(enc, &next, &avail);
+        size_t produced = (size_t)(next - out);
+        if (produced > 0U) {
+            assert(fwrite(out, 1U, produced, fp) == produced);
+        }
+    }
+    assert(st == JXL_ENC_SUCCESS);
+    assert(fclose(fp) == 0);
+    JxlEncoderDestroy(enc);
+}
+
+static void test_jxl_large_box_and_limits(const char *dir) {
+    /* >64 KiB container metadata box before the codestream must decode cleanly. */
+    uint32_t w = 64U;
+    uint32_t h = 48U;
+    uint8_t *px = make_pattern(w, h, false);
+    char box_path[2048];
+    assert(snprintf(box_path, sizeof box_path, "%s/large_box.jxl", dir) < (int)sizeof box_path);
+    write_jxl_with_large_box(box_path, w, h, px);
+    assert_picture_matches(box_path, w, h, px, false);
+    (void)unlink(box_path);
+    free(px);
+
+    /* Huge JXL header (>65536 width) must be rejected cleanly with ROT_ERR_OVERFLOW. */
+    uint32_t huge_w = 70000U;
+    char huge_jxl[2048];
+    assert(snprintf(huge_jxl, sizeof huge_jxl, "%s/huge_hdr.jxl", dir) < (int)sizeof huge_jxl);
+    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    assert(enc != NULL);
+    assert(JxlEncoderSetCodestreamLevel(enc, 10) == JXL_ENC_SUCCESS);
+    JxlBasicInfo info;
+    JxlEncoderInitBasicInfo(&info);
+    info.xsize = huge_w;
+    info.ysize = 1U;
+    info.bits_per_sample = 8;
+    info.uses_original_profile = JXL_TRUE;
+    info.num_color_channels = 3;
+    assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
+    JxlColorEncoding ce;
+    JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+    assert(JxlEncoderSetColorEncoding(enc, &ce) == JXL_ENC_SUCCESS);
+    JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
+    assert(JxlEncoderSetFrameLossless(fs, JXL_TRUE) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 1) == JXL_ENC_SUCCESS);
+    uint8_t *rgb = calloc(huge_w, 3U);
+    assert(rgb != NULL);
+    JxlPixelFormat fmt = {.num_channels = 3U, .data_type = JXL_TYPE_UINT8, .endianness = JXL_NATIVE_ENDIAN};
+    assert(JxlEncoderAddImageFrame(fs, &fmt, rgb, (size_t)huge_w * 3U) == JXL_ENC_SUCCESS);
+    free(rgb);
+    JxlEncoderCloseInput(enc);
+    FILE *fp = fopen(huge_jxl, "wb");
+    assert(fp != NULL);
+    uint8_t out[65536];
+    JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+    while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        uint8_t *next = out;
+        size_t avail = sizeof out;
+        st = JxlEncoderProcessOutput(enc, &next, &avail);
+        size_t produced = (size_t)(next - out);
+        if (produced > 0U) {
+            assert(fwrite(out, 1U, produced, fp) == produced);
+        }
+    }
+    assert(st == JXL_ENC_SUCCESS);
+    assert(fclose(fp) == 0);
+    JxlEncoderDestroy(enc);
+
+    rot_picture *pic = NULL;
+    rot_row_source src = {0};
+    assert(rot_picture_open(huge_jxl, &pic, &src) == ROT_ERR_OVERFLOW);
+    assert(pic == NULL);
+    (void)unlink(huge_jxl);
+}
+
+static void test_spilled_adam7_png(const char *dir) {
+    /* 2048x2100 RGBA = 17.2 MiB (> 16 MiB spill threshold) with Adam7 interlacing. */
+    uint32_t w = 2048U;
+    uint32_t h = 2100U;
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/spill_adam7.png", dir) < (int)sizeof path);
+
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png_create_info_struct(png);
+    assert(png != NULL && info != NULL);
+    assert(!setjmp(png_jmpbuf(png)));
+    png_init_io(png, fp);
+    png_set_compression_level(png, 1);
+    png_set_IHDR(png, info, w, h, 8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_ADAM7, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+
+    uint8_t *buf = malloc((size_t)w * h);
+    png_bytep *rows = malloc((size_t)h * sizeof *rows);
+    assert(buf != NULL && rows != NULL);
+    for (uint32_t y = 0; y < h; ++y) {
+        rows[y] = buf + (size_t)y * w;
+        for (uint32_t x = 0; x < w; ++x) {
+            rows[y][x] = (uint8_t)((x * 3U + y * 5U) & 255U);
+        }
+    }
+    png_write_image(png, rows);
+    png_write_end(png, NULL);
+    png_destroy_write_struct(&png, &info);
+    fclose(fp);
+    free(rows);
+    free(buf);
+
+    rot_picture *pic = NULL;
+    rot_row_source src = {0};
+    assert(rot_picture_open(path, &pic, &src) == ROT_OK);
+    assert(src.width == w && src.height == h && !src.has_unseen);
+
+    uint8_t *got = malloc((size_t)w * 4U);
+    assert(got != NULL);
+    const uint32_t probe[] = {0U, 1U, 7U, 255U, 1024U, 2099U};
+    for (size_t k = 0; k < sizeof probe / sizeof *probe; ++k) {
+        uint32_t y = probe[k];
+        assert(src.read(src.context, y, 1U, got, (size_t)w * 4U) == ROT_OK);
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t expect = (uint8_t)((x * 3U + y * 5U) & 255U);
+            assert(got[(size_t)x * 4U + 0U] == expect && got[(size_t)x * 4U + 1U] == expect &&
+                   got[(size_t)x * 4U + 2U] == expect && got[(size_t)x * 4U + 3U] == 255U);
+        }
+    }
+    free(got);
+    rot_picture_close(pic);
+    (void)unlink(path);
+}
+
+typedef struct cancel_after_reads_ctx {
+    uint32_t width;
+    uint32_t height;
+    const uint8_t *rgba;
+    uint32_t rows_read;
+    bool armed;
+    bool cancel_now;
+} cancel_after_reads_ctx;
+
+static rot_status cancel_ctx_read(void *opaque, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
+    cancel_after_reads_ctx *c = opaque;
+    size_t row_bytes = (size_t)c->width * 4U;
+    for (uint32_t i = 0; i < rows; ++i) {
+        memcpy(rgba + (size_t)i * stride, c->rgba + (size_t)(y + i) * row_bytes, row_bytes);
+    }
+    c->rows_read += rows;
+    if (c->armed && y + rows >= c->height) {
+        c->cancel_now = true;
+    }
+    return ROT_OK;
+}
+
+static bool cancel_ctx_poll(void *opaque) {
+    const cancel_after_reads_ctx *c = opaque;
+    return c->cancel_now;
+}
+
+static void test_write_cancel_preserves_target(const char *dir) {
+    char sub[2048];
+    assert(snprintf(sub, sizeof sub, "%s/cancel_dir", dir) < (int)sizeof sub);
+    assert(mkdir(sub, 0755) == 0);
+
+    uint32_t w = 128U;
+    uint32_t h = 128U;
+    uint8_t *px = make_pattern(w, h, false);
+    const char *exts[2] = {"png", "jxl"};
+    const rot_image_format fmts[2] = {ROT_FMT_PNG, ROT_FMT_JXL};
+
+    for (size_t f = 0; f < 2U; ++f) {
+        char path[2048];
+        assert(snprintf(path, sizeof path, "%s/target.%s", sub, exts[f]) < (int)sizeof path);
+        write_bytes(path, (const uint8_t *)"ORIGINAL", 8U);
+
+        /* Arm cancellation right after the final row is read so the pre-rename check aborts. */
+        cancel_after_reads_ctx cctx = {.width = w, .height = h, .rgba = px, .armed = true};
+        rot_row_source rs = {.width = w, .height = h, .has_unseen = false, .context = &cctx, .read = cancel_ctx_read};
+        assert(rot_picture_write_cancel(path, fmts[f], &rs, cancel_ctx_poll, &cctx) == ROT_ERR_CANCELLED);
+
+        FILE *fp = fopen(path, "rb");
+        assert(fp != NULL);
+        char got[16] = {0};
+        assert(fread(got, 1U, sizeof got, fp) == 8U);
+        fclose(fp);
+        assert(memcmp(got, "ORIGINAL", 8U) == 0);
+        (void)unlink(path);
+    }
+    assert(count_dir_entries(sub) == 0U);
+    free(px);
+}
+
+static void test_jxl_band_cache_efficiency(const char *dir) {
+    uint32_t w = 1024U;
+    uint32_t h = 256U;
+    uint8_t *px = make_pattern(w, h, false);
+    cancel_after_reads_ctx cctx = {.width = w, .height = h, .rgba = px};
+    rot_row_source rs = {.width = w, .height = h, .has_unseen = false, .context = &cctx, .read = cancel_ctx_read};
+
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/band_cache.jxl", dir) < (int)sizeof path);
+    assert(rot_picture_write(path, ROT_FMT_JXL, &rs) == ROT_OK);
+    /* Without band caching, 8 horizontal 128px tiles would read 8 * 256 = 2048 rows. */
+    assert(cctx.rows_read <= h * 2U);
+    assert_picture_matches(path, w, h, px, false);
+    (void)unlink(path);
+    free(px);
+}
+
+static void test_permissions_and_enospc(const char *dir) {
+    /* Verify output permissions respect umask (not stuck at 0600). */
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        umask(0022);
+        uint8_t *px = make_pattern(64U, 64U, false);
+        mem_source ms = {.width = 64U, .height = 64U, .rgba = px};
+        rot_row_source rs = {.width = 64U, .height = 64U, .has_unseen = false, .context = &ms, .read = mem_read};
+        char p_png[2048];
+        char p_jxl[2048];
+        assert(snprintf(p_png, sizeof p_png, "%s/perm.png", dir) < (int)sizeof p_png);
+        assert(snprintf(p_jxl, sizeof p_jxl, "%s/perm.jxl", dir) < (int)sizeof p_jxl);
+        assert(rot_picture_write(p_png, ROT_FMT_PNG, &rs) == ROT_OK);
+        assert(rot_picture_write(p_jxl, ROT_FMT_JXL, &rs) == ROT_OK);
+        struct stat sb_png;
+        struct stat sb_jxl;
+        assert(stat(p_png, &sb_png) == 0 && (sb_png.st_mode & 0777) == 0644);
+        assert(stat(p_jxl, &sb_jxl) == 0 && (sb_jxl.st_mode & 0777) == 0644);
+        (void)unlink(p_png);
+        (void)unlink(p_jxl);
+        free(px);
+        _exit(0);
+    }
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    /* Verify EFBIG/ENOSPC write failure returns ROT_ERR_NO_SPACE and leaves zero temp files. */
+    char sub[2048];
+    assert(snprintf(sub, sizeof sub, "%s/nospace", dir) < (int)sizeof sub);
+    assert(mkdir(sub, 0755) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        signal(SIGXFSZ, SIG_IGN);
+        struct rlimit rl = {.rlim_cur = 4096U, .rlim_max = 4096U};
+        assert(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+        uint8_t *px = make_pattern(256U, 256U, false);
+        mem_source ms = {.width = 256U, .height = 256U, .rgba = px};
+        rot_row_source rs = {.width = 256U, .height = 256U, .has_unseen = false, .context = &ms, .read = mem_read};
+        char p_png[2048];
+        char p_jxl[2048];
+        assert(snprintf(p_png, sizeof p_png, "%s/full.png", sub) < (int)sizeof p_png);
+        assert(snprintf(p_jxl, sizeof p_jxl, "%s/full.jxl", sub) < (int)sizeof p_jxl);
+        assert(rot_picture_write(p_png, ROT_FMT_PNG, &rs) == ROT_ERR_NO_SPACE);
+        assert(rot_picture_write(p_jxl, ROT_FMT_JXL, &rs) == ROT_ERR_NO_SPACE);
+        free(px);
+        _exit(0);
+    }
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    assert(count_dir_entries(sub) == 0U);
+}
+
 int main(void) {
     char dir[1024];
     make_work_dir(dir, sizeof dir);
@@ -878,6 +1196,11 @@ int main(void) {
     test_failing_source_leaves_no_file(dir);
     test_external_png_variants_and_spill(dir);
     test_spilled_center_first_jxl(dir);
+    test_jxl_large_box_and_limits(dir);
+    test_spilled_adam7_png(dir);
+    test_write_cancel_preserves_target(dir);
+    test_jxl_band_cache_efficiency(dir);
+    test_permissions_and_enospc(dir);
     test_strips(dir);
     test_malformed_files(dir);
 

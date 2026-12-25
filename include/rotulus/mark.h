@@ -7,10 +7,7 @@
 extern "C" {
 #endif
 
-/*
- * The bar drawn where a capture lost its place: everything above and below is real, how far apart is unknown.
- * It says so in words and carries the same facts as a Data Matrix that any reader, and rotulus, can decode.
- */
+/* Break bar drawn where capture lost its place, carrying the same facts in a Data Matrix. */
 typedef struct rot_mark {
     uint32_t break_number; /* 1 for the first break */
     uint32_t break_count;
@@ -30,6 +27,7 @@ typedef struct rot_mark_found {
 
 /* Finds every bar of a lossless picture. Only a bar whose code decodes and whose pixels are intact counts. */
 rot_status rot_marks_find(const rot_row_source *source, rot_mark_found **out, size_t *out_count);
+void rot_marks_free(rot_mark_found *marks);
 
 /* The payload carried by the code, NUL-terminated ASCII, and its inverse. */
 bool rot_mark_encode(const rot_mark *mark, char *buffer, size_t capacity);

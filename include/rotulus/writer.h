@@ -7,10 +7,7 @@
 extern "C" {
 #endif
 
-/*
- * Pictures written and read a band of rows at a time, so a page never has to be in memory whole.
- * A source gives RGBA rows on request, in any order and more than once. Alpha is 0 where nothing was seen.
- */
+/* Row-streaming RGBA source so pages never have to sit in memory whole. Alpha is 0 where unseen. */
 typedef struct rot_row_source {
     uint32_t width;
     uint32_t height;
@@ -22,8 +19,14 @@ typedef struct rot_row_source {
 /* The format rot_picture_write chooses for this source; path may be NULL when choosing an extension first. */
 rot_image_format rot_picture_format(const char *path, rot_image_format format, const rot_row_source *source);
 
+typedef bool (*rot_cancel_fn)(void *ctx);
+
 /* Writes a lossless picture; path "-" is standard output, PNG only. The file appears complete or not at all. */
 rot_status rot_picture_write(const char *path, rot_image_format format, const rot_row_source *source);
+
+/* Same as rot_picture_write, polling cancelled during encoding and before replacing path. */
+rot_status rot_picture_write_cancel(const char *path, rot_image_format format, const rot_row_source *source,
+                                    rot_cancel_fn cancelled, void *cancel_ctx);
 
 /* One PNG per page of text, cut at quiet rows: strip-0001.png and so on. Rows outside `keep` are never included. */
 typedef struct rot_row_range {
@@ -41,6 +44,7 @@ typedef struct rot_strip_config {
 
 rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config *cfg, rot_strip **out_strips,
                             size_t *out_count);
+void rot_strips_free(rot_strip *strips);
 
 /* A PNG or JPEG XL file as a row source. Rows are decoded into the spill directory when they do not fit. */
 typedef struct rot_picture rot_picture;

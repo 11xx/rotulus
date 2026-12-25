@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "engine/writer.h"
+#include "engine/writer_internal.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 
 #include <jxl/decode.h>
+#include <jxl/memory_manager.h>
 #include <png.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,8 +19,13 @@
 enum {
     PICTURE_MEM_LIMIT_BYTES = 16 * 1024 * 1024,
     PICTURE_IO_CHUNK_BYTES = 64 * 1024,
+    PICTURE_IO_MAX_BYTES = 4 * 1024 * 1024,
     PICTURE_BAND_TARGET_BYTES = 2 * 1024 * 1024,
+    PICTURE_MAX_WIDTH = 65536,
+    PICTURE_MAX_HEIGHT = 4000000,
 };
+
+static const uint64_t picture_max_spill_bytes = UINT64_C(4) * 1024U * 1024U * 1024U;
 
 struct rot_picture {
     uint32_t width;
@@ -39,12 +46,20 @@ typedef struct jxl_read_ctx {
     rot_picture *pic;
     bool check_alpha;
     bool failed;
+    rot_status status;
     uint32_t band_rows;
     uint32_t cur_band;
     bool has_band;
     uint8_t *band_buf;
     uint8_t *band_touched;
 } jxl_read_ctx;
+
+static rot_status io_status_from_errno(int err) {
+    if (err == ENOSPC || err == EDQUOT || err == EFBIG) {
+        return ROT_ERR_NO_SPACE;
+    }
+    return ROT_ERR_IO;
+}
 
 static void png_read_silent_error(png_structp png, png_const_charp msg) {
     (void)msg;
@@ -82,6 +97,9 @@ static rot_status pwrite_all(int fd, const uint8_t *src, size_t len, off_t off) 
             if (errno == EINTR) {
                 continue;
             }
+            return io_status_from_errno(errno);
+        }
+        if (n == 0) {
             return ROT_ERR_IO;
         }
         done += (size_t)n;
@@ -90,17 +108,18 @@ static rot_status pwrite_all(int fd, const uint8_t *src, size_t len, off_t off) 
 }
 
 static rot_status mkdir_parents(char *path) {
+    struct stat sb;
     for (size_t i = 1U; path[i] != '\0'; ++i) {
         if (path[i] == '/') {
             path[i] = '\0';
-            if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-                return ROT_ERR_IO;
+            if ((stat(path, &sb) != 0 || !S_ISDIR(sb.st_mode)) && mkdir(path, 0755) != 0 && errno != EEXIST) {
+                return io_status_from_errno(errno);
             }
             path[i] = '/';
         }
     }
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-        return ROT_ERR_IO;
+    if ((stat(path, &sb) != 0 || !S_ISDIR(sb.st_mode)) && mkdir(path, 0755) != 0 && errno != EEXIST) {
+        return io_status_from_errno(errno);
     }
     return ROT_OK;
 }
@@ -149,15 +168,21 @@ static rot_status open_spill_file(uint64_t total_bytes, int *out_fd) {
 
     int fd = mkstemp(tmpl);
     if (fd < 0) {
+        int err = errno;
         free(tmpl);
-        return ROT_ERR_IO;
+        return io_status_from_errno(err);
     }
     (void)unlink(tmpl);
     free(tmpl);
 
-    if (total_bytes > (uint64_t)INT64_MAX || ftruncate(fd, (off_t)total_bytes) != 0) {
+    if (total_bytes > (uint64_t)INT64_MAX) {
         close(fd);
-        return ROT_ERR_IO;
+        return ROT_ERR_OVERFLOW;
+    }
+    if (ftruncate(fd, (off_t)total_bytes) != 0) {
+        int err = errno;
+        close(fd);
+        return io_status_from_errno(err);
     }
     *out_fd = fd;
     return ROT_OK;
@@ -167,11 +192,11 @@ static rot_status picture_alloc_storage(rot_picture *pic, uint32_t width, uint32
     if (width == 0U || height == 0U) {
         return ROT_ERR_IO;
     }
-    if (width > UINT32_MAX / 4U) {
+    if (width > PICTURE_MAX_WIDTH || height > PICTURE_MAX_HEIGHT) {
         return ROT_ERR_OVERFLOW;
     }
     size_t row_stride = (size_t)width * 4U;
-    if ((uint64_t)height > UINT64_MAX / (uint64_t)row_stride) {
+    if ((uint64_t)height > picture_max_spill_bytes / (uint64_t)row_stride) {
         return ROT_ERR_OVERFLOW;
     }
     uint64_t total = (uint64_t)height * (uint64_t)row_stride;
@@ -231,13 +256,14 @@ static rot_status read_png_to_spill(png_structp png, png_read_ctx *ctx, int pass
     rot_picture *pic = ctx->pic;
     size_t row_stride = pic->row_stride;
     uint32_t band_rows = pick_spill_band_rows(pic->width, pic->height);
-    ctx->band_buf = malloc((size_t)band_rows * row_stride);
+    ctx->band_buf = calloc((size_t)band_rows, row_stride);
     if (ctx->band_buf == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
 
     for (int p = 0; p < passes; ++p) {
-        for (uint32_t y0 = 0; y0 < pic->height; y0 += band_rows) {
+        uint32_t y0 = 0;
+        while (y0 < pic->height) {
             uint32_t rows = (pic->height - y0 < band_rows) ? (pic->height - y0) : band_rows;
             size_t bytes = (size_t)rows * row_stride;
             off_t off = (off_t)((uint64_t)y0 * (uint64_t)row_stride);
@@ -258,6 +284,7 @@ static rot_status read_png_to_spill(png_structp png, png_read_ctx *ctx, int pass
             if (st != ROT_OK) {
                 return st;
             }
+            y0 += rows;
         }
     }
     return ROT_OK;
@@ -269,6 +296,7 @@ static rot_status decode_png_body(png_structp png, png_infop info, FILE *fp, png
     }
 
     png_init_io(png, fp);
+    png_set_user_limits(png, PICTURE_MAX_WIDTH, PICTURE_MAX_HEIGHT);
     png_read_info(png, info);
 
     uint32_t w = png_get_image_width(png, info);
@@ -340,9 +368,13 @@ static rot_status decode_png_file(FILE *fp, rot_picture *pic) {
 static rot_status jxl_band_init(jxl_read_ctx *ctx) {
     rot_picture *pic = ctx->pic;
     ctx->band_rows = pick_spill_band_rows(pic->width, pic->height);
-    uint32_t num_bands = (pic->height + ctx->band_rows - 1U) / ctx->band_rows;
+    uint64_t num_bands = ((uint64_t)pic->height + (uint64_t)ctx->band_rows - 1U) / (uint64_t)ctx->band_rows;
+    uint64_t touched_bytes = (num_bands + 7U) / 8U;
+    if (touched_bytes > SIZE_MAX) {
+        return ROT_ERR_OVERFLOW;
+    }
     ctx->band_buf = malloc((size_t)ctx->band_rows * pic->row_stride);
-    ctx->band_touched = calloc((size_t)(num_bands + 7U) / 8U, 1U);
+    ctx->band_touched = calloc((size_t)touched_bytes, 1U);
     if (ctx->band_buf == NULL || ctx->band_touched == NULL) {
         free(ctx->band_buf);
         free(ctx->band_touched);
@@ -410,20 +442,34 @@ static void jxl_image_out_cb(void *opaque, size_t x, size_t y, size_t num_pixels
         return;
     }
     uint32_t band = (uint32_t)y / ctx->band_rows;
-    if (jxl_band_select(ctx, band) != ROT_OK) {
+    rot_status st = jxl_band_select(ctx, band);
+    if (st != ROT_OK) {
         ctx->failed = true;
+        ctx->status = st;
         return;
     }
     size_t rel_y = y - (size_t)band * ctx->band_rows;
     memcpy(ctx->band_buf + rel_y * pic->row_stride + x * 4U, src, bytes);
 }
 
-static rot_status feed_jxl_input(JxlDecoder *dec, FILE *fp, uint8_t *inbuf, size_t *avail, bool *eof) {
+static rot_status feed_jxl_input(JxlDecoder *dec, FILE *fp, uint8_t **inbuf, size_t *cap, size_t *avail, bool *eof) {
     size_t rem = JxlDecoderReleaseInput(dec);
     if (rem > 0U) {
-        memmove(inbuf, inbuf + (*avail - rem), rem);
+        memmove(*inbuf, *inbuf + (*avail - rem), rem);
     }
-    size_t got = fread(inbuf + rem, 1U, PICTURE_IO_CHUNK_BYTES - rem, fp);
+    if (rem == *cap) {
+        if (*cap >= PICTURE_IO_MAX_BYTES) {
+            return ROT_ERR_IO;
+        }
+        size_t next_cap = (*cap <= PICTURE_IO_MAX_BYTES / 2U) ? (*cap * 2U) : PICTURE_IO_MAX_BYTES;
+        uint8_t *grown = realloc(*inbuf, next_cap);
+        if (grown == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
+        *inbuf = grown;
+        *cap = next_cap;
+    }
+    size_t got = fread(*inbuf + rem, 1U, *cap - rem, fp);
     if (ferror(fp)) {
         return ROT_ERR_IO;
     }
@@ -433,26 +479,33 @@ static rot_status feed_jxl_input(JxlDecoder *dec, FILE *fp, uint8_t *inbuf, size
             return ROT_ERR_IO;
         }
         *eof = true;
-        if (rem > 0U && JxlDecoderSetInput(dec, inbuf, rem) != JXL_DEC_SUCCESS) {
+        if (rem > 0U && JxlDecoderSetInput(dec, *inbuf, rem) != JXL_DEC_SUCCESS) {
             return ROT_ERR_IO;
         }
         JxlDecoderCloseInput(dec);
         return ROT_OK;
     }
-    return (JxlDecoderSetInput(dec, inbuf, *avail) == JXL_DEC_SUCCESS) ? ROT_OK : ROT_ERR_IO;
+    return (JxlDecoderSetInput(dec, *inbuf, *avail) == JXL_DEC_SUCCESS) ? ROT_OK : ROT_ERR_IO;
 }
 
 static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
-    uint8_t *inbuf = malloc(PICTURE_IO_CHUNK_BYTES);
+    size_t inbuf_cap = PICTURE_IO_CHUNK_BYTES;
+    uint8_t *inbuf = malloc(inbuf_cap);
     if (inbuf == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
-    JxlDecoder *dec = JxlDecoderCreate(NULL);
+    JxlMemoryManager mm = {
+        .opaque = NULL,
+        .alloc = rot_writer_jxl_alloc,
+        .free = rot_writer_jxl_free,
+    };
+    JxlDecoder *dec = JxlDecoderCreate(&mm);
     if (dec == NULL) {
         free(inbuf);
         return ROT_ERR_NO_MEMORY;
     }
 
+    jxl_read_ctx ctx = {.pic = pic, .status = ROT_OK};
     rot_status st = ROT_ERR_IO;
     if (JxlDecoderSetUnpremultiplyAlpha(dec, JXL_TRUE) != JXL_DEC_SUCCESS ||
         JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
@@ -465,7 +518,6 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
         .endianness = JXL_NATIVE_ENDIAN,
         .align = 0U,
     };
-    jxl_read_ctx ctx = {.pic = pic};
     size_t avail = 0;
     bool eof = false;
     bool got_image = false;
@@ -473,7 +525,7 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
     for (;;) {
         JxlDecoderStatus dst = JxlDecoderProcessInput(dec);
         if (dst == JXL_DEC_NEED_MORE_INPUT) {
-            st = feed_jxl_input(dec, fp, inbuf, &avail, &eof);
+            st = feed_jxl_input(dec, fp, &inbuf, &inbuf_cap, &avail, &eof);
             if (st != ROT_OK) {
                 break;
             }
@@ -498,13 +550,15 @@ static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
             }
         } else if (dst == JXL_DEC_FULL_IMAGE) {
             got_image = true;
-            st = (ctx.failed || jxl_band_flush(&ctx) != ROT_OK) ? ROT_ERR_IO : ROT_OK;
+            rot_status flush_st =
+                ctx.failed ? ((ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO) : jxl_band_flush(&ctx);
+            st = flush_st;
             break;
         } else if (dst == JXL_DEC_SUCCESS) {
-            st = (got_image && !ctx.failed) ? ROT_OK : ROT_ERR_IO;
+            st = (got_image && !ctx.failed) ? ROT_OK : ((ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO);
             break;
         } else {
-            st = ROT_ERR_IO;
+            st = (ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO;
             break;
         }
     }

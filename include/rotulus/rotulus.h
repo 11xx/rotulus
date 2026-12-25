@@ -30,10 +30,11 @@ typedef enum rot_status {
     ROT_ERR_MIXED_SCALE,
     ROT_ERR_CANCELLED,
     ROT_ERR_EMPTY,
+    ROT_ERR_NO_SPACE,
 } rot_status;
 
 enum {
-    ROT_STATUS_COUNT = ROT_ERR_EMPTY + 1,
+    ROT_STATUS_COUNT = ROT_ERR_NO_SPACE + 1,
 };
 
 typedef enum rot_cut_kind {
@@ -94,7 +95,6 @@ const char *rot_cut_kind_name(rot_cut_kind kind);
 
 rot_status rot_image_alloc(uint32_t width, uint32_t height, rot_image *out);
 void rot_image_free(rot_image *img);
-rot_status rot_image_copy(const rot_image *src, rot_image *out);
 rot_status rot_png_read(const char *path, rot_image *out);
 
 #ifdef __cplusplus

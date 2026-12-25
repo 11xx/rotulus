@@ -4,16 +4,12 @@
 
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <umber-shell/plat.h>
-#include <umber.h>
-#include <umber/cpu.h>
-
 #include "engine/datamatrix.h"
+#include "engine/mark_font.h"
 
 #define MARK_RGBA(r, g, b, a) ((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16) | ((uint32_t)(a) << 24))
 
@@ -77,51 +73,6 @@ typedef struct plate_box {
     uint32_t size;
     uint32_t plate_modules;
 } plate_box;
-
-/* Process-wide font discovery and CPU rasteriser cache, released at exit for leak-free runs. */
-typedef struct text_cache {
-    bool ready;
-    ush_font_set fonts;
-    umber *measure;
-    umber_cpu *cpu;
-} text_cache;
-
-static pthread_mutex_t text_cache_mu = PTHREAD_MUTEX_INITIALIZER;
-static text_cache shared_text_cache = {0};
-
-static void text_cache_cleanup(void) {
-    pthread_mutex_lock(&text_cache_mu);
-    umber_cpu_close(shared_text_cache.cpu);
-    umber_close(shared_text_cache.measure);
-    ush_font_set_deinit(&shared_text_cache.fonts);
-    shared_text_cache = (text_cache){0};
-    pthread_mutex_unlock(&text_cache_mu);
-}
-
-static void text_cache_ensure_locked(void) {
-    if (shared_text_cache.ready) {
-        return;
-    }
-    shared_text_cache.ready = true;
-    (void)atexit(text_cache_cleanup);
-
-    ush_font_discover_config fcfg = {0};
-    if (ush_fonts_discover(&fcfg, &shared_text_cache.fonts) != USH_OK || shared_text_cache.fonts.count == 0) {
-        ush_font_set_deinit(&shared_text_cache.fonts);
-        return;
-    }
-
-    char why[128] = "";
-    int count = (int)shared_text_cache.fonts.count;
-    shared_text_cache.measure = umber_open(NULL, shared_text_cache.fonts.faces, count, why, sizeof why);
-    shared_text_cache.cpu = umber_cpu_open(shared_text_cache.fonts.faces, count, why, sizeof why);
-    if (shared_text_cache.measure == NULL || shared_text_cache.cpu == NULL) {
-        umber_cpu_close(shared_text_cache.cpu);
-        umber_close(shared_text_cache.measure);
-        shared_text_cache.cpu = NULL;
-        shared_text_cache.measure = NULL;
-    }
-}
 
 static double clamp_scale(double scale) {
     if (scale < 1.0) {
@@ -270,11 +221,13 @@ static void paint_chrome(const mark_layout *lo, uint8_t *rgba, size_t stride) {
     if (lo->mode == MARK_MODE_PATTERN_ONLY) {
         uint32_t mid_y = lo->height / 2U;
         uint32_t bar_h = b * 2U;
-        uint32_t pad = lo->width >= 16U ? 6U : 2U;
+        uint32_t pad = lo->width >= 16U ? 6U : (lo->width >= 6U ? 2U : 0U);
         if (bar_h < 2U) {
             bar_h = 2U;
         }
-        fill_span(rgba, stride, pad, mid_y - bar_h / 2U, lo->width - pad * 2U, bar_h, active_look.accent);
+        if (lo->width > pad * 2U) {
+            fill_span(rgba, stride, pad, mid_y - bar_h / 2U, lo->width - pad * 2U, bar_h, active_look.accent);
+        }
     }
 }
 
@@ -332,7 +285,42 @@ static void paint_datamatrix(const mark_layout *lo, const rot_dm_symbol *sym, co
     paint_plate_brackets(lo, plate, rgba, stride);
 }
 
-static void pick_words(umber *measure, float text_w, float head_sz, float sub_sz, uint32_t lost, char *line1,
+static bool copy_checked(char *dst, size_t cap, const char *src) {
+    int n = snprintf(dst, cap, "%s", src);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static void format_sub_candidates(uint32_t lost, char subs[3][160]) {
+    int n0 = 0;
+    int n1 = 0;
+    int n2 = 0;
+    if (lost == 0U) {
+        n0 = snprintf(subs[0], 160U, "What follows is real, but rows may be missing in between.");
+        n1 = snprintf(subs[1], 160U, "What follows is real; rows may be missing.");
+        n2 = snprintf(subs[2], 160U, "Rows may be missing here.");
+    } else if (lost == 1U) {
+        n0 = snprintf(subs[0], 160U,
+                      "What follows is real, but rows may be missing in between. 1 frame could not be placed.");
+        n1 = snprintf(subs[1], 160U, "Rows may be missing in between. 1 frame lost.");
+        n2 = snprintf(subs[2], 160U, "Rows may be missing, 1 frame lost.");
+    } else {
+        n0 = snprintf(subs[0], 160U,
+                      "What follows is real, but rows may be missing in between. %u frames could not be placed.", lost);
+        n1 = snprintf(subs[1], 160U, "Rows may be missing in between. %u frames lost.", lost);
+        n2 = snprintf(subs[2], 160U, "Rows may be missing, %u frames lost.", lost);
+    }
+    if (n0 < 0 || (size_t)n0 >= 160U) {
+        subs[0][0] = '\0';
+    }
+    if (n1 < 0 || (size_t)n1 >= 160U) {
+        subs[1][0] = '\0';
+    }
+    if (n2 < 0 || (size_t)n2 >= 160U) {
+        subs[2][0] = '\0';
+    }
+}
+
+static void pick_words(float text_w, const mf_style *head_style, const mf_style *sub_style, uint32_t lost, char *line1,
                        size_t cap1, char *line2, size_t cap2) {
     static const char *const heads[2] = {
         "The capture lost its place here",
@@ -340,183 +328,113 @@ static void pick_words(umber *measure, float text_w, float head_sz, float sub_sz
     };
     line1[0] = '\0';
     for (size_t i = 0; i < 2U; ++i) {
-        umber_extent ex = umber_measure(measure, heads[i], (uint32_t)strlen(heads[i]), head_sz, 600,
-                                        USH_FONT_FAMILY_SANS, 0.0f, NULL, 0);
-        if (ex.width <= text_w) {
-            snprintf(line1, cap1, "%s", heads[i]);
+        if (mf_measure_text(heads[i], strlen(heads[i]), head_style) <= text_w) {
+            if (!copy_checked(line1, cap1, heads[i])) {
+                line1[0] = '\0';
+            }
             break;
         }
     }
     if (line1[0] == '\0') {
-        umber_ellipsize(measure, heads[1], (uint32_t)strlen(heads[1]), head_sz, 600, USH_FONT_FAMILY_SANS, text_w,
-                        UMBER_ELLIPSIZE_END, line1, cap1, NULL);
+        mf_ellipsize_text(heads[1], text_w, head_style, line1, cap1);
     }
 
     char subs[3][160];
-    if (lost == 0U) {
-        snprintf(subs[0], sizeof subs[0], "What follows is real, but rows may be missing in between.");
-        snprintf(subs[1], sizeof subs[1], "What follows is real; rows may be missing.");
-        snprintf(subs[2], sizeof subs[2], "Rows may be missing here.");
-    } else if (lost == 1U) {
-        snprintf(subs[0], sizeof subs[0],
-                 "What follows is real, but rows may be missing in between. 1 frame could not be placed.");
-        snprintf(subs[1], sizeof subs[1], "Rows may be missing in between. 1 frame lost.");
-        snprintf(subs[2], sizeof subs[2], "Rows may be missing, 1 frame lost.");
-    } else {
-        snprintf(subs[0], sizeof subs[0],
-                 "What follows is real, but rows may be missing in between. %u frames could not be placed.", lost);
-        snprintf(subs[1], sizeof subs[1], "Rows may be missing in between. %u frames lost.", lost);
-        snprintf(subs[2], sizeof subs[2], "Rows may be missing, %u frames lost.", lost);
-    }
+    format_sub_candidates(lost, subs);
     line2[0] = '\0';
     for (size_t i = 0; i < 3U; ++i) {
-        umber_extent ex = umber_measure(measure, subs[i], (uint32_t)strlen(subs[i]), sub_sz, 400, USH_FONT_FAMILY_SANS,
-                                        0.0f, NULL, 0);
-        if (ex.width <= text_w) {
-            snprintf(line2, cap2, "%s", subs[i]);
+        if (subs[i][0] != '\0' && mf_measure_text(subs[i], strlen(subs[i]), sub_style) <= text_w) {
+            if (!copy_checked(line2, cap2, subs[i])) {
+                line2[0] = '\0';
+            }
             break;
         }
     }
-    if (line2[0] == '\0') {
-        umber_ellipsize(measure, subs[2], (uint32_t)strlen(subs[2]), sub_sz, 400, USH_FONT_FAMILY_SANS, text_w,
-                        UMBER_ELLIPSIZE_END, line2, cap2, NULL);
+    if (line2[0] == '\0' && subs[2][0] != '\0') {
+        mf_ellipsize_text(subs[2], text_w, sub_style, line2, cap2);
     }
 }
 
-static uint32_t build_word_commands(const mark_layout *lo, const rot_mark *mark, umber *measure, uint32_t region_w,
-                                    uint32_t region_h, char line1[128], char line2[160], char badge[48],
-                                    umber_command cmds[5]) {
-    float m = (float)lo->mod_px;
-    float b = (float)lo->border_px;
-    float head_sz = (lo->show_badge ? 7.5f : 6.75f) * m;
-    float sub_sz = (lo->show_badge ? 6.25f : 5.5f) * m;
-    float badge_sz = 5.75f * m;
+static void paint_words(const mark_layout *lo, const rot_mark *mark, const plate_box *plate, uint8_t *rgba,
+                        size_t stride) {
+    uint32_t m_u = lo->mod_px;
+    uint32_t b_u = lo->border_px;
+    uint32_t sep_x = plate->x + plate->size + (lo->show_badge ? m_u * 8U : m_u * 5U);
+    uint32_t text_x = sep_x + b_u + (lo->show_badge ? m_u * 7U : m_u * 5U);
+    uint32_t region_y = lo->chrome_px + b_u * 2U;
+    if (text_x + m_u * 12U >= lo->width || region_y * 2U >= lo->height) {
+        return;
+    }
 
-    badge[0] = '\0';
-    umber_extent badge_ex = {0};
+    fill_span(rgba, stride, sep_x, plate->y + m_u, b_u, plate->size - m_u * 2U, active_look.rule);
+
+    uint32_t region_w = lo->width - text_x - m_u * 4U;
+    uint32_t region_h = lo->height - region_y * 2U;
+    float m = (float)m_u;
+    float b = (float)b_u;
+    mf_style head_style = {
+        .em_px = (lo->show_badge ? 7.75f : 7.0f) * m,
+        .bold = true,
+        .mono = false,
+        .color = active_look.ink,
+    };
+    mf_style sub_style = {
+        .em_px = (lo->show_badge ? 6.5f : 5.75f) * m,
+        .bold = false,
+        .mono = false,
+        .color = active_look.sub_text,
+    };
+    mf_style badge_style = {
+        .em_px = 6.0f * m,
+        .bold = true,
+        .mono = true,
+        .color = active_look.accent,
+    };
+
+    char badge[48] = "";
+    float badge_text_w = 0.0f;
     float badge_box_w = 0.0f;
     bool draw_badge = false;
     if (lo->show_badge && mark->break_count > 0U) {
-        snprintf(badge, 48U, "Break %u of %u", mark->break_number, mark->break_count);
-        badge_ex =
-            umber_measure(measure, badge, (uint32_t)strlen(badge), badge_sz, 600, USH_FONT_FAMILY_MONO, 0.0f, NULL, 0);
-        badge_box_w = ceilf(badge_ex.width) + 9.0f * m;
-        if ((float)region_w > badge_box_w + 120.0f * m) {
-            draw_badge = true;
+        int n = snprintf(badge, sizeof badge, "Break %u of %u", mark->break_number, mark->break_count);
+        if (n > 0 && (size_t)n < sizeof badge) {
+            badge_text_w = mf_measure_text(badge, (size_t)n, &badge_style);
+            badge_box_w = ceilf(badge_text_w) + 9.0f * m;
+            if ((float)region_w > badge_box_w + 120.0f * m) {
+                draw_badge = true;
+            }
         }
     }
 
     float text_w = draw_badge ? ((float)region_w - badge_box_w - 10.0f * m) : ((float)region_w - 4.0f * m);
-    pick_words(measure, text_w - 4.0f * m, head_sz, sub_sz, mark->lost_frames, line1, 128U, line2, 160U);
+    char line1[128];
+    char line2[160];
+    pick_words(text_w - 4.0f * m, &head_style, &sub_style, mark->lost_frames, line1, sizeof line1, line2, sizeof line2);
 
-    uint32_t n = 0;
-    cmds[n++] = (umber_command){
-        .kind = UMBER_FILL,
-        .x = 0.0f,
-        .y = 0.0f,
-        .w = (float)region_w,
-        .h = (float)region_h,
-        .colour = active_look.bg,
+    mf_canvas cv = {
+        .rgba = rgba + (size_t)region_y * stride + (size_t)text_x * 4U,
+        .width = region_w,
+        .height = region_h,
+        .stride = stride,
     };
     float mid = (float)region_h * 0.5f;
     if (line1[0] != '\0') {
-        cmds[n++] = (umber_command){
-            .kind = UMBER_TEXT,
-            .x = 0.0f,
-            .y = mid - (lo->show_badge ? 9.0f : 8.0f) * m,
-            .w = text_w,
-            .h = 11.0f * m,
-            .colour = active_look.ink,
-            .p = {head_sz, 600.0f, 0.0f, 0.0f},
-            .ref = USH_FONT_FAMILY_SANS,
-            .length = (uint32_t)strlen(line1),
-            .text = line1,
-        };
+        float y1 = mid - (lo->show_badge ? 4.4f : 3.8f) * m + 0.36f * head_style.em_px;
+        mf_draw_text(&cv, 0.0f, y1, text_w, line1, strlen(line1), &head_style);
     }
     if (line2[0] != '\0') {
-        cmds[n++] = (umber_command){
-            .kind = UMBER_TEXT,
-            .x = 0.0f,
-            .y = mid + (lo->show_badge ? 2.5f : 1.5f) * m,
-            .w = text_w,
-            .h = 10.0f * m,
-            .colour = active_look.sub_text,
-            .p = {sub_sz, 400.0f, 0.0f, 0.0f},
-            .ref = USH_FONT_FAMILY_SANS,
-            .length = (uint32_t)strlen(line2),
-            .text = line2,
-        };
+        float y2 = mid + (lo->show_badge ? 5.6f : 4.8f) * m + 0.36f * sub_style.em_px;
+        mf_draw_text(&cv, 0.0f, y2, text_w, line2, strlen(line2), &sub_style);
     }
     if (draw_badge) {
         float box_h = 12.0f * m;
         float box_x = (float)region_w - badge_box_w - 4.0f * m;
         float box_y = mid - box_h * 0.5f;
-        float radius = 1.5f * m;
-        cmds[n++] = (umber_command){
-            .kind = UMBER_BORDER,
-            .x = box_x,
-            .y = box_y,
-            .w = badge_box_w,
-            .h = box_h,
-            .radii = {radius, radius, radius, radius},
-            .colour = active_look.rule,
-            .p = {b, 0.0f, 0.0f, 0.0f},
-        };
-        cmds[n++] = (umber_command){
-            .kind = UMBER_TEXT,
-            .x = box_x + 4.5f * m,
-            .y = box_y,
-            .w = badge_ex.width + 4.0f * m,
-            .h = box_h,
-            .colour = active_look.accent,
-            .p = {badge_sz, 600.0f, 0.0f, 0.0f},
-            .ref = USH_FONT_FAMILY_MONO,
-            .length = (uint32_t)strlen(badge),
-            .text = badge,
-        };
+        mf_draw_rounded_border(&cv, box_x, box_y, badge_box_w, box_h, 1.5f * m, b, active_look.rule);
+        float bx = box_x + (badge_box_w - badge_text_w) * 0.5f;
+        float by = mid + 0.36f * badge_style.em_px;
+        mf_draw_text(&cv, bx, by, badge_text_w + 4.0f * m, badge, strlen(badge), &badge_style);
     }
-    return n;
-}
-
-static void paint_words(const mark_layout *lo, const rot_mark *mark, const plate_box *plate, uint8_t *rgba,
-                        size_t stride) {
-    uint32_t m = lo->mod_px;
-    uint32_t b = lo->border_px;
-    uint32_t sep_x = plate->x + plate->size + (lo->show_badge ? m * 8U : m * 5U);
-    fill_span(rgba, stride, sep_x, plate->y + m, b, plate->size - m * 2U, active_look.rule);
-
-    uint32_t text_x = sep_x + b + (lo->show_badge ? m * 7U : m * 5U);
-    uint32_t region_y = lo->chrome_px + b * 2U;
-    if (text_x + m * 12U >= lo->width || region_y * 2U >= lo->height) {
-        return;
-    }
-
-    pthread_mutex_lock(&text_cache_mu);
-    text_cache_ensure_locked();
-    if (shared_text_cache.measure != NULL && shared_text_cache.cpu != NULL) {
-        uint32_t region_w = lo->width - text_x - m * 4U;
-        uint32_t region_h = lo->height - region_y * 2U;
-        char line1[128];
-        char line2[160];
-        char badge[48];
-        umber_command cmds[5];
-        uint32_t cmd_count =
-            build_word_commands(lo, mark, shared_text_cache.measure, region_w, region_h, line1, line2, badge, cmds);
-        umber_frame frame = {
-            .commands = cmds,
-            .count = cmd_count,
-            .clear = active_look.bg,
-        };
-        umber_cpu_target target = {
-            .pixels = rgba + (size_t)region_y * stride + (size_t)text_x * 4U,
-            .width = (int)region_w,
-            .height = (int)region_h,
-            .stride = stride,
-            .format = UMBER_CPU_FORMAT_RGBA8,
-        };
-        (void)umber_cpu_draw_target(shared_text_cache.cpu, &frame, &target);
-    }
-    pthread_mutex_unlock(&text_cache_mu);
 }
 
 static bool parse_u32_span(const char *s, size_t len, uint32_t *out) {
@@ -777,7 +695,8 @@ static bool try_verify_bar(const uint8_t *bar, size_t stride, uint32_t width, ui
             char payload[128];
             size_t payload_len = 0;
             rot_mark mark = {0};
-            if (rot_dm_decode(&sym, payload, sizeof payload, &payload_len) && rot_mark_decode(payload, &mark)) {
+            if (rot_dm_decode(&sym, payload, sizeof payload, &payload_len) && payload_len == strlen(payload) &&
+                rot_mark_decode(payload, &mark)) {
                 *out_height = lo.height;
                 *out_mark = mark;
                 return true;
@@ -838,15 +757,16 @@ static rot_status append_found(find_state *st, rot_mark_found entry) {
 }
 
 static rot_status scan_band(const rot_row_source *source, const uint8_t *band, size_t stride, uint32_t band_y,
-                            uint32_t chunk, find_state *st, uint32_t *next_y) {
+                            uint32_t have, find_state *st, uint32_t *out_consumed, bool *out_done) {
     uint32_t local = 0;
-    while (local < chunk) {
+    while (local < have) {
         uint32_t abs_y = band_y + local;
         if (source->height - abs_y < MARK_HEIGHT_MODULES * MARK_MOD_MIN) {
-            *next_y = source->height;
+            *out_consumed = have;
+            *out_done = true;
             return ROT_OK;
         }
-        uint32_t avail = chunk - local;
+        uint32_t avail = have - local;
         const uint8_t *row = band + (size_t)local * stride;
         if (!row_is_candidate_edge(row, stride, source->width, avail)) {
             local++;
@@ -855,7 +775,8 @@ static rot_status scan_band(const rot_row_source *source, const uint8_t *band, s
         uint32_t remaining = source->height - abs_y;
         uint32_t want = remaining < MARK_MAX_HEIGHT ? remaining : MARK_MAX_HEIGHT;
         if (avail < want) {
-            *next_y = abs_y;
+            *out_consumed = local;
+            *out_done = false;
             return ROT_OK;
         }
         uint32_t bar_h = 0;
@@ -874,8 +795,29 @@ static rot_status scan_band(const rot_row_source *source, const uint8_t *band, s
             local++;
         }
     }
-    *next_y = band_y + chunk;
+    *out_consumed = have;
+    *out_done = false;
     return ROT_OK;
+}
+
+static uint32_t pick_find_band_rows(size_t stride, uint32_t height) {
+    uint32_t rows = (uint32_t)(MARK_MAX_BAND_BYTES / stride);
+    if (rows < MARK_MAX_HEIGHT + 16U) {
+        uint32_t extra = (uint32_t)((MARK_MAX_BAND_BYTES / 4U) / stride);
+        if (extra < 16U) {
+            extra = 16U;
+        } else if (extra > 64U) {
+            extra = 64U;
+        }
+        rows = MARK_MAX_HEIGHT + extra;
+    }
+    if (rows > 512U) {
+        rows = 512U;
+    }
+    if (rows > height) {
+        rows = height;
+    }
+    return rows;
 }
 
 rot_status rot_marks_find(const rot_row_source *source, rot_mark_found **out, size_t *out_count) {
@@ -893,16 +835,7 @@ rot_status rot_marks_find(const rot_row_source *source, rot_mark_found **out, si
     }
 
     size_t stride = (size_t)source->width * 4U;
-    uint32_t band_rows = (uint32_t)(MARK_MAX_BAND_BYTES / stride);
-    if (band_rows < MARK_MAX_HEIGHT) {
-        band_rows = MARK_MAX_HEIGHT;
-    }
-    if (band_rows > 512U) {
-        band_rows = 512U;
-    }
-    if (band_rows > source->height) {
-        band_rows = source->height;
-    }
+    uint32_t band_rows = pick_find_band_rows(stride, source->height);
     if ((size_t)band_rows > SIZE_MAX / stride) {
         return ROT_ERR_OVERFLOW;
     }
@@ -914,20 +847,33 @@ rot_status rot_marks_find(const rot_row_source *source, rot_mark_found **out, si
 
     find_state st = {0};
     rot_status status = ROT_OK;
-    uint32_t y = 0;
-    while (y < source->height) {
-        uint32_t chunk = source->height - y;
-        if (chunk > band_rows) {
-            chunk = band_rows;
+    uint32_t band_y = 0;
+    uint32_t have = 0;
+    while (band_y < source->height) {
+        uint32_t target = source->height - band_y;
+        if (target > band_rows) {
+            target = band_rows;
         }
-        status = source->read(source->context, y, chunk, band, stride);
-        if (status != ROT_OK) {
+        if (have < target) {
+            uint32_t to_read = target - have;
+            status = source->read(source->context, band_y + have, to_read, band + (size_t)have * stride, stride);
+            if (status != ROT_OK) {
+                break;
+            }
+            have += to_read;
+        }
+        uint32_t consumed = 0;
+        bool done = false;
+        status = scan_band(source, band, stride, band_y, have, &st, &consumed, &done);
+        if (status != ROT_OK || done) {
             break;
         }
-        status = scan_band(source, band, stride, y, chunk, &st, &y);
-        if (status != ROT_OK) {
-            break;
+        band_y += consumed;
+        uint32_t keep = have - consumed;
+        if (keep > 0U && consumed > 0U) {
+            memmove(band, band + (size_t)consumed * stride, (size_t)keep * stride);
         }
+        have = keep;
     }
 
     free(band);
@@ -938,4 +884,8 @@ rot_status rot_marks_find(const rot_row_source *source, rot_mark_found **out, si
     *out = st.items;
     *out_count = st.count;
     return ROT_OK;
+}
+
+void rot_marks_free(rot_mark_found *marks) {
+    free(marks);
 }
