@@ -9,8 +9,35 @@
 
 #include "engine/motion_internal.h"
 
-static const double ROT_RIVAL_DIST_SQ = 16.0;
 static const double ROT_HINT_ACCEPT_THR = 0.55;
+
+ROT_MOTION_HOT static bool mask_is_empty(const uint8_t *mask, size_t len) {
+    if (mask == NULL) {
+        return true;
+    }
+    size_t i = 0;
+    while (i + 32u <= len) {
+        uint64_t v0 = 0;
+        uint64_t v1 = 0;
+        uint64_t v2 = 0;
+        uint64_t v3 = 0;
+        memcpy(&v0, mask + i, sizeof v0);
+        memcpy(&v1, mask + i + 8u, sizeof v1);
+        memcpy(&v2, mask + i + 16u, sizeof v2);
+        memcpy(&v3, mask + i + 24u, sizeof v3);
+        if ((v0 | v1 | v2 | v3) != 0u) {
+            return false;
+        }
+        i += 32u;
+    }
+    while (i < len) {
+        if (mask[i] != 0u) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
 
 static uint32_t next_pow2(uint32_t v) {
     uint32_t p = ROT_MOTION_MIN_FFT;
@@ -32,6 +59,61 @@ void *rot_motion_alloc_aligned(size_t bytes) {
     return p;
 }
 
+ROT_MOTION_HOT static void downsample_nomask_4(const uint8_t *restrict src, uint32_t sw, uint32_t rw, uint32_t rh,
+                                               uint8_t *restrict dst) {
+    uint16_t vsum[256];
+    for (uint32_t y = 0; y < rh; y++) {
+        const uint8_t *r0 = src + (size_t)(y * 4u) * sw;
+        const uint8_t *r1 = r0 + sw;
+        const uint8_t *r2 = r1 + sw;
+        const uint8_t *r3 = r2 + sw;
+        uint8_t *out = dst + (size_t)y * rw;
+        for (uint32_t x0 = 0; x0 < rw; x0 += 64u) {
+            uint32_t chunk = rw - x0 < 64u ? rw - x0 : 64u;
+            uint32_t cols = chunk * 4u;
+            size_t bx = (size_t)x0 * 4u;
+            for (uint32_t i = 0; i < cols; i++) {
+                vsum[i] = (uint16_t)((uint32_t)r0[bx + i] + r1[bx + i] + r2[bx + i] + r3[bx + i]);
+            }
+            for (uint32_t i = 0; i < chunk; i++) {
+                uint32_t s = (uint32_t)vsum[i * 4u] + vsum[i * 4u + 1u] + vsum[i * 4u + 2u] + vsum[i * 4u + 3u];
+                out[x0 + i] = (uint8_t)((s + 8u) >> 4u);
+            }
+        }
+    }
+}
+
+ROT_MOTION_HOT static void downsample_nomask_8(const uint8_t *restrict src, uint32_t sw, uint32_t rw, uint32_t rh,
+                                               uint8_t *restrict dst) {
+    uint16_t vsum[256];
+    for (uint32_t y = 0; y < rh; y++) {
+        const uint8_t *r0 = src + (size_t)(y * 8u) * sw;
+        const uint8_t *r1 = r0 + sw;
+        const uint8_t *r2 = r1 + sw;
+        const uint8_t *r3 = r2 + sw;
+        const uint8_t *r4 = r3 + sw;
+        const uint8_t *r5 = r4 + sw;
+        const uint8_t *r6 = r5 + sw;
+        const uint8_t *r7 = r6 + sw;
+        uint8_t *out = dst + (size_t)y * rw;
+        for (uint32_t x0 = 0; x0 < rw; x0 += 32u) {
+            uint32_t chunk = rw - x0 < 32u ? rw - x0 : 32u;
+            uint32_t cols = chunk * 8u;
+            size_t bx = (size_t)x0 * 8u;
+            for (uint32_t i = 0; i < cols; i++) {
+                vsum[i] = (uint16_t)((uint32_t)r0[bx + i] + r1[bx + i] + r2[bx + i] + r3[bx + i] + r4[bx + i] +
+                                     r5[bx + i] + r6[bx + i] + r7[bx + i]);
+            }
+            for (uint32_t i = 0; i < chunk; i++) {
+                size_t k = (size_t)i * 8u;
+                uint32_t s = (uint32_t)vsum[k] + vsum[k + 1u] + vsum[k + 2u] + vsum[k + 3u] + vsum[k + 4u] +
+                             vsum[k + 5u] + vsum[k + 6u] + vsum[k + 7u];
+                out[x0 + i] = (uint8_t)((s + 32u) >> 6u);
+            }
+        }
+    }
+}
+
 ROT_MOTION_HOT static void downsample_nomask(const uint8_t *restrict src, uint32_t sw, uint32_t scale, uint32_t rw,
                                              uint32_t rh, uint8_t *restrict dst) {
     if (scale == 1u) {
@@ -51,30 +133,20 @@ ROT_MOTION_HOT static void downsample_nomask(const uint8_t *restrict src, uint32
         return;
     }
     if (scale == 4u) {
-        uint16_t vsum[256];
-        for (uint32_t y = 0; y < rh; y++) {
-            const uint8_t *r0 = src + (size_t)(y * 4u) * sw;
-            const uint8_t *r1 = r0 + sw;
-            const uint8_t *r2 = r1 + sw;
-            const uint8_t *r3 = r2 + sw;
-            uint8_t *out = dst + (size_t)y * rw;
-            for (uint32_t x0 = 0; x0 < rw; x0 += 64u) {
-                uint32_t chunk = rw - x0 < 64u ? rw - x0 : 64u;
-                uint32_t cols = chunk * 4u;
-                size_t bx = (size_t)x0 * 4u;
-                for (uint32_t i = 0; i < cols; i++) {
-                    vsum[i] = (uint16_t)((uint32_t)r0[bx + i] + r1[bx + i] + r2[bx + i] + r3[bx + i]);
-                }
-                for (uint32_t i = 0; i < chunk; i++) {
-                    uint32_t s = (uint32_t)vsum[i * 4u] + vsum[i * 4u + 1u] + vsum[i * 4u + 2u] + vsum[i * 4u + 3u];
-                    out[x0 + i] = (uint8_t)((s + 8u) >> 4u);
-                }
-            }
-        }
+        downsample_nomask_4(src, sw, rw, rh, dst);
+        return;
+    }
+    if (scale == 8u) {
+        downsample_nomask_8(src, sw, rw, rh, dst);
         return;
     }
     uint32_t area = scale * scale;
     uint32_t half = area >> 1u;
+    uint32_t shift = 0;
+    for (uint32_t t = area; t > 1u; t >>= 1u) {
+        shift++;
+    }
+    bool is_pow2 = (area & (area - 1u)) == 0u;
     for (uint32_t y = 0; y < rh; y++) {
         uint8_t *out = dst + (size_t)y * rw;
         for (uint32_t x = 0; x < rw; x++) {
@@ -85,7 +157,7 @@ ROT_MOTION_HOT static void downsample_nomask(const uint8_t *restrict src, uint32
                     s += row[dx];
                 }
             }
-            out[x] = (uint8_t)((s + half) / area);
+            out[x] = is_pow2 ? (uint8_t)((s + half) >> shift) : (uint8_t)((s + half) / area);
         }
     }
 }
@@ -98,9 +170,16 @@ static void downsample_masked(const uint8_t *src, const uint8_t *mask, uint32_t 
         return;
     }
     uint32_t area = scale * scale;
+    size_t strip_bytes = (size_t)scale * sw;
     for (uint32_t y = 0; y < rh; y++) {
+        size_t y_off = (size_t)(y * scale) * sw;
         uint8_t *out = dst + (size_t)y * rw;
         uint8_t *om = dmask + (size_t)y * rw;
+        if (mask_is_empty(mask + y_off, strip_bytes)) {
+            downsample_nomask(src + y_off, sw, scale, rw, 1u, out);
+            memset(om, 0, rw);
+            continue;
+        }
         for (uint32_t x = 0; x < rw; x++) {
             uint32_t sum = 0;
             uint32_t cnt = 0;
@@ -124,29 +203,34 @@ static void downsample_masked(const uint8_t *src, const uint8_t *mask, uint32_t 
     }
 }
 
-static void prepare_reduced(rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                            const uint8_t *b_mask) {
-    if (a_mask == NULL) {
-        downsample_nomask(a->luma, w->width, w->scale, w->rw, w->rh, w->red_a);
+static void prepare_reduced_one(const rot_motion_work *w, const uint8_t *luma, const uint8_t *mask, uint8_t *dst,
+                                uint8_t *dmask) {
+    if (mask == NULL) {
+        downsample_nomask(luma, w->width, w->scale, w->rw, w->rh, dst);
     } else {
-        downsample_masked(a->luma, a_mask, w->width, w->scale, w->rw, w->rh, w->red_a, w->rmask_a);
+        downsample_masked(luma, mask, w->width, w->scale, w->rw, w->rh, dst, dmask);
+    }
+}
+
+static void prepare_coarse_hint(rot_motion_work *w, const uint8_t *a_mask, const uint8_t *b_mask, bool target_hit) {
+    if (w->crw < 16u || w->crh < 16u) {
+        return;
+    }
+    if (a_mask == NULL) {
+        downsample_nomask(w->red_a, w->rw, 2u, w->crw, w->crh, w->cred_a);
+    } else {
+        downsample_masked(w->red_a, w->rmask_a, w->rw, 2u, w->crw, w->crh, w->cred_a, w->cmask_a);
+    }
+    if (target_hit && w->target_coarse_ready) {
+        return;
     }
     if (b_mask == NULL) {
-        downsample_nomask(b->luma, w->width, w->scale, w->rw, w->rh, w->red_b);
+        downsample_nomask(w->red_b, w->rw, 2u, w->crw, w->crh, w->cred_b);
     } else {
-        downsample_masked(b->luma, b_mask, w->width, w->scale, w->rw, w->rh, w->red_b, w->rmask_b);
+        downsample_masked(w->red_b, w->rmask_b, w->rw, 2u, w->crw, w->crh, w->cred_b, w->cmask_b);
     }
-    if (w->crw >= 16u && w->crh >= 16u) {
-        if (a_mask == NULL) {
-            downsample_nomask(w->red_a, w->rw, 2u, w->crw, w->crh, w->cred_a);
-        } else {
-            downsample_masked(w->red_a, w->rmask_a, w->rw, 2u, w->crw, w->crh, w->cred_a, w->cmask_a);
-        }
-        if (b_mask == NULL) {
-            downsample_nomask(w->red_b, w->rw, 2u, w->crw, w->crh, w->cred_b);
-        } else {
-            downsample_masked(w->red_b, w->rmask_b, w->rw, 2u, w->crw, w->crh, w->cred_b, w->cmask_b);
-        }
+    if (target_hit) {
+        w->target_coarse_ready = true;
     }
 }
 
@@ -167,10 +251,11 @@ static bool view_has_detail(const rot_plane *p, const uint8_t *mask) {
             uint32_t sum = 0;
             uint32_t sum2 = 0;
             uint32_t cnt = 0;
+            bool clean = rot_motion_block24_mask_clear(mask, p->width, x0, y0);
             for (uint32_t j = 0; j < ROT_MOTION_BLOCK; j++) {
                 size_t off = (size_t)(y0 + j) * p->width + x0;
                 const uint8_t *row = p->luma + off;
-                if (mask == NULL) {
+                if (clean) {
                     for (uint32_t i = 0; i < ROT_MOTION_BLOCK; i++) {
                         uint32_t v = row[i];
                         sum += v;
@@ -298,7 +383,8 @@ static bool check_coarse_global_rivals(rot_motion_work *w, const rot_plane *a, c
     uint32_t cs = w->scale * 2u;
     const uint8_t *cma = a_mask != NULL ? w->cmask_a : NULL;
     const uint8_t *cmb = b_mask != NULL ? w->cmask_b : NULL;
-    rot_motion_phase_corr(w, &w->fft_coarse, w->cred_a, cma, w->cred_b, cmb, w->crw, w->crh);
+    w->target_spec_ready = false;
+    rot_motion_phase_corr(w, &w->fft_coarse, w->cred_a, cma, w->cred_b, cmb, w->crw, w->crh, false);
 
     rot_motion_peak peaks[8];
     uint32_t np = rot_motion_extract_peaks(w->spatial, w->fft_coarse.fw, w->fft_coarse.fh, peaks, 8u);
@@ -419,8 +505,8 @@ static bool scan_hint_peak(const rot_motion_work *w, const uint8_t *a_mask, cons
 }
 
 static bool search_near_hint(rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                             const uint8_t *b_mask, const rot_motion_hint *hint, rot_motion_eval *out_win,
-                             double *out_rival) {
+                             const uint8_t *b_mask, const rot_motion_hint *hint, bool target_hit,
+                             rot_motion_eval *out_win, double *out_rival) {
     uint32_t max_side = w->width > w->height ? w->width : w->height;
     if (hint->radius > (double)max_side / 3.0) {
         return false;
@@ -431,6 +517,8 @@ static bool search_near_hint(rot_motion_work *w, const rot_plane *a, const uint8
         hint->y - hint->radius > dmax_y) {
         return false;
     }
+
+    prepare_coarse_hint(w, a_mask, b_mask, target_hit);
 
     double fx0 = rot_motion_clamp_d(floor(hint->x - hint->radius), -dmax_x, dmax_x);
     double fx1 = rot_motion_clamp_d(ceil(hint->x + hint->radius), -dmax_x, dmax_x);
@@ -523,10 +611,14 @@ static uint32_t refine_full_candidates(rot_motion_work *w, const rot_plane *a, c
 }
 
 static void search_full(rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                        const uint8_t *b_mask, rot_motion_eval *out_win, double *out_rival) {
+                        const uint8_t *b_mask, bool target_hit, rot_motion_eval *out_win, double *out_rival) {
     const uint8_t *rma = a_mask != NULL ? w->rmask_a : NULL;
     const uint8_t *rmb = b_mask != NULL ? w->rmask_b : NULL;
-    rot_motion_phase_corr(w, &w->fft_full, w->red_a, rma, w->red_b, rmb, w->rw, w->rh);
+    bool reuse_b_spec = target_hit && w->target_spec_ready;
+    rot_motion_phase_corr(w, &w->fft_full, w->red_a, rma, w->red_b, rmb, w->rw, w->rh, reuse_b_spec);
+    if (target_hit) {
+        w->target_spec_ready = true;
+    }
 
     rot_motion_cand cands[ROT_MOTION_MAX_REFINE];
     uint32_t nc = collect_fft_cands(w, &w->fft_full, w->red_a, rma, w->red_b, rmb, w->rw, w->rh, w->scale,
@@ -547,8 +639,9 @@ static void search_full(rot_motion_work *w, const rot_plane *a, const uint8_t *a
             continue;
         }
         uint32_t iters = i == 0 ? ROT_MOTION_SUBPIX_ITERS : 3u;
-        refined[i] = rot_motion_refine_subpix(w, a, a_mask, b, b_mask, (int32_t)llround(evals[i].x),
-                                              (int32_t)llround(evals[i].y), iters);
+        rot_motion_eval r = rot_motion_refine_subpix(w, a, a_mask, b, b_mask, (int32_t)llround(evals[i].x),
+                                                     (int32_t)llround(evals[i].y), iters);
+        refined[i] = (r.blocks > 0 && r.rank_score >= evals[i].rank_score) ? r : evals[i];
     }
 
     uint32_t win_idx = 0;
@@ -560,8 +653,11 @@ static void search_full(rot_motion_work *w, const rot_plane *a, const uint8_t *a
     }
     rot_motion_eval win = refined[win_idx];
     if (win_idx > 0 && win.blocks > 0) {
-        win = rot_motion_refine_subpix(w, a, a_mask, b, b_mask, (int32_t)llround(win.x), (int32_t)llround(win.y),
-                                       ROT_MOTION_SUBPIX_ITERS);
+        rot_motion_eval re = rot_motion_refine_subpix(w, a, a_mask, b, b_mask, (int32_t)llround(win.x),
+                                                      (int32_t)llround(win.y), ROT_MOTION_SUBPIX_ITERS);
+        if (re.blocks > 0 && re.rank_score > win.rank_score) {
+            win = re;
+        }
     }
 
     double rival = rot_motion_ring_rival(w, a, a_mask, b, b_mask, &win);
@@ -625,15 +721,23 @@ rot_status rot_motion_open(uint32_t width, uint32_t height, rot_motion_work **ou
     }
 
     uint32_t scale = 1u;
-    while (true) {
-        uint32_t rw = width / scale;
-        uint32_t rh = height / scale;
-        uint32_t fw = next_pow2(rw);
-        uint32_t fh = next_pow2(rh);
-        if ((rw <= 640u && rh <= 640u && (uint64_t)fw * fh <= 512u * 1024u) || rw <= 64u || rh <= 64u) {
-            break;
+    uint32_t rw = 1u;
+    uint32_t rh = 1u;
+    if (width >= ROT_MOTION_BLOCK && height >= ROT_MOTION_BLOCK) {
+        while (true) {
+            rw = width / scale;
+            rh = height / scale;
+            uint32_t fw_try = next_pow2(rw);
+            uint32_t fh_try = next_pow2(rh);
+            bool fits_budget = (uint64_t)fw_try * fh_try <= 256u * 1024u;
+            if (fits_budget && ((rw <= 640u && rh <= 640u) || rw <= 64u || rh <= 64u)) {
+                break;
+            }
+            if (rw < 8u || rh < 8u) {
+                break;
+            }
+            scale <<= 1u;
         }
-        scale <<= 1u;
     }
 
     rot_motion_work *w = calloc(1, sizeof *w);
@@ -643,8 +747,8 @@ rot_status rot_motion_open(uint32_t width, uint32_t height, rot_motion_work **ou
     w->width = width;
     w->height = height;
     w->scale = scale;
-    w->rw = width / scale;
-    w->rh = height / scale;
+    w->rw = rw;
+    w->rh = rh;
     w->crw = w->rw / 2u;
     w->crh = w->rh / 2u;
     uint32_t ov_w = (uint32_t)((double)width * 0.14);
@@ -702,31 +806,97 @@ void rot_motion_close(rot_motion_work *work) {
     free(work);
 }
 
+void rot_motion_clear_target(rot_motion_work *work) {
+    if (work == NULL) {
+        return;
+    }
+    work->target_active = false;
+    work->target_has_detail = false;
+    work->target_spec_ready = false;
+    work->target_coarse_ready = false;
+    work->target_b = NULL;
+    work->target_b_luma = NULL;
+    work->target_b_mask_arg = NULL;
+    work->target_b_mask_eff = NULL;
+}
+
+void rot_motion_prepare_target(rot_motion_work *work, const rot_plane *b, const uint8_t *b_mask) {
+    if (work == NULL) {
+        return;
+    }
+    rot_motion_clear_target(work);
+    if (b == NULL || b->luma == NULL || b->width != work->width || b->height != work->height) {
+        return;
+    }
+    size_t plane_n = (size_t)work->width * work->height;
+    const uint8_t *eff_mask = (b_mask != NULL && !mask_is_empty(b_mask, plane_n)) ? b_mask : NULL;
+    bool detail = view_has_detail(b, eff_mask);
+    work->target_active = true;
+    work->target_has_detail = detail;
+    work->target_b = b;
+    work->target_b_luma = b->luma;
+    work->target_b_mask_arg = b_mask;
+    work->target_b_mask_eff = eff_mask;
+    if (!detail) {
+        return;
+    }
+    prepare_reduced_one(work, b->luma, eff_mask, work->red_b, work->rmask_b);
+    rot_motion_fft_plane(work, &work->fft_full, work->red_b, eff_mask != NULL ? work->rmask_b : NULL, work->rw,
+                         work->rh, work->spec_b_re, work->spec_b_im);
+    work->target_spec_ready = true;
+}
+
 rot_status rot_motion_estimate(rot_motion_work *work, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
                                const uint8_t *b_mask, const rot_motion_hint *hint, rot_motion *out) {
     if (work == NULL || a == NULL || b == NULL || out == NULL || a->luma == NULL || b->luma == NULL) {
         return ROT_ERR_INVALID_ARG;
     }
     if (a->width != work->width || a->height != work->height || b->width != work->width || b->height != work->height) {
+        rot_motion_clear_target(work);
         return ROT_ERR_INVALID_ARG;
     }
     if (hint != NULL && (!isfinite(hint->x) || !isfinite(hint->y) || !isfinite(hint->radius) || hint->radius < 0.0)) {
         return ROT_ERR_INVALID_ARG;
     }
-    if (!view_has_detail(a, a_mask) || !view_has_detail(b, b_mask)) {
+
+    size_t plane_n = (size_t)work->width * work->height;
+    if (a_mask != NULL && mask_is_empty(a_mask, plane_n)) {
+        a_mask = NULL;
+    }
+
+    bool target_hit = work->target_active && work->target_b == b && work->target_b_luma == b->luma &&
+                      work->target_b_mask_arg == b_mask;
+    if (target_hit) {
+        b_mask = work->target_b_mask_eff;
+    } else if (b_mask != NULL && mask_is_empty(b_mask, plane_n)) {
+        b_mask = NULL;
+    }
+
+    if (!view_has_detail(a, a_mask)) {
+        return ROT_ERR_EMPTY;
+    }
+    if (target_hit) {
+        if (!work->target_has_detail) {
+            return ROT_ERR_EMPTY;
+        }
+    } else if (!view_has_detail(b, b_mask)) {
         return ROT_ERR_EMPTY;
     }
 
-    prepare_reduced(work, a, a_mask, b, b_mask);
+    prepare_reduced_one(work, a->luma, a_mask, work->red_a, work->rmask_a);
+    if (!target_hit) {
+        rot_motion_clear_target(work);
+        prepare_reduced_one(work, b->luma, b_mask, work->red_b, work->rmask_b);
+    }
 
     rot_motion_eval win = {0};
     double rival = 0.0;
     bool used_hint = false;
     if (hint != NULL) {
-        used_hint = search_near_hint(work, a, a_mask, b, b_mask, hint, &win, &rival);
+        used_hint = search_near_hint(work, a, a_mask, b, b_mask, hint, target_hit, &win, &rival);
     }
     if (!used_hint) {
-        search_full(work, a, a_mask, b, b_mask, &win, &rival);
+        search_full(work, a, a_mask, b, b_mask, target_hit, &win, &rival);
     }
 
     *out = (rot_motion){

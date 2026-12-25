@@ -5,8 +5,11 @@
 #include <stdint.h>
 
 static const double ROT_CORR_THR = 0.60;
-static const double ROT_RIVAL_DIST_SQ = 16.0;
 static const float ROT_HUBER_DELTA = 32.0f;
+
+enum {
+    ROT_MOTION_SUBPIX_POOL = 96,
+};
 
 typedef struct rot_block_sums {
     uint32_t cnt;
@@ -36,11 +39,41 @@ typedef struct rot_lk_acc {
 
 static uint32_t min_blocks_for_grid(uint32_t nx, uint32_t ny) {
     uint32_t total = nx * ny;
+    if (total == 0u) {
+        return 1u;
+    }
     if (total >= 16u) {
         return 8u;
     }
-    uint32_t half = total / 2u;
-    return half > 4u ? half : 4u;
+    uint32_t need = total / 2u;
+    if (need < 4u) {
+        need = 4u;
+    }
+    return need <= total ? need : total;
+}
+
+static uint32_t min_coarse_blocks(rot_grid g, uint32_t step) {
+    uint32_t eff_nx = (g.nx + step - 1u) / step;
+    uint32_t eff_ny = (g.ny + step - 1u) / step;
+    uint64_t total = (uint64_t)eff_nx * eff_ny;
+    if (total == 0u) {
+        return 1u;
+    }
+    return total < 3u ? (uint32_t)total : 3u;
+}
+
+static uint32_t grid_stride_for_cap(uint32_t nx, uint32_t ny, uint32_t cap) {
+    uint32_t step = 1u;
+    uint32_t max_step = nx > ny ? nx : ny;
+    while (step < max_step) {
+        uint32_t cx = (nx + step - 1u) / step;
+        uint32_t cy = (ny + step - 1u) / step;
+        if ((uint64_t)cx * cy <= cap) {
+            break;
+        }
+        step++;
+    }
+    return step;
 }
 
 static inline bool eval_block_stats(rot_block_sums s, int64_t var_floor, double *out_corr) {
@@ -169,23 +202,12 @@ ROT_MOTION_HOT static double score_coarse_nomask(const uint8_t *restrict pa, con
             }
         }
     }
-    return textured < 3u ? -1.0 : corr_sum / (double)(textured + 3u);
+    return textured < min_coarse_blocks(g, step) ? -1.0 : corr_sum / (double)(textured + 3u);
 }
 
-double rot_motion_score_coarse(const uint8_t *pa, const uint8_t *ma, const uint8_t *pb, const uint8_t *mb, uint32_t pw,
-                               uint32_t ph, uint32_t bsz, int32_t dx, int32_t dy, uint32_t max_blocks) {
-    rot_grid g = {0};
-    if (!compute_overlap_grid(pw, ph, bsz, dx, dy, 0, 0, bsz, bsz, &g)) {
-        return -1.0;
-    }
-    uint32_t step = 1u;
-    while ((g.nx / step) * (g.ny / step) > max_blocks && step < 4u) {
-        step++;
-    }
-    if (ma == NULL && mb == NULL) {
-        return score_coarse_nomask(pa, pb, pw, g, bsz, dx, dy, step);
-    }
-
+ROT_MOTION_HOT static double score_coarse_masked(const uint8_t *restrict pa, const uint8_t *restrict ma,
+                                                 const uint8_t *restrict pb, const uint8_t *restrict mb, uint32_t pw,
+                                                 rot_grid g, uint32_t bsz, int32_t dx, int32_t dy, uint32_t step) {
     int64_t vfloor = bsz >= 12u ? 36 : 9;
     uint32_t textured = 0;
     double corr_sum = 0.0;
@@ -195,9 +217,15 @@ double rot_motion_score_coarse(const uint8_t *pa, const uint8_t *ma, const uint8
         for (uint32_t bx = 0; bx < g.nx; bx += step) {
             uint32_t x_b = g.sx + bx * bsz;
             uint32_t x_a = (uint32_t)((int32_t)x_b + dx);
-            rot_block_sums s = sum_block_masked(pa, ma, pb, mb, pw, x_a, y_a, x_b, y_b, bsz, false, 0, 0, 0, 0, 0, 0);
-            if (s.cnt * 2u < bsz * bsz) {
-                continue;
+            rot_block_sums s = {0};
+            if (rot_motion_rect_mask_clear(ma, pw, x_a, y_a, bsz, bsz) &&
+                rot_motion_rect_mask_clear(mb, pw, x_b, y_b, bsz, bsz)) {
+                s = sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, bsz);
+            } else {
+                s = sum_block_masked(pa, ma, pb, mb, pw, x_a, y_a, x_b, y_b, bsz, false, 0, 0, 0, 0, 0, 0);
+                if (s.cnt * 2u < bsz * bsz) {
+                    continue;
+                }
             }
             double c = 0.0;
             if (eval_block_stats(s, vfloor, &c)) {
@@ -208,7 +236,110 @@ double rot_motion_score_coarse(const uint8_t *pa, const uint8_t *ma, const uint8
             }
         }
     }
-    return textured < 3u ? -1.0 : corr_sum / (double)(textured + 3u);
+    return textured < min_coarse_blocks(g, step) ? -1.0 : corr_sum / (double)(textured + 3u);
+}
+
+double rot_motion_score_coarse(const uint8_t *pa, const uint8_t *ma, const uint8_t *pb, const uint8_t *mb, uint32_t pw,
+                               uint32_t ph, uint32_t bsz, int32_t dx, int32_t dy, uint32_t max_blocks) {
+    rot_grid g = {0};
+    if (!compute_overlap_grid(pw, ph, bsz, dx, dy, 0, 0, bsz, bsz, &g)) {
+        return -1.0;
+    }
+    uint32_t step = grid_stride_for_cap(g.nx, g.ny, max_blocks);
+    if (ma == NULL && mb == NULL) {
+        return score_coarse_nomask(pa, pb, pw, g, bsz, dx, dy, step);
+    }
+    return score_coarse_masked(pa, ma, pb, mb, pw, g, bsz, dx, dy, step);
+}
+
+static inline rot_block_sums sum_boxed_block_nomask(const uint8_t *restrict pa, const uint8_t *restrict pb, uint32_t pw,
+                                                    uint32_t x_a, uint32_t y_a, uint32_t x_b, uint32_t y_b,
+                                                    uint32_t box) {
+    if (box == 1u) {
+        return sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, ROT_MOTION_BLOCK);
+    }
+    rot_block_sums s = {0};
+    if (box == 2u) {
+        for (uint32_t j = 0; j < 12u; j++) {
+            const uint8_t *a0 = pa + (size_t)(y_a + j * 2u) * pw + x_a;
+            const uint8_t *a1 = a0 + pw;
+            const uint8_t *b0 = pb + (size_t)(y_b + j * 2u) * pw + x_b;
+            const uint8_t *b1 = b0 + pw;
+            for (uint32_t i = 0; i < 12u; i++) {
+                uint32_t va = ((uint32_t)a0[i * 2u] + a0[i * 2u + 1u] + a1[i * 2u] + a1[i * 2u + 1u]) >> 2u;
+                uint32_t vb = ((uint32_t)b0[i * 2u] + b0[i * 2u + 1u] + b1[i * 2u] + b1[i * 2u + 1u]) >> 2u;
+                s.sa += va;
+                s.sb += vb;
+                s.saa += va * va;
+                s.sbb += vb * vb;
+                s.sab += va * vb;
+            }
+        }
+        s.cnt = 144u;
+        return s;
+    }
+    for (uint32_t j = 0; j < 6u; j++) {
+        const uint8_t *a0 = pa + (size_t)(y_a + j * 4u) * pw + x_a;
+        const uint8_t *b0 = pb + (size_t)(y_b + j * 4u) * pw + x_b;
+        for (uint32_t i = 0; i < 6u; i++) {
+            uint32_t va = 0;
+            uint32_t vb = 0;
+            for (uint32_t qy = 0; qy < 4u; qy++) {
+                const uint8_t *ar = a0 + (size_t)qy * pw + i * 4u;
+                const uint8_t *br = b0 + (size_t)qy * pw + i * 4u;
+                va += (uint32_t)ar[0] + ar[1] + ar[2] + ar[3];
+                vb += (uint32_t)br[0] + br[1] + br[2] + br[3];
+            }
+            va >>= 4u;
+            vb >>= 4u;
+            s.sa += va;
+            s.sb += vb;
+            s.saa += va * va;
+            s.sbb += vb * vb;
+            s.sab += va * vb;
+        }
+    }
+    s.cnt = 36u;
+    return s;
+}
+
+static rot_block_sums sum_boxed_block_masked(const uint8_t *pa, const uint8_t *a_mask, const uint8_t *pb,
+                                             const uint8_t *b_mask, uint32_t pw, uint32_t x_a, uint32_t y_a,
+                                             uint32_t x_b, uint32_t y_b, uint32_t box) {
+    uint32_t sub = ROT_MOTION_BLOCK / box;
+    uint32_t area = box * box;
+    rot_block_sums s = {0};
+    for (uint32_t j = 0; j < sub; j++) {
+        for (uint32_t i = 0; i < sub; i++) {
+            uint32_t va = 0;
+            uint32_t vb = 0;
+            bool ok = true;
+            for (uint32_t qy = 0; qy < box && ok; qy++) {
+                size_t oa = (size_t)(y_a + j * box + qy) * pw + x_a + i * box;
+                size_t ob = (size_t)(y_b + j * box + qy) * pw + x_b + i * box;
+                for (uint32_t qx = 0; qx < box; qx++) {
+                    if ((a_mask != NULL && a_mask[oa + qx] != 0u) || (b_mask != NULL && b_mask[ob + qx] != 0u)) {
+                        ok = false;
+                        break;
+                    }
+                    va += pa[oa + qx];
+                    vb += pb[ob + qx];
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            va /= area;
+            vb /= area;
+            s.sa += va;
+            s.sb += vb;
+            s.saa += va * va;
+            s.sbb += vb * vb;
+            s.sab += va * vb;
+            s.cnt++;
+        }
+    }
+    return s;
 }
 
 ROT_MOTION_HOT static double score_boxed_nomask(const uint8_t *restrict pa, const uint8_t *restrict pb, uint32_t pw,
@@ -223,50 +354,42 @@ ROT_MOTION_HOT static double score_boxed_nomask(const uint8_t *restrict pa, cons
         for (uint32_t bx = 0; bx < g.nx; bx += step) {
             uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
             uint32_t x_a = (uint32_t)((int32_t)x_b + dx);
+            rot_block_sums s = sum_boxed_block_nomask(pa, pb, pw, x_a, y_a, x_b, y_b, box);
+            double c = 0.0;
+            if (eval_block_stats(s, vfloor, &c)) {
+                textured++;
+                if (c > 0.0) {
+                    corr_sum += c;
+                }
+            }
+        }
+    }
+    return textured < min_coarse_blocks(g, step) ? -1.0 : corr_sum / (double)(textured + 3u);
+}
+
+ROT_MOTION_HOT static double score_boxed_masked(const uint8_t *restrict pa, const uint8_t *restrict a_mask,
+                                                const uint8_t *restrict pb, const uint8_t *restrict b_mask, uint32_t pw,
+                                                rot_grid g, int32_t dx, int32_t dy, uint32_t box, uint32_t step) {
+    uint32_t sub = ROT_MOTION_BLOCK / box;
+    uint32_t textured = 0;
+    double corr_sum = 0.0;
+    int64_t vfloor = box > 1u ? 36 : ROT_MOTION_VAR_FLOOR;
+
+    for (uint32_t by = 0; by < g.ny; by += step) {
+        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
+        uint32_t y_a = (uint32_t)((int32_t)y_b + dy);
+        for (uint32_t bx = 0; bx < g.nx; bx += step) {
+            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
+            uint32_t x_a = (uint32_t)((int32_t)x_b + dx);
             rot_block_sums s = {0};
-            if (box == 1u) {
-                s = sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw,
-                                         ROT_MOTION_BLOCK);
-            } else if (box == 2u) {
-                for (uint32_t j = 0; j < 12u; j++) {
-                    const uint8_t *a0 = pa + (size_t)(y_a + j * 2u) * pw + x_a;
-                    const uint8_t *a1 = a0 + pw;
-                    const uint8_t *b0 = pb + (size_t)(y_b + j * 2u) * pw + x_b;
-                    const uint8_t *b1 = b0 + pw;
-                    for (uint32_t i = 0; i < 12u; i++) {
-                        uint32_t va = ((uint32_t)a0[i * 2u] + a0[i * 2u + 1u] + a1[i * 2u] + a1[i * 2u + 1u]) >> 2u;
-                        uint32_t vb = ((uint32_t)b0[i * 2u] + b0[i * 2u + 1u] + b1[i * 2u] + b1[i * 2u + 1u]) >> 2u;
-                        s.sa += va;
-                        s.sb += vb;
-                        s.saa += va * va;
-                        s.sbb += vb * vb;
-                        s.sab += va * vb;
-                    }
-                }
-                s.cnt = 144u;
+            if (rot_motion_block24_mask_clear(a_mask, pw, x_a, y_a) &&
+                rot_motion_block24_mask_clear(b_mask, pw, x_b, y_b)) {
+                s = sum_boxed_block_nomask(pa, pb, pw, x_a, y_a, x_b, y_b, box);
             } else {
-                for (uint32_t j = 0; j < 6u; j++) {
-                    const uint8_t *a0 = pa + (size_t)(y_a + j * 4u) * pw + x_a;
-                    const uint8_t *b0 = pb + (size_t)(y_b + j * 4u) * pw + x_b;
-                    for (uint32_t i = 0; i < 6u; i++) {
-                        uint32_t va = 0;
-                        uint32_t vb = 0;
-                        for (uint32_t qy = 0; qy < 4u; qy++) {
-                            const uint8_t *ar = a0 + (size_t)qy * pw + i * 4u;
-                            const uint8_t *br = b0 + (size_t)qy * pw + i * 4u;
-                            va += (uint32_t)ar[0] + ar[1] + ar[2] + ar[3];
-                            vb += (uint32_t)br[0] + br[1] + br[2] + br[3];
-                        }
-                        va >>= 4u;
-                        vb >>= 4u;
-                        s.sa += va;
-                        s.sb += vb;
-                        s.saa += va * va;
-                        s.sbb += vb * vb;
-                        s.sab += va * vb;
-                    }
+                s = sum_boxed_block_masked(pa, a_mask, pb, b_mask, pw, x_a, y_a, x_b, y_b, box);
+                if (s.cnt * 2u < sub * sub) {
+                    continue;
                 }
-                s.cnt = 36u;
             }
             double c = 0.0;
             if (eval_block_stats(s, vfloor, &c)) {
@@ -277,7 +400,7 @@ ROT_MOTION_HOT static double score_boxed_nomask(const uint8_t *restrict pa, cons
             }
         }
     }
-    return textured < 3u ? -1.0 : corr_sum / (double)(textured + 3u);
+    return textured < min_coarse_blocks(g, step) ? -1.0 : corr_sum / (double)(textured + 3u);
 }
 
 static double score_full_boxed(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
@@ -287,70 +410,11 @@ static double score_full_boxed(const rot_plane *a, const uint8_t *a_mask, const 
                               &g)) {
         return -1.0;
     }
-    uint32_t step = 1u;
-    while ((g.nx / step) * (g.ny / step) > target_blocks && step < 12u) {
-        step++;
-    }
+    uint32_t step = grid_stride_for_cap(g.nx, g.ny, target_blocks);
     if (a_mask == NULL && b_mask == NULL) {
         return score_boxed_nomask(a->luma, b->luma, a->width, g, dx, dy, box, step);
     }
-
-    uint32_t pw = a->width;
-    uint32_t sub = ROT_MOTION_BLOCK / box;
-    uint32_t area = box * box;
-    uint32_t textured = 0;
-    double corr_sum = 0.0;
-    for (uint32_t by = 0; by < g.ny; by += step) {
-        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + dy);
-        for (uint32_t bx = 0; bx < g.nx; bx += step) {
-            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + dx);
-            rot_block_sums s = {0};
-            for (uint32_t j = 0; j < sub; j++) {
-                for (uint32_t i = 0; i < sub; i++) {
-                    uint32_t va = 0;
-                    uint32_t vb = 0;
-                    bool ok = true;
-                    for (uint32_t qy = 0; qy < box && ok; qy++) {
-                        size_t oa = (size_t)(y_a + j * box + qy) * pw + x_a + i * box;
-                        size_t ob = (size_t)(y_b + j * box + qy) * pw + x_b + i * box;
-                        for (uint32_t qx = 0; qx < box; qx++) {
-                            if ((a_mask != NULL && a_mask[oa + qx] != 0u) ||
-                                (b_mask != NULL && b_mask[ob + qx] != 0u)) {
-                                ok = false;
-                                break;
-                            }
-                            va += a->luma[oa + qx];
-                            vb += b->luma[ob + qx];
-                        }
-                    }
-                    if (!ok) {
-                        continue;
-                    }
-                    va /= area;
-                    vb /= area;
-                    s.sa += va;
-                    s.sb += vb;
-                    s.saa += va * va;
-                    s.sbb += vb * vb;
-                    s.sab += va * vb;
-                    s.cnt++;
-                }
-            }
-            if (s.cnt * 2u < sub * sub) {
-                continue;
-            }
-            double c = 0.0;
-            if (eval_block_stats(s, box > 1u ? 36 : ROT_MOTION_VAR_FLOOR, &c)) {
-                textured++;
-                if (c > 0.0) {
-                    corr_sum += c;
-                }
-            }
-        }
-    }
-    return textured < 3u ? -1.0 : corr_sum / (double)(textured + 3u);
+    return score_boxed_masked(a->luma, a_mask, b->luma, b_mask, a->width, g, dx, dy, box, step);
 }
 
 void rot_motion_refine_int(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
@@ -367,7 +431,8 @@ void rot_motion_refine_int(const rot_motion_work *w, const rot_plane *a, const u
         uint32_t nblk = step == 1u ? 40u : 32u;
         int32_t best_x = cx;
         int32_t best_y = cy;
-        double best_s = -2.0;
+        double center_s = score_full_boxed(a, a_mask, b, b_mask, cx, cy, box, nblk);
+        double best_s = center_s >= 0.0 ? center_s : -1.0;
 
         for (int32_t ey = -rad; ey <= rad; ey++) {
             int32_t ny = cy + ey * (int32_t)step;
@@ -375,12 +440,15 @@ void rot_motion_refine_int(const rot_motion_work *w, const rot_plane *a, const u
                 continue;
             }
             for (int32_t ex = -rad; ex <= rad; ex++) {
+                if (ex == 0 && ey == 0) {
+                    continue;
+                }
                 int32_t nx = cx + ex * (int32_t)step;
                 if (nx < -max_dx || nx > max_dx) {
                     continue;
                 }
                 double s = score_full_boxed(a, a_mask, b, b_mask, nx, ny, box, nblk);
-                if (s > best_s) {
+                if (s >= 0.0 && s > best_s) {
                     best_s = s;
                     best_x = nx;
                     best_y = ny;
@@ -441,6 +509,39 @@ ROT_MOTION_HOT static rot_motion_eval eval_grid_int_nomask(const uint8_t *restri
                        (g.ny + step - 1u) / step);
 }
 
+static inline rot_block_sums sum_block_frac_inline(const uint8_t *restrict ap, const uint8_t *restrict bp, uint32_t pw,
+                                                   uint16_t w00, uint16_t w01, uint16_t w10, uint16_t w11) {
+    uint32_t sa = 0;
+    uint32_t sb = 0;
+    uint32_t saa = 0;
+    uint32_t sbb = 0;
+    uint32_t sab = 0;
+    for (uint32_t j = 0; j < ROT_MOTION_BLOCK; j++) {
+        const uint8_t *ra0 = ap + (size_t)j * pw;
+        const uint8_t *ra1 = ra0 + pw;
+        const uint8_t *rb = bp + (size_t)j * pw;
+        for (uint32_t i = 0; i < ROT_MOTION_BLOCK; i++) {
+            uint32_t va = ((uint32_t)w00 * ra0[i] + (uint32_t)w01 * ra0[i + 1u] + (uint32_t)w10 * ra1[i] +
+                           (uint32_t)w11 * ra1[i + 1u] + 128u) >>
+                          8u;
+            uint32_t vb = rb[i];
+            sa += va;
+            sb += vb;
+            saa += va * va;
+            sbb += vb * vb;
+            sab += va * vb;
+        }
+    }
+    return (rot_block_sums){
+        .cnt = ROT_MOTION_BLOCK * ROT_MOTION_BLOCK,
+        .sa = sa,
+        .sb = sb,
+        .saa = saa,
+        .sbb = sbb,
+        .sab = sab,
+    };
+}
+
 /* 8-bit bilinear weights summing to 256 keep interpolation inside uint16_t SIMD lanes. */
 ROT_MOTION_HOT static rot_motion_eval eval_grid_frac_nomask(const uint8_t *restrict pa, const uint8_t *restrict pb,
                                                             uint32_t pw, rot_grid g, double x, double y, int32_t ix,
@@ -455,31 +556,54 @@ ROT_MOTION_HOT static rot_motion_eval eval_grid_frac_nomask(const uint8_t *restr
         for (uint32_t bx = 0; bx < g.nx; bx += step) {
             uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
             uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
-            uint32_t sa = 0;
-            uint32_t sb = 0;
-            uint32_t saa = 0;
-            uint32_t sbb = 0;
-            uint32_t sab = 0;
-            const uint8_t *ap = pa + (size_t)y_a * pw + x_a;
-            const uint8_t *bp = pb + (size_t)y_b * pw + x_b;
-            for (uint32_t j = 0; j < ROT_MOTION_BLOCK; j++) {
-                const uint8_t *ra0 = ap + (size_t)j * pw;
-                const uint8_t *ra1 = ra0 + pw;
-                const uint8_t *rb = bp + (size_t)j * pw;
-                for (uint32_t i = 0; i < ROT_MOTION_BLOCK; i++) {
-                    uint32_t va = ((uint32_t)w00 * ra0[i] + (uint32_t)w01 * ra0[i + 1u] + (uint32_t)w10 * ra1[i] +
-                                   (uint32_t)w11 * ra1[i + 1u] + 128u) >>
-                                  8u;
-                    uint32_t vb = rb[i];
-                    sa += va;
-                    sb += vb;
-                    saa += va * va;
-                    sbb += vb * vb;
-                    sab += va * vb;
+            rot_block_sums s =
+                sum_block_frac_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, w00, w01, w10, w11);
+            double c = 0.0;
+            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
+                textured++;
+                if (c >= ROT_CORR_THR) {
+                    agreed++;
+                }
+                if (c > 0.0) {
+                    corr_sum += c;
                 }
             }
-            rot_block_sums s = {
-                .cnt = ROT_MOTION_BLOCK * ROT_MOTION_BLOCK, .sa = sa, .sb = sb, .saa = saa, .sbb = sbb, .sab = sab};
+        }
+    }
+    return finish_eval(x, y, textured, agreed, corr_sum, (g.nx + step - 1u) / step, (g.ny + step - 1u) / step);
+}
+
+ROT_MOTION_HOT static rot_motion_eval eval_grid_masked(const uint8_t *restrict pa, const uint8_t *restrict a_mask,
+                                                       const uint8_t *restrict pb, const uint8_t *restrict b_mask,
+                                                       uint32_t pw, rot_grid g, double x, double y, int32_t ix,
+                                                       int32_t iy, bool is_frac, int32_t pad_x, int32_t pad_y,
+                                                       uint16_t w00, uint16_t w01, uint16_t w10, uint16_t w11,
+                                                       uint32_t step) {
+    uint32_t aw = ROT_MOTION_BLOCK + (uint32_t)pad_x;
+    uint32_t ah = ROT_MOTION_BLOCK + (uint32_t)pad_y;
+    uint32_t textured = 0;
+    uint32_t agreed = 0;
+    double corr_sum = 0.0;
+    for (uint32_t by = 0; by < g.ny; by += step) {
+        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
+        uint32_t y_a = (uint32_t)((int32_t)y_b + iy);
+        for (uint32_t bx = 0; bx < g.nx; bx += step) {
+            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
+            uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
+            rot_block_sums s = {0};
+            if (rot_motion_rect_mask_clear(a_mask, pw, x_a, y_a, aw, ah) &&
+                rot_motion_block24_mask_clear(b_mask, pw, x_b, y_b)) {
+                s = !is_frac ? sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw,
+                                                    ROT_MOTION_BLOCK)
+                             : sum_block_frac_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, w00,
+                                                     w01, w10, w11);
+            } else {
+                s = sum_block_masked(pa, a_mask, pb, b_mask, pw, x_a, y_a, x_b, y_b, ROT_MOTION_BLOCK, is_frac, pad_x,
+                                     pad_y, w00, w01, w10, w11);
+                if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
+                    continue;
+                }
+            }
             double c = 0.0;
             if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
                 textured++;
@@ -500,7 +624,7 @@ rot_motion_eval rot_motion_eval_at(const rot_motion_work *w, const rot_plane *a,
     rot_motion_eval empty = {.x = x, .y = y};
     uint32_t pw = w->width;
     uint32_t ph = w->height;
-    if (fabs(x) > (double)pw || fabs(y) > (double)ph) {
+    if (!isfinite(x) || !isfinite(y) || !(fabs(x) <= (double)pw) || !(fabs(y) <= (double)ph)) {
         return empty;
     }
 
@@ -509,8 +633,8 @@ rot_motion_eval rot_motion_eval_at(const rot_motion_work *w, const rot_plane *a,
     double fx = x - (double)ix;
     double fy = y - (double)iy;
     bool is_frac = fx > 1e-4 || fy > 1e-4;
-    int32_t pad_x = fx > 1e-4 ? 1 : 0;
-    int32_t pad_y = fy > 1e-4 ? 1 : 0;
+    int32_t pad_x = is_frac ? 1 : 0;
+    int32_t pad_y = is_frac ? 1 : 0;
     rot_grid g = {0};
     if (!compute_overlap_grid(pw, ph, ROT_MOTION_BLOCK, ix, iy, pad_x, pad_y, w->min_ov_w, w->min_ov_h, &g)) {
         return empty;
@@ -530,34 +654,42 @@ rot_motion_eval rot_motion_eval_at(const rot_motion_work *w, const rot_plane *a,
         }
         return eval_grid_frac_nomask(a->luma, b->luma, pw, g, x, y, ix, iy, w00, w01, w10, w11, step);
     }
+    return eval_grid_masked(a->luma, a_mask, b->luma, b_mask, pw, g, x, y, ix, iy, is_frac, pad_x, pad_y, w00, w01, w10,
+                            w11, step);
+}
 
-    uint32_t textured = 0;
-    uint32_t agreed = 0;
-    double corr_sum = 0.0;
-    for (uint32_t by = 0; by < g.ny; by += step) {
+ROT_MOTION_HOT static uint32_t scan_subpix_pool(const uint8_t *restrict pa, const uint8_t *restrict a_mask,
+                                                const uint8_t *restrict pb, const uint8_t *restrict b_mask, uint32_t pw,
+                                                rot_grid g, int32_t dx0, int32_t dy0, uint32_t step, int32_t *pool_bx,
+                                                int32_t *pool_by, uint32_t pool_cap) {
+    uint32_t found = 0;
+    for (uint32_t by = 0; by < g.ny && found < pool_cap; by += step) {
         uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + iy);
-        for (uint32_t bx = 0; bx < g.nx; bx += step) {
+        uint32_t y_a = (uint32_t)((int32_t)y_b + dy0);
+        for (uint32_t bx = 0; bx < g.nx && found < pool_cap; bx += step) {
             uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
-            rot_block_sums s = sum_block_masked(a->luma, a_mask, b->luma, b_mask, pw, x_a, y_a, x_b, y_b,
-                                                ROT_MOTION_BLOCK, is_frac, pad_x, pad_y, w00, w01, w10, w11);
-            if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
-                continue;
+            uint32_t x_a = (uint32_t)((int32_t)x_b + dx0);
+            rot_block_sums s = {0};
+            if (rot_motion_block24_mask_clear(a_mask, pw, x_a, y_a) &&
+                rot_motion_block24_mask_clear(b_mask, pw, x_b, y_b)) {
+                s = sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw,
+                                         ROT_MOTION_BLOCK);
+            } else {
+                s = sum_block_masked(pa, a_mask, pb, b_mask, pw, x_a, y_a, x_b, y_b, ROT_MOTION_BLOCK, false, 0, 0, 0,
+                                     0, 0, 0);
+                if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
+                    continue;
+                }
             }
             double c = 0.0;
-            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
-                textured++;
-                if (c >= ROT_CORR_THR) {
-                    agreed++;
-                }
-                if (c > 0.0) {
-                    corr_sum += c;
-                }
+            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c) && c >= 0.45) {
+                pool_bx[found] = (int32_t)x_b;
+                pool_by[found] = (int32_t)y_b;
+                found++;
             }
         }
     }
-    return finish_eval(x, y, textured, agreed, corr_sum, (g.nx + step - 1u) / step, (g.ny + step - 1u) / step);
+    return found;
 }
 
 static uint32_t collect_subpix_blocks(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask,
@@ -567,35 +699,32 @@ static uint32_t collect_subpix_blocks(const rot_motion_work *w, const rot_plane 
     if (!compute_overlap_grid(w->width, w->height, ROT_MOTION_BLOCK, dx0, dy0, 0, 0, w->min_ov_w, w->min_ov_h, &g)) {
         return 0;
     }
-    uint32_t step = 1u;
-    while ((g.nx / step) * (g.ny / step) > cap * 2u && step < 16u) {
-        step++;
+    uint32_t pool_cap = cap * 4u;
+    if (pool_cap > ROT_MOTION_SUBPIX_POOL) {
+        pool_cap = ROT_MOTION_SUBPIX_POOL;
     }
-    uint32_t pw = w->width;
-    uint32_t saved = 0;
-    for (uint32_t by = 0; by < g.ny && saved < cap; by += step) {
-        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + dy0);
-        for (uint32_t bx = 0; bx < g.nx && saved < cap; bx += step) {
-            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + dx0);
-            rot_block_sums s = (a_mask == NULL && b_mask == NULL)
-                                   ? sum_block_int_inline(a->luma + (size_t)y_a * pw + x_a,
-                                                          b->luma + (size_t)y_b * pw + x_b, pw, ROT_MOTION_BLOCK)
-                                   : sum_block_masked(a->luma, a_mask, b->luma, b_mask, pw, x_a, y_a, x_b, y_b,
-                                                      ROT_MOTION_BLOCK, false, 0, 0, 0, 0, 0, 0);
-            if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
-                continue;
-            }
-            double c = 0.0;
-            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c) && c >= 0.45) {
-                out_bx[saved] = (int32_t)x_b;
-                out_by[saved] = (int32_t)y_b;
-                saved++;
-            }
+    int32_t pool_bx[ROT_MOTION_SUBPIX_POOL];
+    int32_t pool_by[ROT_MOTION_SUBPIX_POOL];
+    uint32_t step = grid_stride_for_cap(g.nx, g.ny, pool_cap);
+    uint32_t found =
+        scan_subpix_pool(a->luma, a_mask, b->luma, b_mask, w->width, g, dx0, dy0, step, pool_bx, pool_by, pool_cap);
+    if (found < 4u && step > 1u) {
+        found =
+            scan_subpix_pool(a->luma, a_mask, b->luma, b_mask, w->width, g, dx0, dy0, 1u, pool_bx, pool_by, pool_cap);
+    }
+    if (found <= cap) {
+        for (uint32_t i = 0; i < found; i++) {
+            out_bx[i] = pool_bx[i];
+            out_by[i] = pool_by[i];
         }
+        return found;
     }
-    return saved;
+    for (uint32_t i = 0; i < cap; i++) {
+        uint32_t idx = (i * found) / cap;
+        out_bx[i] = pool_bx[idx];
+        out_by[i] = pool_by[idx];
+    }
+    return cap;
 }
 
 static void catmull_weights(double t, float w[4]) {
@@ -793,17 +922,50 @@ static bool subpixel_step(const rot_plane *a, const uint8_t *a_mask, const rot_p
 
     if (cubic && a_mask == NULL && b_mask == NULL) {
         lk_step_cubic_nomask(a->luma, b->luma, a->width, a->height, bx_list, by_list, nblk, ix, iy, wx, wy, &acc);
+    } else if (cubic) {
+        int32_t clean_bx[ROT_MOTION_SUBPIX_BLOCKS];
+        int32_t clean_by[ROT_MOTION_SUBPIX_BLOCKS];
+        uint32_t nclean = 0;
+        uint32_t pw = a->width;
+        uint32_t ph = a->height;
+        for (uint32_t k = 0; k < nblk; k++) {
+            int32_t bx0 = bx_list[k];
+            int32_t by0 = by_list[k];
+            bool in_bounds = bx0 >= 1 && bx0 + ROT_MOTION_BLOCK + 1 <= (int32_t)pw && by0 >= 1 &&
+                             by0 + ROT_MOTION_BLOCK + 1 <= (int32_t)ph && bx0 + ix >= 1 &&
+                             bx0 + ix + ROT_MOTION_BLOCK + 2 <= (int32_t)pw && by0 + iy >= 1 &&
+                             by0 + iy + ROT_MOTION_BLOCK + 2 <= (int32_t)ph;
+            if (in_bounds && nclean < ROT_MOTION_SUBPIX_BLOCKS &&
+                rot_motion_rect_mask_clear(a_mask, pw, (uint32_t)(bx0 + ix - 1), (uint32_t)(by0 + iy - 1),
+                                           ROT_MOTION_BLOCK + 3u, ROT_MOTION_BLOCK + 3u) &&
+                rot_motion_rect_mask_clear(b_mask, pw, (uint32_t)(bx0 - 1), (uint32_t)(by0 - 1), ROT_MOTION_BLOCK + 2u,
+                                           ROT_MOTION_BLOCK + 2u)) {
+                clean_bx[nclean] = bx0;
+                clean_by[nclean] = by0;
+                nclean++;
+            } else {
+                lk_block_general(a, a_mask, b, b_mask, bx0, by0, ix, iy, fx, fy, wx, wy, true, &acc);
+            }
+        }
+        if (nclean > 0) {
+            lk_step_cubic_nomask(a->luma, b->luma, pw, ph, clean_bx, clean_by, nclean, ix, iy, wx, wy, &acc);
+        }
     } else {
         for (uint32_t k = 0; k < nblk; k++) {
-            lk_block_general(a, a_mask, b, b_mask, bx_list[k], by_list[k], ix, iy, fx, fy, wx, wy, cubic, &acc);
+            lk_block_general(a, a_mask, b, b_mask, bx_list[k], by_list[k], ix, iy, fx, fy, wx, wy, false, &acc);
         }
     }
     if (acc.used < 64u) {
         return false;
     }
     *out_loss = acc.loss / (double)acc.used;
-    acc.hxx += 100.0;
-    acc.hyy += 100.0;
+    double trace = acc.hxx + acc.hyy;
+    if (trace <= 0.0) {
+        return false;
+    }
+    double damp = fmax(1e-3 * trace, 1.0);
+    acc.hxx += damp;
+    acc.hyy += damp;
     double det = acc.hxx * acc.hyy - acc.hxy * acc.hxy;
     if (det <= 1e-6 * acc.hxx * acc.hyy) {
         return false;
@@ -872,11 +1034,23 @@ rot_motion_eval rot_motion_refine_subpix(const rot_motion_work *w, const rot_pla
         }
     }
 
+    rot_motion_eval base = rot_motion_eval_at(w, a, a_mask, b, b_mask, (double)dx0, (double)dy0);
+    if (fabs(best_x - (double)dx0) <= 1e-4 && fabs(best_y - (double)dy0) <= 1e-4) {
+        return base;
+    }
     rot_motion_eval refined = rot_motion_eval_at(w, a, a_mask, b, b_mask, best_x, best_y);
-    if (refined.blocks > 0) {
+    if (refined.blocks > 0 && base.blocks > 0 && refined.rank_score < base.rank_score) {
+        rot_motion_eval rev = rot_motion_eval_at(w, b, b_mask, a, a_mask, -best_x, -best_y);
+        if (rev.blocks > 0 && rev.rank_score > refined.rank_score) {
+            refined = rev;
+            refined.x = best_x;
+            refined.y = best_y;
+        }
+    }
+    if (refined.blocks > 0 && (base.blocks == 0 || refined.rank_score >= base.rank_score)) {
         return refined;
     }
-    return rot_motion_eval_at(w, a, a_mask, b, b_mask, (double)dx0, (double)dy0);
+    return base;
 }
 
 static void scan_ring_candidates(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask,

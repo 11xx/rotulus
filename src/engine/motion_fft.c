@@ -147,8 +147,9 @@ ROT_MOTION_HOT static void fft_batch8(float *restrict re, float *restrict im, ui
     }
 }
 
-static void rfft2d_rows(const rot_motion_fft2d *f, const float *spatial, uint32_t active_rows, float *spec_re,
-                        float *spec_im, float *bre, float *bim) {
+ROT_MOTION_HOT static void rfft2d_rows(const rot_motion_fft2d *f, const float *restrict spatial, uint32_t active_rows,
+                                       float *restrict spec_re, float *restrict spec_im, float *restrict bre,
+                                       float *restrict bim) {
     uint32_t fw = f->fw;
     uint32_t fh = f->fh;
     uint32_t m = f->x_plan.m;
@@ -211,8 +212,8 @@ static void rfft2d_rows(const rot_motion_fft2d *f, const float *spatial, uint32_
     }
 }
 
-static void fft2d_cols(const rot_motion_fft2d *f, float *spec_re, float *spec_im, float *bre, float *bim,
-                       bool inverse) {
+ROT_MOTION_HOT static void fft2d_cols(const rot_motion_fft2d *f, float *restrict spec_re, float *restrict spec_im,
+                                      float *restrict bre, float *restrict bim, bool inverse) {
     uint32_t fh = f->fh;
     uint32_t stride = f->col_stride;
     const uint32_t *brev = f->y_plan.bitrev;
@@ -235,8 +236,9 @@ static void fft2d_cols(const rot_motion_fft2d *f, float *spec_re, float *spec_im
     }
 }
 
-static void irfft2d_rows(const rot_motion_fft2d *f, const float *spec_re, const float *spec_im, float *spatial,
-                         float *bre, float *bim) {
+ROT_MOTION_HOT static void irfft2d_rows(const rot_motion_fft2d *f, const float *restrict spec_re,
+                                        const float *restrict spec_im, float *restrict spatial, float *restrict bre,
+                                        float *restrict bim) {
     uint32_t fw = f->fw;
     uint32_t fh = f->fh;
     uint32_t m = f->x_plan.m;
@@ -285,8 +287,10 @@ static void irfft2d_rows(const rot_motion_fft2d *f, const float *spec_re, const 
     }
 }
 
-ROT_MOTION_HOT static void cross_power_whiten(float *restrict a_re, float *restrict a_im, float *restrict b_re,
-                                              const float *restrict b_im, uint32_t fh, uint32_t fw, uint32_t stride) {
+ROT_MOTION_HOT static void cross_power_whiten(float *restrict a_re, float *restrict a_im, const float *restrict b_re,
+                                              const float *restrict b_im, float *restrict d_buf, uint32_t fh,
+                                              uint32_t fw, uint32_t stride) {
+    assert(stride <= fw);
     uint32_t cols = fw / 2u + 1u;
     double sum_d = 0.0;
     for (uint32_t y = 0; y < fh; y++) {
@@ -295,17 +299,16 @@ ROT_MOTION_HOT static void cross_power_whiten(float *restrict a_re, float *restr
             size_t i = base + x;
             float cr = a_re[i] * b_re[i] + a_im[i] * b_im[i];
             float ci = a_im[i] * b_re[i] - a_re[i] * b_im[i];
-            float mag = sqrtf(cr * cr + ci * ci);
-            float d = sqrtf(mag * sqrtf(mag));
+            float d = sqrtf(sqrtf(cr * cr + ci * ci));
             a_re[i] = cr;
             a_im[i] = ci;
-            b_re[i] = d;
+            d_buf[i] = d;
             sum_d += (double)d;
         }
         for (uint32_t x = cols; x < stride; x++) {
             a_re[base + x] = 0.0f;
             a_im[base + x] = 0.0f;
-            b_re[base + x] = 0.0f;
+            d_buf[base + x] = 0.0f;
         }
     }
     float eps = 0.05f * (float)(sum_d / (double)((size_t)fh * cols)) + 1e-12f;
@@ -313,7 +316,7 @@ ROT_MOTION_HOT static void cross_power_whiten(float *restrict a_re, float *restr
         size_t base = (size_t)y * stride;
         for (uint32_t x = 0; x < cols; x++) {
             size_t i = base + x;
-            float inv = 1.0f / (b_re[i] + eps);
+            float inv = 1.0f / (d_buf[i] + eps);
             a_re[i] *= inv;
             a_im[i] *= inv;
         }
@@ -347,17 +350,8 @@ ROT_MOTION_HOT static void build_gradient_nomask(const uint8_t *restrict src, ui
     }
 }
 
-static void build_gradient_buf(const uint8_t *src, const uint8_t *mask, uint32_t rw, uint32_t rh, uint32_t fw,
-                               uint32_t fh, float *dst) {
-    memset(dst, 0, (size_t)fw * fh * sizeof *dst);
-    if (rw < 3u || rh < 3u) {
-        return;
-    }
-    if (mask == NULL) {
-        build_gradient_nomask(src, rw, rh, fw, dst);
-        return;
-    }
-
+ROT_MOTION_HOT static void build_gradient_masked(const uint8_t *restrict src, const uint8_t *restrict mask, uint32_t rw,
+                                                 uint32_t rh, uint32_t fw, float *restrict dst) {
     double sum = 0.0;
     size_t count = 0;
     for (uint32_t y = 1; y + 1u < rh; y++) {
@@ -397,22 +391,38 @@ static void build_gradient_buf(const uint8_t *src, const uint8_t *mask, uint32_t
     }
 }
 
+static void build_gradient_buf(const uint8_t *src, const uint8_t *mask, uint32_t rw, uint32_t rh, uint32_t fw,
+                               uint32_t fh, float *dst) {
+    memset(dst, 0, (size_t)fw * fh * sizeof *dst);
+    if (rw < 3u || rh < 3u) {
+        return;
+    }
+    if (mask == NULL) {
+        build_gradient_nomask(src, rw, rh, fw, dst);
+        return;
+    }
+    build_gradient_masked(src, mask, rw, rh, fw, dst);
+}
+
+void rot_motion_fft_plane(rot_motion_work *w, const rot_motion_fft2d *f, const uint8_t *p, const uint8_t *m,
+                          uint32_t rw, uint32_t rh, float *spec_re, float *spec_im) {
+    build_gradient_buf(p, m, rw, rh, f->fw, f->fh, w->spatial);
+    rfft2d_rows(f, w->spatial, rh, spec_re, spec_im, w->batch_re, w->batch_im);
+    fft2d_cols(f, spec_re, spec_im, w->batch_re, w->batch_im, false);
+}
+
 void rot_motion_phase_corr(rot_motion_work *w, const rot_motion_fft2d *f, const uint8_t *pa, const uint8_t *ma,
-                           const uint8_t *pb, const uint8_t *mb, uint32_t rw, uint32_t rh) {
-    build_gradient_buf(pa, ma, rw, rh, f->fw, f->fh, w->spatial);
-    rfft2d_rows(f, w->spatial, rh, w->spec_a_re, w->spec_a_im, w->batch_re, w->batch_im);
-    fft2d_cols(f, w->spec_a_re, w->spec_a_im, w->batch_re, w->batch_im, false);
-
-    build_gradient_buf(pb, mb, rw, rh, f->fw, f->fh, w->spatial);
-    rfft2d_rows(f, w->spatial, rh, w->spec_b_re, w->spec_b_im, w->batch_re, w->batch_im);
-    fft2d_cols(f, w->spec_b_re, w->spec_b_im, w->batch_re, w->batch_im, false);
-
-    cross_power_whiten(w->spec_a_re, w->spec_a_im, w->spec_b_re, w->spec_b_im, f->fh, f->fw, f->col_stride);
+                           const uint8_t *pb, const uint8_t *mb, uint32_t rw, uint32_t rh, bool reuse_b_spec) {
+    rot_motion_fft_plane(w, f, pa, ma, rw, rh, w->spec_a_re, w->spec_a_im);
+    if (!reuse_b_spec) {
+        rot_motion_fft_plane(w, f, pb, mb, rw, rh, w->spec_b_re, w->spec_b_im);
+    }
+    cross_power_whiten(w->spec_a_re, w->spec_a_im, w->spec_b_re, w->spec_b_im, w->spatial, f->fh, f->fw, f->col_stride);
     fft2d_cols(f, w->spec_a_re, w->spec_a_im, w->batch_re, w->batch_im, true);
     irfft2d_rows(f, w->spec_a_re, w->spec_a_im, w->spatial, w->batch_re, w->batch_im);
 }
 
-static uint32_t scan_tile_maxima(const float *corr, uint32_t fw, uint32_t fh, rot_motion_peak *tiles) {
+ROT_MOTION_HOT static uint32_t scan_tile_maxima(const float *corr, uint32_t fw, uint32_t fh, rot_motion_peak *tiles) {
     uint32_t nt = 0;
     float min_v = -1e30f;
     uint32_t min_idx = 0;

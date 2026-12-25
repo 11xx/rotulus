@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "engine/motion.h"
+#include "engine/motion_internal.h"
 
 #include <assert.h>
 #include <math.h>
@@ -229,16 +230,12 @@ static rot_plane crop_fractional(const rot_plane *doc, double x, double y, uint3
 
 /* Simulates lossy video compression: 3x3 blur, 8x8 DCT quantisation, and luma noise. */
 static void simulate_compression(rot_plane *p, double qstep, int32_t noise_amp, uint64_t seed) {
-    static double dct_c[8][8];
-    static bool dct_ready = false;
-    if (!dct_ready) {
-        for (int u = 0; u < 8; u++) {
-            double alpha = u == 0 ? sqrt(1.0 / 8.0) : sqrt(2.0 / 8.0);
-            for (int x = 0; x < 8; x++) {
-                dct_c[u][x] = alpha * cos(((2.0 * (double)x + 1.0) * (double)u * TEST_PI) / 16.0);
-            }
+    double dct_c[8][8];
+    for (int u = 0; u < 8; u++) {
+        double alpha = u == 0 ? sqrt(1.0 / 8.0) : sqrt(2.0 / 8.0);
+        for (int x = 0; x < 8; x++) {
+            dct_c[u][x] = alpha * cos(((2.0 * (double)x + 1.0) * (double)u * TEST_PI) / 16.0);
         }
-        dct_ready = true;
     }
 
     uint32_t w = p->width;
@@ -582,6 +579,268 @@ static void test_unrelated_and_table_rival(void) {
     rot_motion_close(work);
 }
 
+static void test_1d_fractional_and_guards(void) {
+    /* 1D-fractional X-only shift at 320x360 (360 = 15 * 24) and Y-only on 24*k dims. */
+    rot_plane text320 = make_text_canvas(340, 420, 801);
+    rot_plane a320 = crop_fractional(&text320, 4.0, 4.0, 320, 360);
+    rot_plane b320 = crop_fractional(&text320, 4.5, 4.0, 320, 360);
+    rot_motion_work *w320 = NULL;
+    assert(rot_motion_open(320, 360, &w320) == ROT_OK);
+
+    rot_motion_eval ev_nan = rot_motion_eval_at(w320, &a320, NULL, &b320, NULL, NAN, 0.0);
+    assert(ev_nan.blocks == 0u);
+    ev_nan = rot_motion_eval_at(w320, &a320, NULL, &b320, NULL, 0.0, NAN);
+    assert(ev_nan.blocks == 0u);
+    ev_nan = rot_motion_eval_at(w320, &a320, NULL, &b320, NULL, INFINITY, -INFINITY);
+    assert(ev_nan.blocks == 0u);
+
+    uint8_t *edge_mask = calloc(320u * 360u, 1);
+    assert(edge_mask != NULL);
+    edge_mask[0] = 1u;
+    rot_motion_eval ev_x = rot_motion_eval_at(w320, &a320, NULL, &b320, NULL, 0.5, 0.0);
+    assert(ev_x.blocks > 0u && ev_x.agreement >= 0.90);
+    rot_motion_eval ev_xm = rot_motion_eval_at(w320, &a320, edge_mask, &b320, edge_mask, 0.5, 0.0);
+    assert(ev_xm.blocks > 0u && ev_xm.agreement >= 0.90);
+
+    rot_motion m320 = {0};
+    assert(rot_motion_estimate(w320, &a320, NULL, &b320, NULL, NULL, &m320) == ROT_OK);
+    assert(hypot(m320.x - 0.5, m320.y) < 0.20);
+
+    /* Symmetric Y-only fractional shift where width is 24*k and height is 24*k + 1. */
+    rot_plane text720 = make_text_canvas(730, 740, 802);
+    rot_plane a720 = crop_fractional(&text720, 2.0, 2.0, 720, 721);
+    rot_plane b720 = crop_fractional(&text720, 2.0, 2.5, 720, 721);
+    rot_motion_work *w720 = NULL;
+    assert(rot_motion_open(720, 721, &w720) == ROT_OK);
+    uint8_t *m720 = calloc(720u * 721u, 1);
+    assert(m720 != NULL);
+    m720[0] = 1u;
+    rot_motion_eval ev_y = rot_motion_eval_at(w720, &a720, NULL, &b720, NULL, 0.0, 0.5);
+    assert(ev_y.blocks > 0u && ev_y.agreement >= 0.90);
+    rot_motion_eval ev_ym = rot_motion_eval_at(w720, &a720, m720, &b720, m720, 0.0, 0.5);
+    assert(ev_ym.blocks > 0u && ev_ym.agreement >= 0.90);
+
+    /* 2560x1440 1D-fractional shift (0.5, 48.0) hitting exact 24*k overlap height. */
+    rot_plane doc2k = make_text_canvas(2576, 1520, 803);
+    rot_plane a2k = crop_fractional(&doc2k, 4.0, 8.0, 2560, 1440);
+    rot_plane b2k = crop_fractional(&doc2k, 4.5, 56.0, 2560, 1440);
+    rot_motion_work *w2k = NULL;
+    assert(rot_motion_open(2560, 1440, &w2k) == ROT_OK);
+    assert(w2k->scale == 8u && w2k->fft_full.fw == 512u && w2k->fft_full.fh == 256u);
+    rot_motion_eval ev_2k = rot_motion_eval_at(w2k, &a2k, NULL, &b2k, NULL, 0.5, 48.0);
+    assert(ev_2k.blocks > 0u && ev_2k.agreement >= 0.90);
+
+    free(a2k.luma);
+    free(b2k.luma);
+    free(doc2k.luma);
+    rot_motion_close(w2k);
+    free(m720);
+    free(a720.luma);
+    free(b720.luma);
+    free(text720.luma);
+    rot_motion_close(w720);
+    free(edge_mask);
+    free(a320.luma);
+    free(b320.luma);
+    free(text320.luma);
+    rot_motion_close(w320);
+}
+
+static void test_refine_and_tiny_grid(void) {
+    /* Sparse masked neighborhood in rot_motion_refine_int must not drift top-left. */
+    rot_plane blank = plane_alloc(256, 256);
+    memset(blank.luma, 180, 256u * 256u);
+    uint8_t *mostly_masked = malloc(256u * 256u);
+    assert(mostly_masked != NULL);
+    memset(mostly_masked, 1, 256u * 256u);
+    rot_motion_work *w256 = NULL;
+    assert(rot_motion_open(256, 256, &w256) == ROT_OK);
+    int32_t out_dx = 0;
+    int32_t out_dy = 0;
+    rot_motion_refine_int(w256, &blank, mostly_masked, &blank, mostly_masked, 12, -16, 4u, &out_dx, &out_dy);
+    assert(out_dx == 12 && out_dy == -16);
+    free(mostly_masked);
+    free(blank.luma);
+    rot_motion_close(w256);
+
+    /* rot_motion_refine_subpix must never return a lower rank_score than its integer start. */
+    rot_plane text = make_text_canvas(340, 420, 811);
+    rot_plane a = crop_fractional(&text, 4.0, 20.0, 320, 360);
+    rot_plane b = crop_fractional(&text, 4.0, 20.0, 320, 360);
+    /* Corrupt one small patch so LK sees slight residual while (0, 0) remains exact globally. */
+    for (uint32_t y = 24u; y < 72u; y++) {
+        for (uint32_t x = 24u; x < 72u; x++) {
+            b.luma[(size_t)y * 320u + x] = (uint8_t)(b.luma[(size_t)y * 320u + x] ^ 0x3fu);
+        }
+    }
+    rot_motion_work *w320 = NULL;
+    assert(rot_motion_open(320, 360, &w320) == ROT_OK);
+    rot_motion_eval base = rot_motion_eval_at(w320, &a, NULL, &b, NULL, 0.0, 0.0);
+    rot_motion_eval sub = rot_motion_refine_subpix(w320, &a, NULL, &b, NULL, 0, 0, ROT_MOTION_SUBPIX_ITERS);
+    assert(sub.blocks > 0u && sub.rank_score >= base.rank_score);
+    free(a.luma);
+    free(b.luma);
+    free(text.luma);
+    rot_motion_close(w320);
+
+    /* Tiny 48x48 view shifted so overlap has < 4 blocks remains matchable via clamped min_blocks_for_grid. */
+    rot_plane tiny_doc = make_map_canvas(120, 120, 812);
+    for (uint32_t y = 8u; y < 100u; y += 12u) {
+        for (uint32_t x = 8u; x < 100u; x += 12u) {
+            draw_glyph(&tiny_doc, x, y, x * 31u + y * 17u, 20u);
+        }
+    }
+    rot_plane ta = crop_fractional(&tiny_doc, 10.0, 10.0, 48, 48);
+    rot_plane tb = crop_fractional(&tiny_doc, 22.0, 22.0, 48, 48);
+    rot_motion_work *wtiny = NULL;
+    assert(rot_motion_open(48, 48, &wtiny) == ROT_OK);
+    rot_motion_eval tev = rot_motion_eval_at(wtiny, &ta, NULL, &tb, NULL, 12.0, 12.0);
+    assert(tev.blocks >= 1u && tev.agreement >= 0.90);
+    rot_motion tm = {0};
+    assert(rot_motion_estimate(wtiny, &ta, NULL, &tb, NULL, NULL, &tm) == ROT_OK);
+    assert(hypot(tm.x - 12.0, tm.y - 12.0) < 0.25 && tm.blocks >= 1u);
+    free(ta.luma);
+    free(tb.luma);
+    free(tiny_doc.luma);
+    rot_motion_close(wtiny);
+}
+
+static void test_low_texture_flicker_and_aspect_bounds(void) {
+    /* Low-texture scene (only 6 faint blocks) with clipped brightness flicker and sub-pixel shift. */
+    uint32_t w = 320;
+    uint32_t h = 360;
+    rot_plane doc = plane_alloc(w + 24u, h + 120u);
+    memset(doc.luma, 250, (size_t)doc.width * doc.height);
+    static const uint32_t pos[][2] = {
+        {40, 40}, {200, 60}, {100, 160}, {220, 220}, {60, 290}, {180, 330},
+    };
+    for (size_t k = 0; k < sizeof pos / sizeof *pos; k++) {
+        for (uint32_t g = 0; g < 3u; g++) {
+            draw_glyph(&doc, pos[k][0] + g * 8u, pos[k][1], (uint32_t)(900u + k * 7u + g), 175u);
+        }
+    }
+    double dx = 0.35;
+    double dy = 24.40;
+    rot_plane a = crop_fractional(&doc, 4.0, 8.0, w, h);
+    rot_plane b = crop_fractional(&doc, 4.0 + dx, 8.0 + dy, w, h);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        b.luma[i] = clamp_u8((double)b.luma[i] + 8.0);
+    }
+
+    rot_motion_work *work = NULL;
+    assert(rot_motion_open(w, h, &work) == ROT_OK);
+    rot_motion m = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &b, NULL, NULL, &m) == ROT_OK);
+    assert(hypot(m.x - dx, m.y - dy) < 0.25);
+    assert(m.agreement >= 0.80);
+    free(a.luma);
+    free(b.luma);
+    free(doc.luma);
+    rot_motion_close(work);
+
+    /* Extreme aspect ratios must keep FFT scratch bounded (<= 256 * 1024 points). */
+    static const uint32_t extreme[][2] = {
+        {64, 32768},
+        {32768, 64},
+        {24, 32768},
+        {4, 32768},
+    };
+    for (size_t i = 0; i < sizeof extreme / sizeof *extreme; i++) {
+        rot_motion_work *ew = NULL;
+        assert(rot_motion_open(extreme[i][0], extreme[i][1], &ew) == ROT_OK && ew != NULL);
+        assert((uint64_t)ew->fft_full.fw * ew->fft_full.fh <= 256u * 1024u);
+        rot_motion_close(ew);
+    }
+}
+
+static void test_target_cache_and_2560_masks(void) {
+    uint32_t w = 2560;
+    uint32_t h = 1440;
+    rot_plane doc = make_text_canvas(w + 48u, h + 320u, 850);
+    double dx = 3.35;
+    double dy = 142.65;
+    rot_plane a = crop_fractional(&doc, 8.0, 20.0, w, h);
+    rot_plane a2 = crop_fractional(&doc, 14.0, 36.0, w, h);
+    rot_plane b = crop_fractional(&doc, 8.0 + dx, 20.0 + dy, w, h);
+    free(doc.luma);
+
+    uint8_t *zero_mask = calloc((size_t)w * h, 1);
+    uint8_t *hdr_mask = calloc((size_t)w * h, 1);
+    assert(zero_mask != NULL && hdr_mask != NULL);
+    memset(hdr_mask, 1, (size_t)64u * w);
+
+    rot_motion_work *work = NULL;
+    assert(rot_motion_open(w, h, &work) == ROT_OK);
+
+    rot_motion plain = {0};
+    double t0 = now_ms();
+    assert(rot_motion_estimate(work, &a, NULL, &b, NULL, NULL, &plain) == ROT_OK);
+    double dt_plain = now_ms() - t0;
+
+    rot_motion zmask = {0};
+    t0 = now_ms();
+    assert(rot_motion_estimate(work, &a, zero_mask, &b, zero_mask, NULL, &zmask) == ROT_OK);
+    double dt_zmask = now_ms() - t0;
+    assert(zmask.x == plain.x && zmask.y == plain.y && zmask.agreement == plain.agreement &&
+           zmask.rival == plain.rival && zmask.blocks == plain.blocks);
+
+    rot_motion pmask = {0};
+    t0 = now_ms();
+    assert(rot_motion_estimate(work, &a, hdr_mask, &b, hdr_mask, NULL, &pmask) == ROT_OK);
+    double dt_pmask = now_ms() - t0;
+    assert(hypot(pmask.x - dx, pmask.y - dy) < 0.25 && pmask.agreement >= 0.90);
+
+    /* Prepared target must produce bit-identical results across repeated calls. */
+    rot_motion plain_a2 = {0};
+    assert(rot_motion_estimate(work, &a2, NULL, &b, NULL, NULL, &plain_a2) == ROT_OK);
+
+    rot_motion_prepare_target(work, &b, NULL);
+    rot_motion cached1 = {0};
+    rot_motion cached2 = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &b, NULL, NULL, &cached1) == ROT_OK);
+    assert(rot_motion_estimate(work, &a2, NULL, &b, NULL, NULL, &cached2) == ROT_OK);
+    assert(cached1.x == plain.x && cached1.y == plain.y && cached1.agreement == plain.agreement &&
+           cached1.rival == plain.rival && cached1.blocks == plain.blocks);
+    assert(cached2.x == plain_a2.x && cached2.y == plain_a2.y && cached2.agreement == plain_a2.agreement &&
+           cached2.rival == plain_a2.rival && cached2.blocks == plain_a2.blocks);
+
+    /* Measure 8 repeated full-search calls with cached target vs uncached. */
+    t0 = now_ms();
+    for (uint32_t k = 0; k < 8u; k++) {
+        rot_motion tmp = {0};
+        assert(rot_motion_estimate(work, (k & 1u) ? &a2 : &a, NULL, &b, NULL, NULL, &tmp) == ROT_OK);
+    }
+    double dt_cached_avg = (now_ms() - t0) / 8.0;
+
+    /* Partial-header mask with prepared target must also be bit-identical. */
+    rot_motion_prepare_target(work, &b, hdr_mask);
+    rot_motion pm_cached = {0};
+    assert(rot_motion_estimate(work, &a, hdr_mask, &b, hdr_mask, NULL, &pm_cached) == ROT_OK);
+    assert(pm_cached.x == pmask.x && pm_cached.y == pmask.y && pm_cached.agreement == pmask.agreement &&
+           pm_cached.rival == pmask.rival && pm_cached.blocks == pmask.blocks);
+
+    /* Auto-clear on dimension mismatch and explicit clear_target. */
+    rot_plane bad_b = plane_alloc(320, 240);
+    rot_motion dummy = {0};
+    assert(rot_motion_estimate(work, &a, NULL, &bad_b, NULL, NULL, &dummy) == ROT_ERR_INVALID_ARG);
+    assert(!work->target_active);
+    rot_motion_prepare_target(work, &b, NULL);
+    assert(work->target_active);
+    rot_motion_clear_target(work);
+    assert(!work->target_active);
+
+    printf("  2560x1440 masks/cache: plain=%.2f ms zero_mask=%.2f ms hdr_mask=%.2f ms cached_avg=%.2f ms\n", dt_plain,
+           dt_zmask, dt_pmask, dt_cached_avg);
+
+    free(bad_b.luma);
+    free(zero_mask);
+    free(hdr_mask);
+    free(a.luma);
+    free(a2.luma);
+    free(b.luma);
+    rot_motion_close(work);
+}
+
 static void test_large_sizes_and_timings(void) {
     static const uint32_t sizes[][2] = {
         {900, 800},
@@ -631,6 +890,10 @@ int main(void) {
     test_brightness_and_fixed_masks();
     test_moving_fade_and_hints();
     test_unrelated_and_table_rival();
+    test_1d_fractional_and_guards();
+    test_refine_and_tiny_grid();
+    test_low_texture_flicker_and_aspect_bounds();
+    test_target_cache_and_2560_masks();
     test_large_sizes_and_timings();
     printf("test_motion: all assertions passed\n");
     return 0;

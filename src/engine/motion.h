@@ -27,6 +27,10 @@ typedef struct rot_motion_work rot_motion_work;
 rot_status rot_motion_open(uint32_t width, uint32_t height, rot_motion_work **out);
 void rot_motion_close(rot_motion_work *work);
 
+/* Cache target plane b and optional b_mask across repeated estimates on this work buffer. */
+void rot_motion_prepare_target(rot_motion_work *work, const rot_plane *b, const uint8_t *b_mask);
+void rot_motion_clear_target(rot_motion_work *work);
+
 /* a and b have the opened size. hint may be NULL. ROT_ERR_EMPTY when either view has too little detail. */
 rot_status rot_motion_estimate(rot_motion_work *work, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
                                const uint8_t *b_mask, const rot_motion_hint *hint, rot_motion *out);
