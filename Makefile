@@ -7,6 +7,8 @@ AR ?= ar
 LD ?= ld
 OBJCOPY ?= objcopy
 WERROR ?= -Werror
+VERSION := $(strip $(file <VERSION))
+CLI_VERSION = -DROTULUS_VERSION='"$(VERSION)"'
 PREFIX ?= $(HOME)/.local
 DEPS_PREFIX ?= $(HOME)/.local
 PKG_CONFIG_SEARCH = $(PREFIX)/lib/pkgconfig:$(DEPS_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH),)
@@ -250,16 +252,16 @@ build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/ro
 	rm -f $@
 	$(AR) rcs $@ $^
 
-build/rotulus.pc: Makefile | build/lib
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: 0.2.0\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
+build/rotulus.pc: Makefile VERSION | build/lib
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
-build/rotulus: $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_SRCS) build/librotulus.a \
+build/rotulus: VERSION $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_SRCS) build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/rotulus.asan: $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
+build/rotulus.asan: VERSION $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
+		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/stream:
@@ -308,6 +310,7 @@ build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 		-o $@ $(ENGINE_LIBS) -lm -lpthread
 
 core-test: build/test_rotulus build/rotulus
+	test "$$(./build/rotulus --version)" = "rotulus $(VERSION)"
 	./build/test_rotulus
 
 sanitized: build/test_rotulus_asan build/rotulus.asan
@@ -346,7 +349,7 @@ install: build/rotulus build/librotulus.a build/rotulus.pc
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: 0.2.0\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
 	chmod 0644 $(PREFIX)/lib/pkgconfig/rotulus.pc
 
 clean:

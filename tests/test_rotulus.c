@@ -401,7 +401,7 @@ static void test_exclusive_default_filename_race(void) {
             assert(read(go_pipe[0], &ch, 1U) == 1);
             close(go_pipe[0]);
             char path[4096] = "";
-            rot_status st = rot_cli_reserve_output_path(dir_tmpl, "screenshot", "png", path, sizeof path);
+            rot_status st = rot_cli_reserve_output_path(dir_tmpl, "shot", "png", path, sizeof path);
             assert(st == ROT_OK);
             size_t len = strlen(path) + 1U;
             assert(write(res_fds[i], path, len) == (ssize_t)len);
@@ -429,6 +429,10 @@ static void test_exclusive_default_filename_race(void) {
     }
 
     assert(path_a[0] != '\0' && path_b[0] != '\0');
+    const char *name_a = strrchr(path_a, '/');
+    assert(name_a != NULL && strncmp(name_a, "/rotulus-", 9U) == 0);
+    const char *name_b = strrchr(path_b, '/');
+    assert(name_b != NULL && strncmp(name_b, "/rotulus-", 9U) == 0);
     assert(strcmp(path_a, path_b) != 0);
     assert(file_exists(path_a) && file_exists(path_b));
     unlink(path_a);
@@ -528,7 +532,7 @@ static void test_commit_strips_before_picture_and_json(void) {
                           .error_status = ROT_ERR_NO_SPACE,
                           .error_message = "no space left on disk during capture"};
 
-    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "scrollshot") == 4);
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "scroll") == 4);
     assert(file_exists(out_img) && file_exists(res_json) && file_exists(strips_manifest));
     assert(ms.reads_before_watch > 0U && ms.reads_after_watch > 0U);
     verify_strips_contain_no_marks(strips_dir, res.strip_count);
@@ -550,7 +554,7 @@ static void test_commit_strips_before_picture_and_json(void) {
     rot_cli_opts clean_opts = {
         .cmd = "scroll", .output = clean_img, .result_json = clean_json, .strip_max_height = 2400U};
     rot_cli_result clean_res = {.geometry = "0,0 320x200", .parts = parts, .part_count = 1U, .capture = &cstats};
-    assert(rot_cli_commit_capture(&clean_opts, &cfg, &unseen_src, &clean_res, ROT_FMT_PNG, "scrollshot") == 0);
+    assert(rot_cli_commit_capture(&clean_opts, &cfg, &unseen_src, &clean_res, ROT_FMT_PNG, "scroll") == 0);
     read_text_file(clean_json, jbuf, sizeof jbuf);
     assert(strstr(jbuf, "\"unseen\": true") != NULL && strstr(jbuf, "\"error\"") == NULL);
 
@@ -603,7 +607,7 @@ static void test_commit_cancel_preserves_explicit_files(void) {
     rot_cli_result res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
 
     rot_sig_install();
-    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "screenshot") == 130);
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &res, ROT_FMT_PNG, "shot") == 130);
     rot_sig_close();
 
     char check[64];
@@ -617,7 +621,7 @@ static void test_commit_cancel_preserves_explicit_files(void) {
     ms.cancel_after_watch_reads = 0;
     ms.fail_after_watch = true;
     rot_cli_result fail_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
-    assert(rot_cli_commit_capture(&opts, &cfg, &src, &fail_res, ROT_FMT_PNG, "screenshot") == 2);
+    assert(rot_cli_commit_capture(&opts, &cfg, &src, &fail_res, ROT_FMT_PNG, "shot") == 2);
     assert(!file_exists(strips_manifest) && !file_exists(strip1));
     read_text_file(out_img, check, sizeof check);
     assert(strcmp(check, "ORIGINAL-IMAGE") == 0);

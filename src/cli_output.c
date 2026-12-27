@@ -57,7 +57,7 @@ rot_status rot_cli_reserve_output_path(const char *dir, const char *kind, const 
     struct tm tm_now = {0};
     localtime_r(&now, &tm_now);
     char stamp[32];
-    if (strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm_now) == 0U) {
+    if (strftime(stamp, sizeof stamp, "rotulus-%Y%m%d-%H%M%S", &tm_now) == 0U) {
         return ROT_ERR_IO;
     }
 

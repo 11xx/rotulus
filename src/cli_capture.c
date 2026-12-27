@@ -360,7 +360,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             .part_count = 1U,
         };
         rot_image_format req_fmt = resolve_requested_format(opts, cfg);
-        rc = rot_cli_commit_capture(opts, cfg, &src, &res, req_fmt, "screenshot");
+        rc = rot_cli_commit_capture(opts, cfg, &src, &res, req_fmt, "shot");
     }
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
@@ -625,7 +625,7 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
         .error_message = err_msg,
     };
     rot_image_format req_fmt = resolve_requested_format(opts, cfg);
-    int rc = rot_cli_commit_capture(opts, cfg, &source, &res, req_fmt, "scrollshot");
+    int rc = rot_cli_commit_capture(opts, cfg, &source, &res, req_fmt, "scroll");
     free(cli_parts);
     free(cli_gaps);
     return rc;

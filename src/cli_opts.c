@@ -99,15 +99,22 @@ static const opt_spec OPT_TABLE[] = {
 
 void rot_cli_print_usage(void) {
     puts("usage: rotulus <shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
+         "  rotulus --version            print the release version\n"
+         "  rotulus -h | --help          show this help\n"
+         "  rotulus scroll               start a capture or finish the active one\n"
          "  rotulus unmark IMAGE -o OUT  strip break bars from a lossless capture\n"
          "  --config PATH                configuration file path\n"
-         "  --geometry \"X,Y WxH\"         logical Wayland region\n"
+         "\nshot, scroll and unmark:\n"
          "  -o, --output PATH            output image path or '-' for PNG stdout\n"
          "  --format auto|png|jxl        output image format (default auto)\n"
+         "\nshot and scroll:\n"
+         "  --geometry \"X,Y WxH\"         logical Wayland region (default: select with slurp)\n"
+         "  --json                       print capture JSON to stdout (shot or synchronous scroll)\n"
          "  --strips-dir DIR             write blank-row-cut PNG strips into DIR\n"
          "  --strip-max-height PX        maximum strip height (>= 64, default 2400)\n"
          "  --result-json FILE           write rotulus/capture-1 JSON atomically\n"
-         "  --ready-file FILE            create FILE when initial frame is captured\n"
+         "\nscroll only:\n"
+         "  --ready-file FILE            create FILE on first frame (--foreground or --duration)\n"
          "  --foreground                 run scroll synchronously (SIGUSR1 finish, SIGTERM cancel)\n"
          "  --duration SEC               capture scroll for fixed duration\n"
          "  --fps N                      upper frame-rate limit (default 60; 0 for every redraw)\n"
@@ -115,8 +122,7 @@ void rot_cli_print_usage(void) {
          "  --no-session                 skip global session tracking (--foreground or --duration)\n"
          "  --overlay / --no-overlay     enable or disable the capture border overlay\n"
          "  --overlay-color HEX          border colour (#RRGGBB or #RRGGBBAA)\n"
-         "  --overlay-width PX           border width in pixels (1..64)\n"
-         "  --json                       print rotulus/capture-1 JSON to stdout");
+         "  --overlay-width PX           border width in pixels (1..64)");
 }
 
 static bool parse_i32_prefix(const char **p, int32_t *out) {

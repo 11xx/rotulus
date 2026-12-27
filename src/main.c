@@ -25,6 +25,11 @@ static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out)
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts("rotulus " ROTULUS_VERSION);
+        return 0;
+    }
+
     rot_cli_opts opts = {0};
     int parse_rc = rot_cli_parse_args(argc, argv, &opts);
     if (opts.help) {

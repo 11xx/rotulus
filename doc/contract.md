@@ -2,6 +2,8 @@
 
 This document specifies the CLI, configuration, signal, strip, library, and JSON contract exposed by `rotulus` for external consumers (including OCR and read-aloud pipelines).
 
+`rotulus --version` prints `rotulus YYYY.MM.DD` and exits without loading configuration. `rotulus --help` lists commands and options.
+
 ## Subcommands
 
 - `shot`: capture one region immediately.
@@ -18,7 +20,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 - `0`: completed cleanly.
 - `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
-- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH`, negative or overflowing `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
+- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH`, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed).
 - `4`: incomplete capture saved after a late error (such as output mode or scale change, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
 - `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled `slurp` region selection).
@@ -31,7 +33,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (default `~/Pictures/Screenshots`), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 
-When `-o` / `--output` is omitted, `shot` and `scroll` claim a timestamped filename (`YYYYMMDD-HHMMSS-<kind>.<ext>`, then `-2`, `-3`, ...) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
+When `-o` / `--output` is omitted, `shot` and `scroll` claim a timestamped filename (`rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`, with `shot` or `scroll` as the kind and collision suffixes `-2`, `-3`, ... before the extension) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
 
 When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL where the lossless encoder reaches a strong compression profile within its memory cap and PNG where it would fall back to minimal effort (very large pages, or wide pages with unseen areas). Standard output (`-`) always writes PNG.
 
@@ -89,6 +91,8 @@ Every entry in `gaps[]` represents an **unrecovered content gap**:
 Transient unplaced frames that later rejoin earlier content continuously are counted in `capture.rejected_frames` (`capture.lost`), not in `gaps[]`.
 
 ## Result Record (`--json` / `--result-json FILE`)
+
+Use `--json` with `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so use `--result-json FILE` for those.
 
 The emitted `rotulus/capture-1` JSON object carries:
 

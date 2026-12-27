@@ -3,6 +3,7 @@
 #include "engine/page.h"
 #include "rotulus/rotulus.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,7 +125,7 @@ static bool run_case(const char *root, const corpus_case *tc) {
         rot_image img = {0};
         rot_status st = rot_png_read(path, &img);
         if (st != ROT_OK) {
-            fprintf(stderr, "FAIL %s: could not read %s (%s)\n", tc->name, path, rot_status_name(st));
+            fprintf(stderr, "FAIL %s: could not read frame %u (%s)\n", tc->name, i, rot_status_name(st));
             rot_page_close(page);
             return false;
         }
@@ -178,27 +179,45 @@ static bool run_case(const char *root, const corpus_case *tc) {
 
 int main(void) {
     const char *cache = getenv("XDG_CACHE_HOME");
-    char root[2048];
-    int rn = 0;
-    if (cache != NULL && cache[0] != '\0') {
-        rn = snprintf(root, sizeof root, "%s/scrollshot-corpus", cache);
-    } else {
-        const char *home = getenv("HOME");
-        rn = snprintf(root, sizeof root, "%s/.cache/scrollshot-corpus", home != NULL ? home : ".");
-    }
-    if (rn <= 0 || (size_t)rn >= sizeof root) {
-        fprintf(stderr, "corpus_runner: corpus path too long\n");
-        return 1;
+    const char *suffix = "";
+    if (cache == NULL || cache[0] == '\0') {
+        cache = getenv("HOME");
+        if (cache == NULL) {
+            cache = ".";
+        }
+        suffix = "/.cache";
     }
 
-    struct stat st = {0};
-    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        const char *req = getenv("ROTULUS_CORPUS_REQUIRED");
-        if (req != NULL && req[0] != '\0' && strcmp(req, "0") != 0) {
-            fprintf(stderr, "corpus_runner: required corpus directory missing: %s\n", root);
+    const char *const dirs[] = {"rotulus-corpus", "scrollshot-corpus"};
+    char root[2048];
+    bool found = false;
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
+        int n = snprintf(root, sizeof root, "%s%s/%s", cache, suffix, dirs[i]);
+        if (n <= 0 || (size_t)n >= sizeof root) {
+            fputs("corpus_runner: corpus path too long\n", stderr);
             return 1;
         }
-        printf("corpus_runner: SKIP (%s not found; set ROTULUS_CORPUS_REQUIRED=1 to require)\n", root);
+        struct stat st = {0};
+        if (stat(root, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                fprintf(stderr, "corpus_runner: %s is not a directory\n", dirs[i]);
+                return 1;
+            }
+            found = true;
+            break;
+        }
+        if (errno != ENOENT) {
+            perror(dirs[i]);
+            return 1;
+        }
+    }
+    if (!found) {
+        const char *req = getenv("ROTULUS_CORPUS_REQUIRED");
+        if (req != NULL && req[0] != '\0' && strcmp(req, "0") != 0) {
+            fputs("corpus_runner: required corpus directory missing\n", stderr);
+            return 1;
+        }
+        puts("corpus_runner: skipped (no recorded corpus in cache, set ROTULUS_CORPUS_REQUIRED=1 to require)");
         return 0;
     }
 
