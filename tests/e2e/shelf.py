@@ -308,6 +308,19 @@ def check_pixels(p, client):
         assert Path(snip(CORNER)["path"]).read_bytes() == reference
     assert Path(rot("shot", "--geometry", CORNER, "--format", "png")).read_bytes() == reference
     print("20 overlapping snips and shot pixel exact")
+    # These regions stop just short of hiding the pile, where a tilted card or its shadow would show.
+    beside = [f"{W-291},{H-200} 100x200", f"{W-191},{H-262} 191x100", f"{W-240},{H-9} 240x9"]
+    clean = []
+    for region in beside:
+        clear()
+        clean.append(Path(snip(region)["path"]).read_bytes())
+    clear()
+    for _ in range(3):
+        snip(ELSEWHERE)
+    for region, pixels in zip(beside, clean):
+        until(badge, "pile beside the snip")
+        assert Path(snip(region)["path"]).read_bytes() == pixels, region
+    print("Snips beside the tilted pile pixel exact")
     Path("patterns").write_bytes(b"".join(b"".join(rows[i : i + side]) for i in range(0, 129, 16)))
     Path("frames").unlink(missing_ok=True)
     for how, geom in [("finish", CORNER), ("cancel", CORNER), ("kill", CORNER), ("elsewhere", ELSEWHERE)]:
