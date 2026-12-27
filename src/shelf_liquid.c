@@ -14,6 +14,7 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->badge = rot_place(l, 12, 104, badge, 32);
     if (l->rows) {
         l->close = rot_place(l, 171, 107, 32, 32);
+        l->settings = rot_place(l, 209, 107, 32, 32);
         l->hint = rot_place(l, 194, 51, 214, 42);
     }
     if (l->terms.w > 300) {
@@ -50,6 +51,21 @@ static void lit(rot_canvas *c, rot_shelf_box b, bool on) {
     float r = (float)b.h / 2;
     rot_gradient(c, b, r, on ? 0xffffb44dU : 0xffffa22aU, on ? 0xffff9119U : 0xfff27f00U);
     rot_rim(c, b, r, 0xbfffffffU, 0x26ffffffU, 1);
+}
+
+static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
+    if (!b.w) {
+        return;
+    }
+    smoke(c, b);
+    if (c->hover == action || (action == ROT_SHELF_SETTINGS && c->m->settings)) {
+        rot_put(c, b, UMBER_FILL, 0x47ffffffU, 16);
+    }
+    if (action == ROT_SHELF_SETTINGS) {
+        rot_sliders(c, b, white, true);
+    } else {
+        rot_icon(c, action, b.x + 16, b.y + 16, white);
+    }
 }
 
 static void draw(rot_canvas *c) {
@@ -102,13 +118,17 @@ static void draw(rot_canvas *c) {
         smoke(c, l->terms);
         rot_worded(c, l->terms, ROT_SHELF_NONE, c->m->terms, 13, white);
     }
-    if (l->close.w) {
-        smoke(c, l->close);
-        if (c->hover == ROT_SHELF_CLOSE) {
-            rot_put(c, l->close, UMBER_FILL, 0x47ffffffU, 16);
-        }
-        rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 16, l->close.y + 16, white);
-    }
+    bead(c, l->close, ROT_SHELF_CLOSE);
+    bead(c, l->settings, ROT_SHELF_SETTINGS);
+}
+
+static void sample(rot_canvas *c, rot_shelf_box b) {
+    rot_gradient(c, b, 9, 0xffd9b38cU, 0xff8a5a3aU);
+    rot_rim(c, b, 9, 0x9effffffU, 0x1fffffffU, 1);
+    lit(c, rot_area(b.x + 4, b.y + b.h - 15, 11, 11), false);
+    rot_shelf_box pill = rot_area(b.x + 18, b.y + b.h - 15, b.w - 22, 11);
+    rot_put(c, pill, UMBER_FILL, 0xc71e1a1aU, 5.5f);
+    rot_rim(c, pill, 5.5f, 0x9effffffU, 0x1fffffffU, 1);
 }
 
 /* The words go first, then the pill draws in to a bead at its middle, and the bead shrinks away. */
@@ -133,6 +153,18 @@ static void button(rot_canvas *c, rot_shelf_box b) {
 
 const rot_skin rot_liquid = {
     .name = "liquid-glass",
+    .card = {.paper = 0x1a1a1e,
+             .ink = 0xffffff,
+             .quiet = 0xd9dce3,
+             .field = 0x36363c,
+             .chosen = 0x0a6cdc,
+             .warning = 0xffc79e,
+             .radius = 22,
+             .blur = 12,
+             .text = 13,
+             .weight = 600,
+             .glass = 1},
+    .sample = sample,
     .faces = {{.data = fonts_Inter_SemiBold_ttf, .size = sizeof fonts_Inter_SemiBold_ttf, .weight = 600}},
     .fonts = 1,
     .margin = 19,

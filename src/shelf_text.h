@@ -38,6 +38,7 @@ typedef struct rot_shelf_text {
     pid_t pid;
     rot_shelf_text_notice notice;
     char pending[ROT_ID_LEN + 1];
+    bool install; /* Accept the offer without reading a picture. */
 } rot_shelf_text;
 
 const char *rot_shelf_text_label(const rot_shelf_text *text);

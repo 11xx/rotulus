@@ -30,6 +30,7 @@ rot_config rot_config_default(void) {
         .shelf_enabled = true,
         .shelf_hint = true,
         .shelf_skin = "spines",
+        .shelf_size = "medium",
         .shelf_corner = "bottom-right",
         .text_ask_download = true,
         .max_age_hours = 24,
@@ -349,6 +350,14 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             memcpy(cfg->shelf_skin, val, strlen(val) + 1);
             return true;
         }
+        if (!strcmp(key, "size")) {
+            if (strcmp(val, "small") && strcmp(val, "medium") && strcmp(val, "large")) {
+                set_err(err_buf, err_cap, "invalid shelf.size (small, medium or large)", val);
+                return false;
+            }
+            memcpy(cfg->shelf_size, val, strlen(val) + 1);
+            return true;
+        }
         if (!strcmp(key, "corner")) {
             if (strcmp(val, "bottom-right") && strcmp(val, "bottom-left") && strcmp(val, "top-right") &&
                 strcmp(val, "top-left")) {
@@ -423,6 +432,17 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     }
     fprintf(stderr, "rotulus: warning: unknown configuration key %s.%s\n", section, key);
     return true;
+}
+
+bool rot_config_apply(rot_config *cfg, const char *name, char *value) {
+    char section[16];
+    size_t n = strcspn(name, ".");
+    if (!name[n] || n >= sizeof section) {
+        return false;
+    }
+    memcpy(section, name, n);
+    section[n] = 0;
+    return apply_kv(cfg, section, name + n + 1, value, NULL, 0);
 }
 
 void rot_config_strip_comment(char *line) {

@@ -5,6 +5,11 @@
 
 enum { ROT_SLATE = 0x536579, ROT_COAL = 0x14161a };
 
+/* Opaque, in the byte order umber draws with. */
+static inline uint32_t rot_paint(uint32_t rgb) {
+    return 0xff000000U | rgb >> 16 | (rgb & 0xff00) | (rgb & 255) << 16;
+}
+
 typedef struct rot_oklch {
     float lightness, chroma, radians;
 } rot_oklch;

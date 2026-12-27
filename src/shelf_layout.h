@@ -17,6 +17,8 @@ typedef enum rot_shelf_action {
     ROT_SHELF_REMOVE,
     ROT_SHELF_START_SCROLL,
     ROT_SHELF_TEXT,
+    ROT_SHELF_SETTINGS,
+    ROT_SHELF_PANEL,
 } rot_shelf_action;
 
 typedef struct rot_shelf_box {
@@ -29,11 +31,14 @@ typedef struct rot_shelf_control {
     const char *label;
 } rot_shelf_control;
 
+/* Boxes are in layout units, SIZE surface pixels each, from the origin. PANEL, the origin and the surface are in
+ * surface pixels. */
 typedef struct rot_shelf_layout {
     const struct rot_skin *skin;
-    int width, height;
+    float size;
+    int width, height, surface_width, surface_height, origin_x, origin_y;
     bool left, top, leaving;
-    rot_shelf_box pile[3], badge, close, hint, bar, terms;
+    rot_shelf_box pile[3], badge, close, settings, hint, bar, terms, panel;
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[6];
     size_t rows, actions, first, selected, wide;
@@ -60,6 +65,9 @@ typedef struct rot_shelf_model {
     rot_shelf_action hover;
     bool text_reporting;
     const struct rot_skin *skin;
+    const char *size;
+    const rot_config *shown;
+    struct rot_shelf_settings *settings; /* NULL while the settings card is closed. */
     rot_shelf_action pressed;
     float departure;
     const rot_item *items;
@@ -77,8 +85,10 @@ typedef struct rot_shelf_hint {
 
 void rot_shelf_tick(rot_shelf_hint *hint, bool open, bool held, int64_t now);
 enum { ROT_SHELF_BOXES = ROT_SHELF_ROWS + 8 };
-/* Every box a frame draws in. */
+/* Every box a frame draws in, in surface pixels. */
 size_t rot_shelf_boxes(const rot_shelf_layout *layout, rot_shelf_box *boxes);
+/* How far a frame reaches beyond those boxes. */
+int rot_shelf_reach(const rot_shelf_layout *layout);
 bool rot_shelf_inside(rot_shelf_box b, int x, int y);
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
@@ -87,6 +97,9 @@ void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, i
 /* Carry the open row and the scroll position over to a changed list. A picture that left is followed by its
  * replacement, or by the next older one, which takes its place on screen. */
 void rot_shelf_follow(rot_shelf_model *model, const rot_item *items, size_t count);
+/* Every surface pixel that B touches. */
+rot_shelf_box rot_shelf_outer(const rot_shelf_layout *layout, rot_shelf_box b);
+/* X and Y are surface pixels. */
 rot_shelf_action rot_shelf_hit(const rot_shelf_layout *layout, int x, int y, size_t *index);
 
 #endif

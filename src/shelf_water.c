@@ -14,6 +14,7 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     /* These two wait for the sample, because it cannot see beneath them once they are drawn. */
     if (l->rows && !m->sampling) {
         l->close = rot_place(l, 194, 111, 36, 36);
+        l->settings = rot_place(l, 236, 111, 36, 36);
         l->hint = rot_place(l, 208, 50, 222, 46);
     }
     if (l->terms.w > 320) {
@@ -118,6 +119,23 @@ static void slab(rot_canvas *c, size_t i, rot_shelf_box b, bool on, bool pile) {
     rot_rim(c, b, 20, white, on ? 0x80ffffffU : 0x26ffffffU, on ? 2.5f : 1.25f);
 }
 
+static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
+    if (!b.w) {
+        return;
+    }
+    bool settings = action == ROT_SHELF_SETTINGS;
+    uint32_t ink = drop(c, b, c->hover == action || (settings && c->m->settings));
+    for (int i = 0; i < 5; i++) {
+        int x = i == 4 ? 0 : i & 1 ? 1 : -1, y = i == 4 ? 0 : i & 2 ? 1 : -1;
+        uint32_t colour = i == 4 ? ink : other(ink);
+        if (settings) {
+            rot_sliders(c, rot_area(b.x + x, b.y + y, b.w, b.h), colour, true);
+        } else {
+            rot_icon(c, action, b.x + 18 + x, b.y + 18 + y, colour);
+        }
+    }
+}
+
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     material(c);
@@ -149,13 +167,16 @@ static void draw(rot_canvas *c) {
     if (l->terms.w) {
         words(c, l->terms, c->m->terms, 13, drop(c, l->terms, false));
     }
-    if (l->close.w) {
-        uint32_t ink = drop(c, l->close, c->hover == ROT_SHELF_CLOSE);
-        for (int i = 0; i < 4; i++) {
-            rot_icon(c, ROT_SHELF_CLOSE, l->close.x + (i & 1 ? 19 : 17), l->close.y + (i & 2 ? 19 : 17), other(ink));
-        }
-        rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 18, l->close.y + 18, ink);
-    }
+    bead(c, l->close, ROT_SHELF_CLOSE);
+    bead(c, l->settings, ROT_SHELF_SETTINGS);
+}
+
+static void sample(rot_canvas *c, rot_shelf_box b) {
+    rot_gradient(c, b, 13, 0xffe0c89aU, 0xff9c6e34U);
+    rot_put(c, rot_expand(b, -5), UMBER_FILL, 0x33fff4e0U, 9);
+    rot_rim(c, rot_expand(b, -5), 9, 0x9effffffU, 0x40ffffffU, 1);
+    rot_rim(c, b, 13, white, 0x59ffffffU, 1.4f);
+    rot_put(c, rot_area(b.x + 9, b.y + 6, 12, 4), UMBER_FILL, 0xb3ffffffU, 2);
 }
 
 /* The drop breaks into three beads, which dry up. */
@@ -181,6 +202,18 @@ static void button(rot_canvas *c, rot_shelf_box b) {
 
 const rot_skin rot_water = {
     .name = "water",
+    .card = {.paper = 0x102030,
+             .ink = 0xffffff,
+             .quiet = 0xdcebf4,
+             .field = 0x2c3e50,
+             .chosen = 0xd6f1ff,
+             .warning = 0xffc79e,
+             .radius = 24,
+             .blur = 12,
+             .text = 13,
+             .weight = 600,
+             .glass = 2},
+    .sample = sample,
     .faces = {{.data = fonts_Inter_SemiBold_ttf, .size = sizeof fonts_Inter_SemiBold_ttf, .weight = 600}},
     .fonts = 1,
     .margin = 22,

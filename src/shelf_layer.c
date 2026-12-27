@@ -74,6 +74,12 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
         ush_layer_roundtrip(layer->host) != USH_OK || !ush_layer_surface_is_configured(view->target.surface)) {
         return false;
     }
+    return rot_shelf_view_dress(layer, view);
+}
+
+bool rot_shelf_view_dress(rot_shelf_layer *layer, rot_shelf_view *view) {
+    ush_layer_cpu_target_close(view->target.cpu);
+    view->target.cpu = NULL;
     ush_font_set fonts = {0};
     ush_font_discover_config local = {.skip_fontconfig = true};
     if (ush_fonts_discover(&local, &fonts) != USH_OK || !fonts.count) {

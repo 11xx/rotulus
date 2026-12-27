@@ -69,6 +69,16 @@ ush_status __wrap_ush_layer_cpu_target_draw(ush_layer_cpu_target *target, const 
                         }
                     }
                     assert(!fclose(labels) && !rename("labels.new", "labels"));
+                    FILE *places = fopen("places.new", "w");
+                    assert(places);
+                    for (uint32_t j = 0; j < frame->count; j++) {
+                        const umber_command *cmd = &frame->commands[j];
+                        if (cmd->kind == UMBER_TEXT) {
+                            fprintf(places, "%g %g %g %g %.*s\n", cmd->x, cmd->y, cmd->w, cmd->h, (int)cmd->length,
+                                    cmd->text);
+                        }
+                    }
+                    assert(!fclose(places) && !rename("places.new", "places"));
                 }
                 break;
             }

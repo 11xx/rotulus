@@ -761,7 +761,8 @@ def main():
     assert rot("config", "get", "shelf.color") == "auto"
     rot("config", "set", "shelf.skin", SKIN)
     assert rot("config", "get", "shelf.skin") == SKIN
-    for key in ["corner", "enabled", "skin", "hint", "colour", "color"]:
+    assert rot("config", "get", "shelf.size") == "medium"
+    for key in ["corner", "enabled", "skin", "hint", "colour", "color", "size"]:
         assert (
             subprocess.run(
                 ["./rotulus", "config", "set", "shelf." + key, "bad"], capture_output=True

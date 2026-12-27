@@ -35,6 +35,7 @@ static const setting settings[] = {
     {.key = "shelf.hint"},
     {.key = "shelf.colour", .quoted = true},
     {.key = "shelf.skin", .quoted = true},
+    {.key = "shelf.size", .quoted = true},
     {.key = "shelf.corner", .quoted = true},
     {.key = "text.languages", .quoted = true},
     {.key = "text.provider", .quoted = true},
@@ -101,6 +102,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         }
     } else if (!strcmp(key, "shelf.skin")) {
         puts(cfg->shelf_skin);
+    } else if (!strcmp(key, "shelf.size")) {
+        puts(cfg->shelf_size);
     } else if (!strcmp(key, "shelf.corner")) {
         puts(cfg->shelf_corner);
     } else if (!strcmp(key, "capture.notify") || !strcmp(key, "snip.notify")) {

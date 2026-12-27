@@ -14,6 +14,7 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     }
     rot_shelf_box w = l->pile[0];
     l->close = rot_area(w.x + 10, w.y + 4, 15, 15);
+    l->settings = rot_area(w.x + w.w - 25, w.y + 4, 15, 15);
     l->hint = rot_place(l, 206, 34, 226, 34);
 }
 
@@ -157,8 +158,24 @@ static void button(rot_canvas *c, rot_shelf_box b) {
     rot_label(c, b, "Scroll", 21, 400, 0, black);
 }
 
+static void sample(rot_canvas *c, rot_shelf_box b) {
+    b.w -= 2;
+    b.h -= 2;
+    rot_put(c, rot_area(b.x + 2, b.y + 2, b.w, b.h), UMBER_FILL, black, 0);
+    rot_put(c, b, UMBER_FILL, white, 0);
+    rot_put(c, b, UMBER_BORDER, black, 0)->p[0] = c->scale;
+    rot_put(c, rot_area(b.x, b.y + 6, b.w, 1), UMBER_FILL, black, 0);
+    for (int y = b.y + 9; y < b.y + b.h - 2; y += 4) {
+        for (int x = b.x + 3 + (y - b.y) / 4 % 2 * 2; x < b.x + b.w - 3; x += 4) {
+            rot_put(c, rot_area(x, y, 2, 2), UMBER_FILL, black, 0);
+        }
+    }
+}
+
 const rot_skin rot_bits = {
     .name = "one-bit",
+    .card = {.paper = 0xffffff, .field = 0xffffff, .line = 2, .drop = 4, .text = 18, .weight = 400},
+    .sample = sample,
     .faces = {{.data = fonts_Jersey15_Regular_ttf, .size = sizeof fonts_Jersey15_Regular_ttf, .weight = 400}},
     .fonts = 1,
     .margin = 9,

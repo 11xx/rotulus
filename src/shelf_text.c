@@ -77,7 +77,7 @@ static bool probe_or_enable(const rot_config *cfg, const rot_shelf_text *text, i
             note->state = ROT_TEXT_READY;
             ok = true;
         } else if (cfg->text_ask_download && describe(choice, note)) {
-            if (!*text->pending) {
+            if (!*text->pending && !text->install) {
                 note->state = ROT_TEXT_OFFER;
             } else if (rot_shelf_same_offer(note, &text->notice)) {
                 ok = rot_text_enable(choice, update, &fd);
@@ -110,19 +110,22 @@ static void worker(const rot_config *cfg, const rot_shelf_text *text, int fd) {
         rot_cli_opts opts = {.cmd = "text", .positional = text->pending, .copy_text = true};
         bool copied = ready && rot_cmd_text(&opts, cfg, NULL) == 0;
         note = (rot_shelf_text_notice){.state = copied ? ROT_TEXT_COPIED : ROT_TEXT_FAILED};
+    } else if (text->install) {
+        note = (rot_shelf_text_notice){.state = ready ? ROT_TEXT_READY : ROT_TEXT_FAILED};
     }
     send(3, &note, sizeof note, MSG_NOSIGNAL);
     _exit(0);
 }
 
 void rot_shelf_text_start(rot_shelf_text *text, const rot_config *cfg) {
-    if (text->fd >= 0 || (text->notice.state != ROT_TEXT_UNKNOWN && !*text->pending)) {
+    if (text->fd >= 0 || (text->notice.state != ROT_TEXT_UNKNOWN && !*text->pending && !text->install)) {
         return;
     }
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds)) {
         text->notice.state = ROT_TEXT_HIDDEN;
         text->pending[0] = 0;
+        text->install = false;
         return;
     }
     pid_t pid = fork();
@@ -136,12 +139,13 @@ void rot_shelf_text_start(rot_shelf_text *text, const rot_config *cfg) {
     } else {
         text->fd = fds[0];
         text->pid = pid;
-        if (*text->pending) {
+        if (*text->pending || text->install) {
             text->notice.state = ROT_TEXT_BUSY;
             text->notice.terms[0] = 0;
         }
     }
     text->pending[0] = 0;
+    text->install = false;
 }
 
 void rot_shelf_text_receive(rot_shelf_text *text) {

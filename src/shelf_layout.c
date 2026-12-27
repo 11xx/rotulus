@@ -1,7 +1,9 @@
 #include "shelf_layout.h"
 
+#include <math.h>
 #include <string.h>
 
+#include "shelf_settings.h"
 #include "shelf_skin.h"
 
 static int minimum(int a, int b) {
@@ -145,9 +147,34 @@ static rot_shelf_box shape(const rot_item *item, int max_width, int max_height) 
     return rot_area(0, 0, cw, ch);
 }
 
+rot_shelf_box rot_shelf_outer(const rot_shelf_layout *l, rot_shelf_box b) {
+    int x = (int)floorf((float)b.x * l->size), y = (int)floorf((float)b.y * l->size);
+    return rot_area(l->origin_x + x, l->origin_y + y, (int)ceilf((float)(b.x + b.w) * l->size) - x,
+                    (int)ceilf((float)(b.y + b.h) * l->size) - y);
+}
+
+/* The surface keeps whole pixels at every size, so the corner stays the origin in both units. */
+static int whole(int units, float size) {
+    return size == 1 ? units : (units + 19) / 20 * 20;
+}
+
+static float choose_size(const char *name, const rot_skin *s, int *width, int *height) {
+    float size = !name ? 1 : !strcmp(name, "small") ? .8f : !strcmp(name, "large") ? 1.25f : 1;
+    int w = (int)((float)*width / size) / 20 * 20, h = (int)((float)*height / size) / 20 * 20;
+    /* A pile that cannot open cannot offer its settings either. */
+    if (size == 1 || w < 500 || h < s->start + 100 + s->tail) {
+        return 1;
+    }
+    *width = w;
+    *height = h;
+    return size;
+}
+
 void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width, int height, const char *corner) {
     const rot_skin *s = m->skin ? m->skin : &rot_spines;
     *l = (rot_shelf_layout){.skin = s, .left = strstr(corner, "-left") != NULL, .top = !strncmp(corner, "top-", 4)};
+    int full_width = width, full_height = height;
+    l->size = choose_size(m->size, s, &width, &height);
     size_t first = m->first < m->count ? m->first : 0;
     int used = s->start;
     int available = height - s->start - s->tail;
@@ -162,10 +189,26 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         used += b.h + s->gap;
         l->rows++;
     }
-    l->width = minimum(width, l->rows ? 720 : s->closed);
-    l->height = minimum(height, l->rows ? used - s->gap + s->tail : 176);
+    l->width = l->rows ? 720 : s->closed;
+    l->height = l->rows ? used - s->gap + s->tail : 176;
+    l->width = minimum(width, whole(l->width, l->size));
+    l->height = minimum(height, whole(l->height, l->size));
+    l->surface_width = (int)roundf((float)l->width * l->size);
+    l->surface_height = (int)roundf((float)l->height * l->size);
+    if (m->settings) {
+        rot_shelf_box room = rot_settings_room(m->settings, m);
+        int across = minimum(full_width, room.w) - l->surface_width;
+        int down = minimum(full_height, room.h) - l->surface_height;
+        across = across > 0 ? across : 0;
+        down = down > 0 ? down : 0;
+        l->surface_width += across;
+        l->surface_height += down;
+        l->origin_x = l->left ? 0 : across;
+        l->origin_y = l->top ? 0 : down;
+    }
     l->first = first;
-    l->selected = m->selected >= first && m->selected - first < l->rows ? m->selected : ROT_SHELF_NO_ROW;
+    bool open = !m->settings && m->selected >= first && m->selected - first < l->rows;
+    l->selected = open ? m->selected : ROT_SHELF_NO_ROW;
     int y = s->start;
     for (size_t i = 0; i < l->rows; i++) {
         rot_shelf_box b = shape(&m->items[first + i], s->card_width, available);
@@ -176,7 +219,16 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         actions(l, m);
     }
     s->layout(l, m);
+    if (!l->rows) {
+        l->settings = (rot_shelf_box){0};
+    } else if (!l->settings.w) {
+        l->settings = l->close;
+        l->settings.x += l->left ? l->close.w : -l->close.w;
+    }
     l->leaving = m->departure > 0;
+    if (m->settings) {
+        rot_settings_arrange(m->settings, l, m);
+    }
     if (!l->rows || m->departure >= 1) {
         l->hint = (rot_shelf_box){0};
     }
@@ -187,8 +239,16 @@ bool rot_shelf_inside(rot_shelf_box b, int x, int y) {
 }
 
 rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *index) {
+    if (rot_shelf_inside(l->panel, x, y)) {
+        return ROT_SHELF_PANEL;
+    }
+    x = (int)floorf((float)(x - l->origin_x) / l->size);
+    y = (int)floorf((float)(y - l->origin_y) / l->size);
     if (rot_shelf_inside(l->close, x, y)) {
         return ROT_SHELF_CLOSE;
+    }
+    if (rot_shelf_inside(l->settings, x, y)) {
+        return ROT_SHELF_SETTINGS;
     }
     for (size_t i = 0; i < l->rows; i++) {
         if (rot_shelf_inside(l->cards[i], x, y)) {

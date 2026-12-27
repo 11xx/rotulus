@@ -6,10 +6,12 @@
 
 enum { COVERED = 128, STEP = 2 };
 
-/* The index of the cell at X and Y in a surface HEIGHT tall, or -1. */
-static int cell(bool top, int height, int x, int y) {
-    int row = (top ? y : height - 1 - y) / ROT_GROUND_CELL, column = x / ROT_GROUND_CELL;
-    bool inside = x >= 0 && y >= 0 && y < height && row < ROT_GROUND_ROWS && column < ROT_GROUND_COLUMNS;
+/* The index of the cell at X and Y, or -1. */
+static int cell(const rot_shelf_layout *l, int x, int y) {
+    int row = (l->top ? y : l->surface_height - 1 - y) / ROT_GROUND_CELL;
+    int column = (l->left ? x : l->surface_width - 1 - x) / ROT_GROUND_CELL;
+    bool inside = x >= 0 && y >= 0 && x < l->surface_width && y < l->surface_height;
+    inside &= row < ROT_GROUND_ROWS && column < ROT_GROUND_COLUMNS;
     return inside ? row * ROT_GROUND_COLUMNS + column : -1;
 }
 
@@ -26,11 +28,11 @@ static void cover(rot_shelf_ground *g, const rot_shelf_layout *l) {
     rot_shelf_box boxes[ROT_SHELF_BOXES];
     size_t n = l->skin ? rot_shelf_boxes(l, boxes) : 0;
     for (size_t i = 0; i < n; i++) {
-        rot_shelf_box b = rot_expand(boxes[i], l->skin->margin);
+        rot_shelf_box b = rot_expand(boxes[i], rot_shelf_reach(l));
         int right = b.x + b.w - 1, bottom = b.y + b.h - 1;
         for (int y = b.y; y < bottom + ROT_GROUND_CELL; y += ROT_GROUND_CELL) {
             for (int x = b.x; x < right + ROT_GROUND_CELL; x += ROT_GROUND_CELL) {
-                int at = cell(l->top, l->height, x < right ? x : right, y < bottom ? y : bottom);
+                int at = cell(l, x < right ? x : right, y < bottom ? y : bottom);
                 if (at >= 0) {
                     g->cells[at] |= COVERED;
                 }
@@ -57,8 +59,7 @@ void rot_ground_sample(rot_shelf_ground *g, ush_layer *host, const char *output,
         .prefer_wlr_screencopy = true,
     };
     g->area = area;
-    g->top = l->top;
-    g->height = l->height;
+    g->sampled = *l;
     for (int i = 0; i < ROT_GROUND_CELLS; i++) {
         g->cells[i] &= COVERED - 1;
     }
@@ -71,16 +72,23 @@ void rot_ground_sample(rot_shelf_ground *g, ush_layer *host, const char *output,
 
 void rot_ground_follow(rot_shelf_ground *g, ush_layer *host, const char *output, int left, int top,
                        const rot_shelf_layout *l, size_t count) {
-    if (g->capture || (g->opened && g->first == l->first && g->count == count)) {
+    /* An open card hides the ground of the controls. It is read again as soon as a frame without the card is out. */
+    if (l->panel.w || g->drawn.panel.w) {
+        g->opened = false;
+        g->answered = true;
+        return;
+    }
+    if (g->capture || (g->opened && g->first == l->first && g->count == count && g->size == l->size)) {
         return;
     }
     g->opened = true;
     g->first = l->first;
     g->count = count;
+    g->size = l->size;
     /* The controls lie beside the column of pictures. */
     int column = 2 * l->skin->center - 2 * l->skin->margin;
-    rot_shelf_box area = rot_area(l->left ? column : 0, 0, l->width - column, l->height);
-    ush_layer_rect screen = {.x = left + area.x, .y = top, .width = area.w, .height = area.h};
+    rot_shelf_box area = rot_shelf_outer(l, rot_area(l->left ? column : 0, 0, l->width - column, l->height));
+    ush_layer_rect screen = {.x = left + area.x, .y = top + area.y, .width = area.w, .height = area.h};
     rot_ground_sample(g, host, output, screen, area, l);
 }
 
@@ -89,7 +97,7 @@ void rot_ground_read(rot_shelf_ground *g, const uint32_t *pixels, int width, int
     for (int i = 0; i < width * height; i++) {
         int x = g->area.x + (2 * (i % width) + 1) * g->area.w / (2 * width);
         int y = g->area.y + (2 * (i / width) + 1) * g->area.h / (2 * height);
-        int at = cell(g->top, g->height, x, y);
+        int at = cell(&g->sampled, x, y);
         if (at >= 0 && !(g->cells[at] & COVERED)) {
             uint32_t p = pixels[i];
             sum[at] += (54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 19 * (p & 255)) >> 9;
@@ -127,10 +135,11 @@ bool rot_ground_finish(rot_shelf_ground *g) {
 }
 
 rot_ground_tone rot_ground_under(const rot_shelf_ground *g, const rot_shelf_layout *l, rot_shelf_box b) {
+    b = rot_shelf_outer(l, b);
     int cells = 0, light = 0, dark = 0, known = 0;
     for (int y = b.y + ROT_GROUND_CELL / 2; y < b.y + b.h; y += ROT_GROUND_CELL) {
         for (int x = b.x + ROT_GROUND_CELL / 2; x < b.x + b.w; x += ROT_GROUND_CELL) {
-            int at = cell(l->top, l->height, x, y);
+            int at = cell(l, x, y);
             int brightness = at < 0 ? 0 : g->cells[at] & (COVERED - 1);
             cells++;
             known += brightness > 0;

@@ -242,6 +242,15 @@ static void test_config_defaults_and_keys(void) {
     write_text_file(cfg_tmp, "[select]\ntool = \"other\"\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
 
+    assert(!strcmp(def.shelf_size, "medium"));
+    write_text_file(cfg_tmp, "[shelf]\nsize = \"large\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK && !strcmp(cfg.shelf_size, "large"));
+    write_text_file(cfg_tmp, "[shelf]\nsize = \"huge\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
+    char small[] = "small", bad[] = "tiny";
+    assert(rot_config_apply(&cfg, "shelf.size", small) && !strcmp(cfg.shelf_size, "small"));
+    assert(!rot_config_apply(&cfg, "shelf.size", bad) && !rot_config_apply(&cfg, "size", small));
+
     write_text_file(cfg_tmp, "[capture]\nfps = -5\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
     write_text_file(cfg_tmp, "[output]\nmarks = maybe\n");

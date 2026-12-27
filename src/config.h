@@ -28,6 +28,7 @@ typedef struct rot_config {
     bool shelf_enabled, shelf_hint;
     uint32_t shelf_colour_rgba;
     char shelf_skin[16];
+    char shelf_size[7];
     char shelf_corner[13];
     char text_languages[1024];
     char text_provider[258];
@@ -40,6 +41,8 @@ typedef struct rot_config {
 bool rot_config_path(const char *override, char *path, size_t cap, bool *explicit_path);
 void rot_config_strip_comment(char *line);
 bool rot_parse_copy(const char *value, rot_copy_mode *out);
+/* Set the value of a dotted name, as a line of the file would. */
+bool rot_config_apply(rot_config *cfg, const char *name, char *value);
 rot_config rot_config_default(void);
 bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba);
 bool rot_parse_overlay_width(const char *s, uint32_t *out_width);

@@ -151,8 +151,32 @@ static void button(rot_canvas *c, rot_shelf_box b) {
     rot_label(c, b, "Scroll", 17, 400, 0, red);
 }
 
+static void sample(rot_canvas *c, rot_shelf_box b) {
+    rot_put(c, rot_area(b.x + 5, b.y + 3, b.w - 10, b.h - 6), UMBER_FILL, vellum, 0);
+    for (int i = 0; i < 3; i++) {
+        rot_put(c, rot_area(b.x + 10, b.y + 10 + 4 * i, b.w - (i == 2 ? 28 : 20), 1), UMBER_FILL, ink, 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        rot_gradient(c, rot_area(b.x, i ? b.y + b.h - 6 : b.y, b.w, 6), 3, 0xffe2f4fcU, 0xff5f92b0U);
+    }
+    rot_put(c, rot_area(b.x + 6, b.y + 1, 10, 10), UMBER_FILL, red, 5);
+}
+
 const rot_skin rot_roll = {
     .name = "roll",
+    .card = {.paper = 0xf4ead7,
+             .ink = 0x3b2a1f,
+             .quiet = 0x6f5236,
+             .field = 0xe9dabc,
+             .edge = 0xb99c6d,
+             .chosen = 0xa32a1c,
+             .warning = 0xa32a1c,
+             .line = 1,
+             .radius = 2,
+             .blur = 9,
+             .text = 16,
+             .weight = 400},
+    .sample = sample,
     .faces = {{.data = fonts_IMFellDWPica_Roman_ttf, .size = sizeof fonts_IMFellDWPica_Roman_ttf, .weight = 400},
               {.data = fonts_IMFellDWPica_Italic_ttf,
                .size = sizeof fonts_IMFellDWPica_Italic_ttf,

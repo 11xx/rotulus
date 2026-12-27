@@ -1,6 +1,7 @@
 #include "shelf_draw.h"
 
 #include "shelf_button.h"
+#include "shelf_settings.h"
 #include "shelf_skin.h"
 
 #include <assert.h>
@@ -21,6 +22,13 @@ umber_command *rot_put(rot_canvas *c, rot_shelf_box b, uint16_t kind, uint32_t c
         .colour = colour,
         .radii = {r, r, r, r},
     };
+    if (c->snap) {
+        float right = roundf(cmd->x + cmd->w), bottom = roundf(cmd->y + cmd->h);
+        cmd->x = roundf(cmd->x);
+        cmd->y = roundf(cmd->y);
+        cmd->w = b.w ? fmaxf(1, right - cmd->x) : 0;
+        cmd->h = b.h ? fmaxf(1, bottom - cmd->y) : 0;
+    }
     return cmd;
 }
 
@@ -28,11 +36,17 @@ rot_shelf_box rot_expand(rot_shelf_box b, int d) {
     return rot_area(b.x - d, b.y - d, b.w + 2 * d, b.h + 2 * d);
 }
 
-const rot_skin *rot_skin_find(const char *name) {
+const rot_skin *rot_skin_at(size_t index) {
     static const rot_skin *const skins[] = {&rot_spines, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
-    for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
-        if (!strcmp(name, skins[i]->name)) {
-            return skins[i];
+    static_assert(sizeof skins / sizeof *skins <= ROT_LOOKS, "names of the looks");
+    return index < sizeof skins / sizeof *skins ? skins[index] : NULL;
+}
+
+const rot_skin *rot_skin_find(const char *name) {
+    const rot_skin *skin;
+    for (size_t i = 0; (skin = rot_skin_at(i)); i++) {
+        if (!strcmp(name, skin->name)) {
+            return skin;
         }
     }
     return NULL;
@@ -91,13 +105,13 @@ void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const cha
 
 void rot_pane(rot_canvas *c, rot_shelf_box b, float radius, uint32_t material) {
     assert(c->pane_count < sizeof c->panes / sizeof *c->panes);
-    float unit = c->scale / c->surface, r = radius * unit;
-    rot_put(c, b, UMBER_PUNCH, 0, radius);
+    float r = radius * c->scale / c->surface;
+    const umber_command *hole = rot_put(c, b, UMBER_PUNCH, 0, radius);
     c->panes[c->pane_count++] = (ush_glass_shape){
-        .x = (float)b.x * unit,
-        .y = (float)b.y * unit,
-        .width = (float)b.w * unit,
-        .height = (float)b.h * unit,
+        .x = hole->x / c->surface,
+        .y = hole->y / c->surface,
+        .width = hole->w / c->surface,
+        .height = hole->h / c->surface,
         .radii = {r, r, r, r},
         .material = material,
     };
@@ -132,17 +146,36 @@ void rot_arrow(rot_canvas *c, uint32_t colour) {
     }
 }
 
+/* An open card takes the place of the actions, and Settings always sits beside Close. */
+static rot_shelf_box corner(const rot_shelf_layout *l) {
+    rot_shelf_box a = l->close, b = l->settings;
+    if (!b.w) {
+        return a;
+    }
+    int x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y;
+    int right = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w;
+    int bottom = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
+    return rot_area(x, y, right - x, bottom - y);
+}
+
 size_t rot_shelf_boxes(const rot_shelf_layout *l, rot_shelf_box *out) {
     rot_shelf_box areas[ROT_SHELF_BOXES] = {l->pile[0], l->pile[1], l->pile[2], l->badge,
-                                            l->hint,    l->close,   l->bar,     l->terms};
+                                            l->hint,    corner(l),  l->bar,     l->terms};
     size_t n = 0;
     memcpy(areas + 8, l->cards, l->rows * sizeof *l->cards);
     for (size_t i = 0; i < 8 + l->rows; i++) {
         if (areas[i].w) {
-            out[n++] = areas[i];
+            out[n++] = rot_shelf_outer(l, areas[i]);
         }
     }
+    if (l->panel.w) {
+        out[n++] = l->panel;
+    }
     return n;
+}
+
+int rot_shelf_reach(const rot_shelf_layout *l) {
+    return (int)ceilf((float)l->skin->margin * (l->size > 1 ? l->size : 1));
 }
 
 static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects) {
@@ -168,7 +201,7 @@ bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *lay
     rot_rect bounds = {.x = button->left, .y = button->top, .width = width, .height = height};
     for (size_t i = 0; i < count; i++) {
         ush_layer_rect r = rects[i];
-        int pad = layout->skin->margin;
+        int pad = rot_shelf_reach(layout);
         rot_rect control = {
             .x = pile->left + r.x - pad,
             .y = pile->top + r.y - pad,
@@ -187,14 +220,14 @@ bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, con
     size_t count = boxes(layout, false, rects);
     for (size_t i = 0; i < count; i++) {
         ush_layer_rect b = rects[i];
-        int pad = layout->skin->margin;
+        int pad = rot_shelf_reach(layout);
         int x = b.x < pad ? 0 : b.x - pad, y = b.y < pad ? 0 : b.y - pad;
         int right = b.x + b.width + pad, bottom = b.y + b.height + pad;
         rot_rect area = {
             .x = view->output.logical_x + view->left + x,
             .y = view->output.logical_y + view->top + y,
-            .width = (uint32_t)((right < layout->width ? right : layout->width) - x),
-            .height = (uint32_t)((bottom < layout->height ? bottom : layout->height) - y),
+            .width = (uint32_t)((right < layout->surface_width ? right : layout->surface_width) - x),
+            .height = (uint32_t)((bottom < layout->surface_height ? bottom : layout->surface_height) - y),
         };
         if (rot_shelf_covered(bus, area)) {
             return true;
@@ -223,7 +256,7 @@ static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect 
     umber_frame frame = {.commands = c->commands,
                          .count = c->count,
                          .clips = c->clip,
-                         .clip_count = 1,
+                         .clip_count = 2,
                          .materials = &c->material,
                          .material_count = 1,
                          .placements = &c->lens,
@@ -247,6 +280,8 @@ bool rot_shelf_stale(const rot_shelf_view *v) {
 bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_images *images,
                     rot_shelf_action hover, const rot_shelf_ground *ground) {
     rot_canvas c = canvas(v);
+    c.scale *= l->size;
+    c.snap = l->size != 1;
     c.l = l;
     c.m = m;
     c.images = images;
@@ -260,6 +295,7 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     if (l->hint.w) {
         l->skin->caption(&c, m->departure);
     }
+    rot_settings_draw(&c);
     ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
     size_t len = boxes(l, true, rects);
     return commit(v, &c, rects, len);
@@ -270,13 +306,15 @@ rot_shelf_box rot_button_box(const rot_skin *skin) {
     return rot_area(10, 29 - h / 2, 92, h);
 }
 
+const rot_shelf_layout rot_button_alone = {
+    .size = 1, .width = 112, .height = 58, .surface_width = 112, .surface_height = 58, .left = true, .top = true};
+
 bool rot_shelf_button_draw(rot_shelf_view *v, uint32_t colour, const rot_shelf_ground *ground) {
     if (!rot_shelf_stale(v)) {
         return true;
     }
-    static const rot_shelf_layout alone = {.width = 112, .height = 58, .top = true};
     rot_canvas c = canvas(v);
-    c.l = &alone;
+    c.l = &rot_button_alone;
     c.colour = colour;
     c.ground = ground;
     rot_shelf_box b = rot_button_box(v->skin);

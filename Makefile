@@ -443,11 +443,12 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
+	src/shelf_panel.c src/shelf_settings.c src/shelf_picker.c src/config.c providers/provider_client.c providers/wire.c
 SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 build/test_shelf: $(SHELF_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a $(USH_ARCHIVES) Makefile
-	$(CC) $(CFLAGS_STRICT) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@.asan
+	$(CC) $(CFLAGS_STRICT) $(CLI_CFLAGS) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(CLI_CFLAGS) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@.asan
 
 .PHONY: shelf-test
 shelf-test: build/test_shelf
@@ -471,5 +472,5 @@ build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HD
 .PHONY: shelf-e2e
 shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 	cp build/e2e/scroll_client build/shelf/
-	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/text_fake.py build/shelf/tests/
+	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/e2e/settings.py tests/text_fake.py build/shelf/tests/
 	bash tests/e2e/shelf_runs.sh "$(NESTED_HYPRLAND)"

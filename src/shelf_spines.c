@@ -80,6 +80,7 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
         return;
     }
     l->close = rot_place(l, x + w + stripes, 94, 30, 30);
+    l->settings = rot_place(l, x + w + stripes, 64, 30, 30);
     l->hint = rot_place(l, x + w + stripes, 24, 152, 30);
     for (size_t i = 0; i < l->rows; i++) {
         rot_shelf_box *b = &l->cards[i];
@@ -89,10 +90,6 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     if (l->actions) {
         accordion(l, m);
     }
-}
-
-static uint32_t paint(uint32_t rgb) {
-    return 0xff000000U | (rgb >> 16) | (rgb & 0xff00) | (rgb & 255) << 16;
 }
 
 static void stroke(rot_canvas *c, int x, int y, int w, int h, int angle, uint32_t ink) {
@@ -138,8 +135,8 @@ static void stripes(rot_canvas *c, uint32_t colour) {
         rot_shelf_control a = l->controls[i];
         rot_shelf_box b = a.stripe;
         uint32_t shade = rot_stripe_shade(colour, i);
-        uint32_t ink = paint(rot_stripe_ink(shade));
-        rot_put(c, b, UMBER_FILL, paint(shade), 0);
+        uint32_t ink = rot_paint(rot_stripe_ink(shade));
+        rot_put(c, b, UMBER_FILL, rot_paint(shade), 0);
         b.y += c->m->pressed == a.action ? 2 : 0;
         if (i == l->wide) {
             rot_icon(c, a.action, b.x + 19, b.y + 21, ink);
@@ -170,10 +167,10 @@ static void draw(rot_canvas *c) {
     for (size_t i = 0; i < 4 && i < c->m->count; i++) {
         rgb = dye(c, i, rgb);
         colours[i] = rgb;
-        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, paint(rgb), 0);
+        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, rot_paint(rgb), 0);
     }
     rot_draw_picture(c, 0, l->pile[0], 0, false);
-    rot_put(c, l->badge, UMBER_FILL, paint(ROT_COAL), 0);
+    rot_put(c, l->badge, UMBER_FILL, rot_paint(ROT_COAL), 0);
     rot_label(c, l->badge, c->number, 27, 700, 0, UINT32_MAX);
     if (!l->rows) {
         return;
@@ -187,14 +184,14 @@ static void draw(rot_canvas *c) {
         } else {
             b.w -= 12;
             b.x += l->left ? 0 : 12;
-            rot_put(c, beside(b, l->left, 0, 12), UMBER_FILL, paint(rgb), 0);
+            rot_put(c, beside(b, l->left, 0, 12), UMBER_FILL, rot_paint(rgb), 0);
         }
         rot_draw_picture(c, index, b, 0, false);
     }
-    rot_put(c, l->close, UMBER_FILL, paint(ROT_COAL), 0);
+    rot_put(c, l->close, UMBER_FILL, rot_paint(ROT_COAL), 0);
     rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, UINT32_MAX);
     if (l->terms.w) {
-        rot_put(c, l->terms, UMBER_FILL, paint(ROT_COAL), 0);
+        rot_put(c, l->terms, UMBER_FILL, rot_paint(ROT_COAL), 0);
         rot_label(c, l->terms, c->m->terms, 16, 600, 0, UINT32_MAX);
     }
 }
@@ -207,20 +204,39 @@ static void caption(rot_canvas *c, float progress) {
     c->clip[3] = (int)roundf((float)c->l->height * c->scale);
     snprintf(c->hint, sizeof c->hint, c->m->count == 1 ? "Drag to take this picture" : "Drag to take all %s",
              c->number);
-    rot_put(c, b, UMBER_FILL, paint(ROT_COAL), 0)->clip = 1;
+    rot_put(c, b, UMBER_FILL, rot_paint(ROT_COAL), 0)->clip = 1;
     rot_label(c, b, c->hint, 18, 600, 0, UINT32_MAX);
     c->commands[c->count - 1].clip = 1;
 }
 
 static void button(rot_canvas *c, rot_shelf_box b) {
-    uint32_t ink = paint(rot_stripe_ink(c->colour));
-    rot_put(c, b, UMBER_FILL, paint(c->colour), 0);
+    uint32_t ink = rot_paint(rot_stripe_ink(c->colour));
+    rot_put(c, b, UMBER_FILL, rot_paint(c->colour), 0);
     rot_label(c, rot_area(b.x + 6, b.y, 58, b.h), "Scroll", 21, 600, 0, ink);
     rot_icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
 }
 
+static void sample(rot_canvas *c, rot_shelf_box b) {
+    static const uint32_t dyes[] = {0xb1392b, 0xef895c, 0x7fb03f, 0x2f7fae};
+    for (int i = 0; i < 4; i++) {
+        rot_put(c, rot_area(b.x + 5 * i, b.y, 5, b.h), UMBER_FILL, rot_paint(dyes[i]), 0);
+    }
+    rot_put(c, rot_area(b.x + 20, b.y, b.w - 20, b.h), UMBER_FILL, UINT32_MAX, 0);
+    rot_put(c, rot_area(b.x + b.w - 11, b.y + b.h - 11, 11, 11), UMBER_FILL, rot_paint(ROT_COAL), 0);
+    rot_put(c, b, UMBER_BORDER, 0x40000000U, 0)->p[0] = c->scale;
+}
+
 const rot_skin rot_spines = {
     .name = "spines",
+    .dyed = true,
+    .card = {.paper = ROT_COAL,
+             .ink = 0xffffff,
+             .quiet = 0xa9b1bd,
+             .field = 0x2d323b,
+             .warning = 0xffb27a,
+             .text = 18,
+             .weight = 600},
+    .sample = sample,
     .faces = {{.data = fonts_BarlowCondensed_SemiBold_ttf,
                .size = sizeof fonts_BarlowCondensed_SemiBold_ttf,
                .weight = 600},

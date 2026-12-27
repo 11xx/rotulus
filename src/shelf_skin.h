@@ -4,20 +4,23 @@
 #include "shelf_ground.h"
 #include "shelf_images.h"
 
+enum { ROT_LOOKS = 8 };
+
 typedef struct rot_canvas {
-    float scale;
+    float scale; /* Output pixels for each layout unit. */
+    bool snap; /* Whole pixels, where units are not, so neighbours meet without a seam. */
     uint32_t colour;
     umber *core;
     ush_layer_cpu_target *target;
     umber_cpu *cpu;
-    umber_command commands[384];
+    umber_command commands[640];
     uint32_t count;
-    int32_t clip[4];
+    int32_t clip[8]; /* The drag tip, then the rows of the settings card. */
     const rot_shelf_layout *l;
     const rot_shelf_model *m;
     rot_shelf_images *images;
     rot_shelf_action hover;
-    char number[32], title[48], hint[80];
+    char number[32], title[48], hint[80], looks[ROT_LOOKS][20];
     float surface; /* pixels per surface unit, which glass is measured in */
     bool has_glass; /* the compositor draws glass; otherwise a look paints its own */
     ush_glass_material glass[2];
@@ -28,8 +31,18 @@ typedef struct rot_canvas {
     const rot_shelf_ground *ground;
 } rot_canvas;
 
+/* Colours are 0xRRGGBB. A look without a text size gets a plain dark card. GLASS is one more than the material of a
+ * card of compositor glass, which has PAPER only where there is no glass. Such a look draws its own Settings button. */
+typedef struct rot_card_style {
+    uint32_t paper, ink, quiet, field, edge, chosen, warning;
+    int line, radius, blur, drop, text, weight, glass;
+} rot_card_style;
+
 typedef struct rot_skin {
     const char *name;
+    bool dyed; /* Uses shelf.colour, also for the chosen settings on its card. */
+    rot_card_style card;
+    void (*sample)(rot_canvas *, rot_shelf_box); /* NULL for a sample in the colours of the card. */
     umber_face faces[2];
     int button_height;
     int fonts, margin, closed, start, gap, center, card_width, tail, bar, inset, bar_height;
@@ -43,6 +56,8 @@ typedef struct rot_skin {
 
 extern const rot_skin rot_spines, rot_bits, rot_roll, rot_liquid, rot_water;
 const rot_skin *rot_skin_find(const char *name);
+/* NULL past the last look. */
+const rot_skin *rot_skin_at(size_t index);
 rot_shelf_box rot_place(const rot_shelf_layout *l, int x, int y, int w, int h);
 rot_shelf_box rot_area(int x, int y, int w, int h);
 rot_shelf_box rot_expand(rot_shelf_box b, int d);
@@ -68,5 +83,7 @@ void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card);
 bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_command *img);
 void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink);
 void rot_arrow(rot_canvas *c, uint32_t colour);
+/* The mark of the Settings button in B. */
+void rot_sliders(rot_canvas *c, rot_shelf_box b, uint32_t ink, bool round);
 
 #endif
