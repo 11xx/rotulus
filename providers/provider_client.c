@@ -4,10 +4,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,12 +24,52 @@
 
 enum { MANIFEST_LIMIT = 256 * 1024, MAX_ARGS = 64, MAX_PROGRESS = 4096 };
 
-static bool trusted(const char *path, bool directory) {
-    if (!path || path[0] != '/' || strlen(path) >= PATH_MAX) {
+static bool private_group(gid_t gid) {
+    if (gid != getgid()) {
         return false;
+    }
+    struct group *group = getgrgid(gid);
+    struct passwd *user = getpwuid(getuid());
+    if (!group || !user || user->pw_gid != gid) {
+        return false;
+    }
+    for (char **member = group->gr_mem; *member; member++) {
+        if (strcmp(*member, user->pw_name)) {
+            return false;
+        }
+    }
+    /* Primary members need not appear in gr_mem. */
+    setpwent();
+    errno = 0;
+    while ((user = getpwent())) {
+        if (user->pw_gid == gid && user->pw_uid != getuid()) {
+            break;
+        }
+        errno = 0;
+    }
+    bool alone = !user && !errno;
+    endpwent();
+    return alone;
+}
+
+static bool reject(json_t *errors, const char *path, const char *format, ...) __attribute__((format(printf, 3, 4)));
+static bool reject(json_t *errors, const char *path, const char *format, ...) {
+    if (errors) {
+        va_list args;
+        va_start(args, format);
+        json_object_set_new(errors, path, json_vsprintf(format, args));
+        va_end(args);
+    }
+    return false;
+}
+
+static bool trusted(const char *path, bool directory, json_t *errors, const char *key) {
+    if (!path || *path != '/' || strlen(path) >= PATH_MAX) {
+        return reject(errors, key, "%s must be an absolute path shorter than PATH_MAX", path ? path : "argv[0]");
     }
     char buf[PATH_MAX];
     memcpy(buf, path, strlen(path) + 1);
+    int links = 0;
     for (char *p = buf + 1;; p++) {
         if (*p && *p != '/') {
             continue;
@@ -34,9 +77,35 @@ static bool trusted(const char *path, bool directory) {
         char end = *p;
         *p = 0;
         struct stat st;
-        if (lstat(buf, &st) || (st.st_uid != getuid() && st.st_uid != 0) || (st.st_mode & 022) ||
-            ((end || directory) ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
-            return false;
+        if (lstat(buf, &st)) {
+            return reject(errors, key, "%s (%s)", buf, strerror(errno));
+        }
+        if (st.st_uid != getuid() && st.st_uid != 0) {
+            return reject(errors, key, "%s must belong to the user or root", buf);
+        }
+        if (S_ISLNK(st.st_mode)) {
+            char target[PATH_MAX], expanded[PATH_MAX];
+            ssize_t len = readlink(buf, target, sizeof target);
+            if (len < 1 || len == PATH_MAX || ++links > 40) {
+                return reject(errors, key, "Cannot resolve link %s (check target and loops)", buf);
+            }
+            target[len] = 0;
+            int prefix = *target == '/' ? 0 : (int)(strrchr(buf, '/') + 1 - buf);
+            *p = end;
+            int n = snprintf(expanded, sizeof expanded, "%.*s%s%s", prefix, buf, target, p);
+            if (n < 0 || n >= PATH_MAX) {
+                return reject(errors, key, "%s resolves to an overlong path", path);
+            }
+            memcpy(buf, expanded, (size_t)n + 1);
+            p = buf;
+            continue;
+        }
+        if ((st.st_mode & 002) || ((st.st_mode & 020) && !private_group(st.st_gid))) {
+            return reject(errors, key, "%s is writable by others", buf);
+        }
+        bool dir = end || directory;
+        if (dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) {
+            return reject(errors, key, "%s must be a %s", buf, dir ? "directory" : "regular file");
         }
         if (!end) {
             return true;
@@ -50,64 +119,104 @@ static bool token(const char *s) {
            strspn(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-") == strlen(s);
 }
 
-static bool valid(json_t *m) {
+static const char *offer_error(json_t *o) {
+    const char *method = wire_string(o, "method"), *slash = strchr(method, '/');
+    json_t *inputs = json_object_get(o, "inputs"), *size = json_object_get(o, "download_bytes");
+    bool version = slash && slash != method && slash[1] && strspn(slash + 1, "0123456789") == strlen(slash + 1);
+    return !version                                           ? "method needs a name/major version"
+           : !token(wire_string(o, "variant"))                ? "variant needs a nonempty identifier"
+           : !*wire_string(o, "billing")                      ? "billing needs a nonempty string"
+           : !*wire_string(o, "network")                      ? "network needs a nonempty string"
+           : !wire_languages(json_object_get(o, "languages")) ? "languages needs an array of language tags"
+           : !wire_list(json_object_get(o, "features"))       ? "features needs an array of strings"
+           : !wire_list(inputs) || !json_array_size(inputs)   ? "inputs needs a nonempty array of media types"
+           : size && (!json_is_integer(size) || json_integer_value(size) < 0)
+               ? "download_bytes must be a nonnegative integer"
+           : (size || json_object_get(o, "license")) && !*wire_string(o, "license") ? "license needs a nonempty string"
+                                                                                    : NULL;
+}
+
+static bool valid(json_t *m, json_t *errors, const char *key) {
     json_t *argv = json_object_get(m, "argv"), *offers = json_object_get(m, "offers");
     const char *path = json_string_value(json_array_get(argv, 0));
-    if (strcmp(wire_string(m, "schema"), "provider/1") || !token(wire_string(m, "id")) || !*wire_string(m, "name") ||
-        !wire_list(argv) || json_array_size(argv) > MAX_ARGS || !trusted(path, false) || access(path, X_OK) ||
-        !json_array_size(offers)) {
+    const char *problem = strcmp(wire_string(m, "schema"), "provider/1") ? "schema must be provider/1"
+                          : !token(wire_string(m, "id"))                 ? "id must be a nonempty identifier"
+                          : !*wire_string(m, "name")                     ? "name needs a nonempty string"
+                          : !wire_list(argv) || !path || json_array_size(argv) > MAX_ARGS
+                              ? "argv needs 1 to 64 nonempty strings"
+                              : NULL;
+    if (problem) {
+        return reject(errors, key, "%s", problem);
+    }
+    if (!trusted(path, false, errors, key)) {
         return false;
+    }
+    if (access(path, X_OK)) {
+        return reject(errors, key, "argv[0] %s is not executable", path);
+    }
+    if (!json_array_size(offers)) {
+        return reject(errors, key, "offers must be a nonempty array");
     }
     size_t i;
     json_t *o;
     json_array_foreach(offers, i, o) {
-        json_t *size = json_object_get(o, "download_bytes");
-        const char *variant = wire_string(o, "variant");
-        if (strcmp(wire_string(o, "method"), PROVIDER_TEXT) || !token(variant) ||
-            strcmp(wire_string(o, "billing"), "free") || !*wire_string(o, "network") ||
-            !wire_languages(json_object_get(o, "languages")) || !wire_list(json_object_get(o, "features")) ||
-            !wire_list(json_object_get(o, "inputs")) || !json_array_size(json_object_get(o, "inputs")) ||
-            (size && (!json_is_integer(size) || json_integer_value(size) < 0 || !*wire_string(o, "license")))) {
-            return false;
+        const char *reason = offer_error(o);
+        if (reason) {
+            return reject(errors, key, "offers[%zu].%s", i, reason);
         }
         for (size_t j = 0; j < i; j++) {
-            if (!strcmp(variant, wire_string(json_array_get(offers, j), "variant"))) {
-                return false;
+            json_t *prior = json_array_get(offers, j);
+            if (!strcmp(wire_string(o, "method"), wire_string(prior, "method")) &&
+                !strcmp(wire_string(o, "variant"), wire_string(prior, "variant"))) {
+                return reject(errors, key, "offers[%zu] duplicates method and variant of offers[%zu]", i, j);
             }
         }
     }
     return true;
 }
 
-json_t *provider_manifest(const char *path) {
+json_t *provider_manifest(const char *path, json_t *errors) {
     struct stat st;
-    if (!trusted(path, false) || stat(path, &st) || st.st_size > MANIFEST_LIMIT) {
+    if (!trusted(path, false, errors, path)) {
         return NULL;
     }
-    json_t *m = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
-    if (valid(m)) {
+    if (stat(path, &st) || st.st_size > MANIFEST_LIMIT) {
+        reject(errors, path, "Manifest must be readable and at most 256 KiB");
+        return NULL;
+    }
+    json_error_t error;
+    json_t *m = json_load_file(path, JSON_REJECT_DUPLICATES, &error);
+    if (!m) {
+        reject(errors, path, "JSON line %d (%s)", error.line, error.text);
+    } else if (valid(m, errors, path)) {
         return m;
     }
     json_decref(m);
     return NULL;
 }
 
-static void scan(json_t *catalog, const char *root, const char *suffix) {
+static void scan(json_t *catalog, json_t *errors, const char *root, const char *suffix) {
     char dir[PATH_MAX];
     int n = snprintf(dir, sizeof dir, "%s/%s", root, suffix);
-    if (n < 0 || (size_t)n >= sizeof dir || !trusted(dir, true)) {
+    if (n < 0 || (size_t)n >= sizeof dir || (access(dir, F_OK) && errno == ENOENT) ||
+        !trusted(dir, true, errors, dir)) {
         return;
     }
     struct dirent **entries = NULL;
     int count = scandir(dir, &entries, NULL, alphasort);
+    if (count < 0) {
+        reject(errors, dir, "Cannot list directory (%s)", strerror(errno));
+    }
     for (int i = 0; i < count; i++) {
         const char *name = entries[i]->d_name;
         char path[PATH_MAX];
         n = snprintf(path, sizeof path, "%s/%s", dir, name);
         if (n > 0 && (size_t)n < sizeof path && strlen(name) > 5 && !strcmp(name + strlen(name) - 5, ".json")) {
-            json_t *m = provider_manifest(path);
+            json_t *m = provider_manifest(path, errors);
             if (m && !json_object_get(catalog, wire_string(m, "id"))) {
                 json_object_set(catalog, wire_string(m, "id"), m);
+            } else if (m) {
+                reject(errors, path, "id %s already found in an earlier manifest", wire_string(m, "id"));
             }
             json_decref(m);
         }
@@ -116,25 +225,25 @@ static void scan(json_t *catalog, const char *root, const char *suffix) {
     free(entries);
 }
 
-json_t *provider_discover(void) {
+json_t *provider_discover(json_t *errors) {
     json_t *catalog = json_object();
     const char *ai = getenv("XDG_AI_HOME"), *home = getenv("HOME"), *dirs = getenv("XDG_DATA_DIRS");
     if (ai && *ai) {
-        scan(catalog, ai, "providers");
+        scan(catalog, errors, ai, "providers");
     } else if (home) {
-        scan(catalog, home, ".local/ai/providers");
+        scan(catalog, errors, home, ".local/ai/providers");
     }
     const char *data = getenv("XDG_DATA_HOME");
     if (data && *data) {
-        scan(catalog, data, "ai/providers");
+        scan(catalog, errors, data, "ai/providers");
     } else if (home) {
-        scan(catalog, home, ".local/share/ai/providers");
+        scan(catalog, errors, home, ".local/share/ai/providers");
     }
     char *list = strdup(dirs && *dirs ? dirs : "/usr/local/share:/usr/share");
     char *cursor = list, *dir;
     while ((dir = strsep(&cursor, ":"))) {
         if (*dir) {
-            scan(catalog, dir, "ai/providers");
+            scan(catalog, errors, dir, "ai/providers");
         }
     }
     free(list);
@@ -154,10 +263,10 @@ bool provider_select(json_t *catalog, const char *method, json_t *languages, jso
                 continue;
             }
             json_t *png = json_pack("[s]", "image/png");
-            bool match = !strcmp(method, wire_string(o, "method")) &&
+            bool match = !strcmp(wire_string(o, "billing"), "free") && !strcmp(method, wire_string(o, "method")) &&
                          wire_coverage(languages, json_object_get(o, "languages")) &&
                          wire_subset(require, json_object_get(o, "features")) &&
-                         wire_subset(png, json_object_get(o, "inputs"));
+                         (strcmp(method, PROVIDER_TEXT) || wire_subset(png, json_object_get(o, "inputs")));
             json_decref(png);
             if (match) {
                 *out = (provider_choice){.manifest = m, .offer = o};
@@ -173,6 +282,7 @@ struct provider_session {
     int fd;
     provider_mode mode;
     provider_state state;
+    const char *problem;
     int64_t deadline;
     provider_progress progress;
     void *user;
@@ -280,7 +390,8 @@ provider_session *provider_open(provider_choice choice, provider_mode mode, int 
             listed = true;
         }
     }
-    if (!listed || !valid(choice.manifest) || timeout_ms <= 0) {
+    if (!listed || strcmp(wire_string(choice.offer, "billing"), "free") || !valid(choice.manifest, NULL, NULL) ||
+        timeout_ms <= 0) {
         return NULL;
     }
     provider_session *s = calloc(1, sizeof *s);
@@ -340,8 +451,8 @@ bool provider_call(provider_session *s, json_t *params, int timeout_ms) {
     }
     int n = snprintf(s->id, sizeof s->id, "%llu", ++s->serial);
     if (n <= 0 || (size_t)n >= sizeof s->id ||
-        !queue(s, json_pack("{s:s,s:s,s:s,s:O}", "jsonrpc", "2.0", "id", s->id, "method", PROVIDER_TEXT, "params",
-                            params))) {
+        !queue(s, json_pack("{s:s,s:s,s:s,s:O}", "jsonrpc", "2.0", "id", s->id, "method",
+                            wire_string(s->offer, "method"), "params", params))) {
         return false;
     }
     s->params = json_incref(params);
@@ -390,33 +501,37 @@ int provider_prepare_poll(provider_session *s, struct pollfd *fd) {
     return left > 0 ? (int)left : 0;
 }
 
-static bool accept_line(provider_session *s, json_t *obj) {
+static const char *accept_line(provider_session *s, json_t *obj) {
     if (!json_is_object(obj) || s->reply || ++s->lines > MAX_PROGRESS) {
-        return false;
+        return !json_is_object(obj) ? "expected a UTF-8 JSON object"
+               : s->reply           ? "duplicate answer"
+                                    : "too many progress records";
     }
     json_t *progress = NULL;
     if (s->mode == PROVIDER_SERVE) {
         if (!s->params || strcmp(wire_string(obj, "jsonrpc"), "2.0")) {
-            return false;
+            return "expected JSON-RPC 2.0 response";
         }
         if (json_object_get(obj, "method")) {
             progress = json_object_get(obj, "params");
             if (strcmp(wire_string(obj, "method"), "progress") || json_object_get(obj, "id") ||
                 strcmp(wire_string(progress, "id"), s->id)) {
-                return false;
+                return "invalid progress method or request id";
             }
         } else {
             json_t *result = json_object_get(obj, "result"), *err = json_object_get(obj, "error");
             if (strcmp(wire_string(obj, "id"), s->id) || !!result == !!err) {
-                return false;
+                return strcmp(wire_string(obj, "id"), s->id) ? "wrong response id"
+                                                             : "expected exactly one result or error";
             }
-            if (result && !wire_result(result, s->params, wire_string(s->manifest, "id"))) {
-                return false;
+            if (result && !strcmp(wire_string(s->offer, "method"), PROVIDER_TEXT) &&
+                !wire_result(result, s->params, wire_string(s->manifest, "id"))) {
+                return "invalid text-recognition/1 result (check metadata, spans and requirements)";
             }
             if (err && (!json_is_integer(json_object_get(err, "code")) || !*wire_string(err, "message") ||
                         (json_integer_value(json_object_get(err, "code")) == -32000 &&
                          !*wire_string(json_object_get(err, "data"), "reason")))) {
-                return false;
+                return "invalid RPC error code, message or reason";
             }
         }
     } else if (json_object_get(obj, "stage") && s->mode == PROVIDER_ENABLE) {
@@ -427,7 +542,7 @@ static bool accept_line(provider_session *s, json_t *obj) {
              (!*wire_string(obj, "reason") ||
               (strcmp(state, "not-enabled") && strcmp(state, "damaged") && strcmp(state, "unavailable")))) ||
             (json_object_get(obj, "languages") && !wire_languages(json_object_get(obj, "languages")))) {
-            return false;
+            return "invalid status state, reason or languages";
         }
     }
     if (progress) {
@@ -435,7 +550,7 @@ static bool accept_line(provider_session *s, json_t *obj) {
         if (!*wire_string(progress, "stage") || (done && (!json_is_integer(done) || json_integer_value(done) < 0)) ||
             (total && (!json_is_integer(total) || json_integer_value(total) < json_integer_value(done))) ||
             (s->mode == PROVIDER_ENABLE && (!done || !total || !*wire_string(progress, "license")))) {
-            return false;
+            return "invalid progress stage, counts or license";
         }
         if (s->progress) {
             s->progress(s->user, progress);
@@ -443,7 +558,7 @@ static bool accept_line(provider_session *s, json_t *obj) {
     } else {
         s->reply = json_incref(obj);
     }
-    return true;
+    return NULL;
 }
 
 static bool receive(provider_session *s, const char *buf, size_t n) {
@@ -467,9 +582,9 @@ static bool receive(provider_session *s, const char *buf, size_t n) {
     while ((end = memchr(s->buf + scanned, '\n', s->len - scanned))) {
         size_t len = (size_t)(end - s->buf);
         json_t *obj = json_loadb(s->buf, len, JSON_REJECT_DUPLICATES, NULL);
-        bool ok = accept_line(s, obj);
+        s->problem = accept_line(s, obj);
         json_decref(obj);
-        if (!ok) {
+        if (s->problem) {
             return false;
         }
         s->len -= len + 1;
@@ -477,6 +592,14 @@ static bool receive(provider_session *s, const char *buf, size_t n) {
         scanned = 0;
     }
     return !s->reply || !s->len;
+}
+
+const char *provider_problem(const provider_session *s) {
+    return !s                             ? "cannot start provider"
+           : s->state == PROVIDER_TIMEOUT ? "deadline exceeded"
+           : s->state == PROVIDER_LOST    ? "process disconnected before replying"
+           : s->problem                   ? s->problem
+                                          : "incomplete, oversized or unexpected output";
 }
 
 provider_state provider_step(provider_session *s) {

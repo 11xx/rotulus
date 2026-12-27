@@ -41,8 +41,11 @@ def run(name, *args, **kw):
 def test(home):
     ai = home / "ai"
     data = home / "data"
+    data.mkdir(mode=0o700)
     directory = ai / "providers"
-    directory.mkdir(parents=True)
+    ai.mkdir()
+    (home / "actual").mkdir()
+    directory.symlink_to("../actual")
     os.environ.update(HOME=str(home), XDG_AI_HOME=str(ai), XDG_DATA_HOME=str(data),
                       XDG_DATA_DIRS=str(home / "empty"), TMPDIR=str(home))
     exe = home / "example"
@@ -52,14 +55,79 @@ def test(home):
     file = directory / "example.json"
     write(file, example)
     run("provider-check", file)
+    for mask in (0, 0o077):
+        prefix = home / str(mask)
+        subprocess.run(["make", "manifests", f"OUT={out}", f"PREFIX={prefix}"], umask=mask,
+                       env=os.environ | {"MAKEFLAGS": "", "MFLAGS": ""}, check=True, capture_output=True)
+        installed = prefix / "share/ai/providers"
+        assert installed.stat().st_mode & 0o777 == 0o755
+        for tool in ("ppocr", "tesseract"):
+            assert (installed / f"{tool}.json").stat().st_mode & 0o777 == 0o644
+
     bad = home / "bad"
     program(bad, Path("tests/hostile.py").read_text())
-    remote = copy.deepcopy(example)
+
+    def refused(path, reason):
+        result = subprocess.run([out / "provider-check", path], text=True, capture_output=True, timeout=10)
+        assert result.returncode == 1 and reason in result.stderr, (reason, result.stderr)
+
+    offer = example["offers"][0]
+    speech = dict(offer, method="text-to-speech/1", inputs=["text/plain"])
+    paid = dict(offer, billing="paid", variant="paid", languages=["ja"])
+    mixed = dict(example, offers=[speech, paid, offer])
+    jsonschema.validate(mixed, manifest)
+    linked = home / "linked"
+    linked.symlink_to(exe.name)
+    for argv in ([str(linked)], ["/usr/bin/python3", str(exe)]):
+        write(file, dict(mixed, argv=argv))
+        run("provider-check", file)
+    sensitive = home / "sensitive"
+    program(sensitive, exe.read_text().replace("def read(q):", 'check(sys.argv[0].endswith("/alias"))\n\ndef read(q):'))
+    alias = home / "alias"
+    alias.symlink_to(sensitive)
+    write(file, dict(mixed, argv=[str(alias)]))
+    run("provider-check", file)
+    real = home / "real"
+    file.rename(real)
+    file.symlink_to("../real")
+    run("provider-check", file)
+    real.chmod(0o666)
+    refused(file, "writable by others")
+    real.chmod(0o600)
+    unsafe = home / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    (unsafe / "link").symlink_to(exe)
+    scratch = home / "test-manifest"
+    circle = home / "circle"
+    circle.symlink_to(circle.name)
+    write(scratch, dict(example, argv=[str(circle)]))
+    refused(scratch, "loops")
+    write(scratch, dict(example, argv=[str(unsafe / "link")]))
+    refused(scratch, "writable by others")
+    write(scratch, dict(example, argv=[str(linked)]))
+    exe.chmod(0o777)
+    refused(scratch, "writable by others")
+    exe.chmod(0o755)
+    write(scratch, dict(example, offers=[offer, offer]))
+    refused(scratch, "duplicates method")
+    write(scratch, dict(example, offers=[speech, paid]))
+    refused(scratch, "No ready free")
+    write(scratch, dict(example, argv=[str(bad), "id"]))
+    refused(scratch, "plain text failed (wrong response id")
+    group = home / "group"
+    write(group, example)
+    group.chmod(0o660)
+    broken = directory / "broken.json"
+    write(broken, dict(example, offers=[offer, dict(speech, languages=None)]))
+    refused(broken, "offers[1].languages")
+    remote = copy.deepcopy(mixed)
     remote["argv"] = [str(bad), "crash"]
     remote["id"] = "remote"
-    remote["offers"][0]["network"] = "test.invalid"
+    for item in remote["offers"]:
+        item["network"] = "test.invalid"
     write(directory / "a.json", remote)
-    for key, val in (("argv", ["relative"]), ("schema", "provider/2"), ("billing", "paid")):
+    for key, val in (("argv", ["relative"]), ("schema", "provider/2"), ("billing", 1)):
         broken = copy.deepcopy(example)
         broken["id"] = "bad-" + key
         (broken if key != "billing" else broken["offers"][0])[key] = val
@@ -69,7 +137,7 @@ def test(home):
     shadow = data / "ai/providers"
     shadow.mkdir(parents=True)
     write(shadow / "example.json", dict(remote, id="example"))
-    run("test_client")
+    run("test_client", group, directory / "broken.json")
     for name in ["ppocr", "tesseract"]:
         binary = out / name
         m = json.loads(run(name, "--manifest", binary, capture_output=True).stdout)
@@ -133,5 +201,19 @@ def test(home):
     assert [p.name for p in (data / "rotulus/text").iterdir()] == [".lock"]
 
 
+def optional_build():
+    env = os.environ | {"PKG_CONFIG_LIBDIR": "/nonexistent", "PKG_CONFIG_PATH": "",
+                        "ROTULUS_PROVIDERS_REQUIRED": "0", "MAKEFLAGS": "", "MFLAGS": ""}
+    command = ["make", "-C", "..", "providers"]
+    skip = subprocess.run(command, env=env, text=True, capture_output=True, check=True)
+    assert skip.stderr.count("Skipping providers") == 1 and "jansson libarchive openssl" in skip.stderr
+    required = subprocess.run(command, env=env | {"ROTULUS_PROVIDERS_REQUIRED": "1"}, capture_output=True)
+    assert required.returncode and b"jansson libarchive openssl" in required.stderr
+    plan = subprocess.run(["make", "-n", "-C", "..", "all", "check", "install"], env=env,
+                          text=True, capture_output=True, check=True)
+    assert "Skipping providers" in plan.stdout and "-C providers" not in plan.stdout
+
+
+optional_build()
 with tempfile.TemporaryDirectory(dir=out) as folder:
     test(Path(folder))

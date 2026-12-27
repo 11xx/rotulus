@@ -13,8 +13,10 @@ and each XDG data directory. Inside each directory use filename order.
 The first valid manifest for each id wins. Names and paths are case sensitive.
 Each (method, variant) pair is unique within a provider. Include the default
 offer first. Use absolute paths for the executable, manifests and images.
-The client requires regular files and directories owned by the user or root,
-without symlinks or group or other write access in the path. A manifest
+Every directory, link and final regular file must belong to the user or root.
+Check every link target recursively and launch argv[0] as written. Files and
+directories must deny world writes. Group writes require the user's primary
+group with no other primary or supplementary member. A manifest
 is limited to 256 KiB. Use trusted programs only. This is a declaration
 of behavior, with no sandbox enforcement.
 
@@ -26,7 +28,10 @@ Execute argv directly, with the following arguments appended. No shell or
 PATH lookup is involved. Only free offers qualify. For an offer sending data
 off the machine, replace `none` with the destination and what is sent.
 Display this declaration before the user explicitly pins `id/variant` in
-settings. Automatic selection is local only. Reject unknown major versions.
+settings. Automatic selection is local only. Reject unknown manifest versions
+and malformed offers. A manifest may mix methods (name/major) and billing
+strings. Select only free offers of the exact requested method and version.
+The checker skips other methods, non-free offers and offers without PNG input.
 The first matching PNG offer wins, including when it needs enabling. Check
 status separately. For downloadable assets include `license` (SPDX expression)
 and `download_bytes` (cold install). Externally managed assets may omit both.
@@ -149,7 +154,8 @@ for line in sys.stdin:
 ## C client
 
 Build `provider_client.c` and `wire.c` with Jansson, libcrypto and pthreads.
-Discover, select, then open the chosen mode. Status and enable start immediately.
+Pass a JSON object to discovery or manifest loading for refused paths and
+their reasons, or NULL to ignore them. Select, then open the chosen mode. Status and enable start immediately.
 For serve, submit params with `provider_call`. Keep the JSON tree immutable
 through the call. While `provider_step` returns `PROVIDER_PENDING`, call
 `provider_prepare_poll` for the descriptor and timeout, poll, and step again.

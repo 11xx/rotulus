@@ -70,6 +70,8 @@ Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-
 
 Building `librotulus.a` needs only a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
 
+Optional text providers need Jansson, libarchive and OpenSSL via pkg-config, plus Python 3 and jsonschema for their tests (set `ROTULUS_PROVIDERS_REQUIRED=1` to fail if build dependencies are missing).
+
 ```sh
 export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 for repo in umber gishur umber-shell rotulus; do

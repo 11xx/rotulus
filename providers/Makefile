@@ -20,6 +20,7 @@ $(OUT)/tesseract: tesseract.c $(SERVER) $(HEADERS) | $(OUT)
 	$(CC) $(FLAGS) $(filter %.c,$^) -o $@ $(LIBS)
 $(OUT)/provider-check: check.c $(CLIENT) $(HEADERS) | $(OUT)
 	$(CC) $(FLAGS) $(filter %.c,$^) -o $@ $(LIBS)
+$(OUT)/test_client: LIBS += -Wl,--wrap=getgrgid -Wl,--wrap=getpwent
 $(OUT)/test_client: tests/test_client.c $(CLIENT) $(HEADERS) | $(OUT)
 	$(CC) $(FLAGS) $(filter %.c,$^) -o $@ $(LIBS)
 .PHONY: offline manifests
@@ -29,14 +30,14 @@ offline: all $(OUT)/test_client
 check: offline
 	$(MAKE) offline OUT=$(OUT)/asan CC=clang CFLAGS="-Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer"
 manifests: $(PROGRAMS)
-	mkdir -p "$(PREFIX)/share/ai/providers"
+	install -d -m 0755 "$(PREFIX)/share/ai/providers"
 	set -e; for tool in ppocr tesseract; do \
 		dest="$(PREFIX)/share/ai/providers/$$tool.json"; \
 		$(OUT)/$$tool --manifest "$(PREFIX)/lib/rotulus/$$tool" > "$$dest.new"; \
 		chmod 644 "$$dest.new"; mv "$$dest.new" "$$dest"; \
 	done
 install: all
-	mkdir -p "$(PREFIX)/lib/rotulus"
+	install -d -m 0755 "$(PREFIX)/lib/rotulus"
 	install -m 755 $(PROGRAMS) "$(PREFIX)/lib/rotulus/"
 	$(MAKE) manifests
 accuracy: $(OUT)/ppocr

@@ -22,8 +22,9 @@ typedef struct provider_choice {
     json_t *offer;
 } provider_choice;
 
-json_t *provider_manifest(const char *absolute_path);
-json_t *provider_discover(void);
+/* Optional refused object receives path to diagnostic mappings. */
+json_t *provider_manifest(const char *absolute_path, json_t *refused);
+json_t *provider_discover(json_t *refused);
 bool provider_select(json_t *catalog, const char *method, json_t *languages, json_t *require, const char *optional_pin,
                      provider_choice *out);
 
@@ -53,6 +54,7 @@ int provider_prepare_poll(provider_session *session, struct pollfd *fd);
 provider_state provider_step(provider_session *session);
 /* Returns the owned terminal object (including any RPC error), once. */
 json_t *provider_take(provider_session *session);
+const char *provider_problem(const provider_session *session);
 void provider_close(provider_session *session);
 
 #ifdef __cplusplus

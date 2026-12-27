@@ -360,6 +360,15 @@ all: providers
 check: provider-test
 install: provider-install
 
+PKG_CONFIG ?= pkg-config
+PROVIDER_MISSING := $(strip $(foreach module,jansson libarchive openssl,$(shell $(PKG_CONFIG) --exists $(module) || echo $(module))))
+ifneq ($(PROVIDER_MISSING),)
+providers provider-check provider-test provider-install accuracy: provider-deps
+.PHONY: provider-deps
+provider-deps:
+	@echo "Skipping providers, missing pkg-config modules $(PROVIDER_MISSING)" >&2
+	@test "$(ROTULUS_PROVIDERS_REQUIRED)" != 1
+else
 providers provider-check:
 	$(MAKE) -C providers all
 
@@ -371,3 +380,4 @@ accuracy:
 
 provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
+endif

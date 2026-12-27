@@ -13,7 +13,9 @@ if sys.argv[-1] != "serve":
 if mode == "crash":
     os._exit(42)
 q = json.loads(sys.stdin.readline())
-if mode == "hang":
+if mode == "other":
+    print(json.dumps(dict(jsonrpc="2.0", id=q["id"], result=q["method"])))
+elif mode == "hang":
     time.sleep(120)
 elif mode == "flood":
     sys.stdout.buffer.write(b"x" * 9000000)

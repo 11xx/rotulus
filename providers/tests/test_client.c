@@ -3,10 +3,35 @@
 #include "wire.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <grp.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static enum { ALONE, SECONDARY, PRIMARY } membership;
+static struct passwd another;
+static char *members[2];
+static struct group test_group;
+
+struct group *__wrap_getgrgid(gid_t gid);
+struct passwd *__wrap_getpwent(void);
+
+struct group *__wrap_getgrgid(gid_t gid) {
+    test_group.gr_gid = gid;
+    members[0] = membership == SECONDARY ? strdup("other-account") : NULL;
+    test_group.gr_mem = members;
+    return &test_group;
+}
+
+struct passwd *__wrap_getpwent(void) {
+    another.pw_uid = getuid() + 1;
+    another.pw_gid = getgid();
+    errno = 0;
+    return membership == PRIMARY ? &another : NULL;
+}
 
 static provider_state drive(provider_session *s) {
     provider_state state;
@@ -47,8 +72,44 @@ static void hostile(provider_choice choice, const char *mode, provider_state exp
     provider_close(s);
 }
 
-int main(void) {
-    json_t *catalog = provider_discover();
+static void test_group_access(const char *file) {
+    json_t *errors = json_object();
+    membership = ALONE;
+    json_t *valid = provider_manifest(file, errors);
+    assert(valid);
+    json_decref(valid);
+    membership = SECONDARY;
+    assert(!provider_manifest(file, errors));
+    assert(strstr(wire_string(errors, file), "writable by others"));
+    free(members[0]);
+    membership = PRIMARY;
+    assert(!provider_manifest(file, NULL));
+    membership = ALONE;
+    json_decref(errors);
+}
+
+static void test_other_method(provider_choice c) {
+    json_t *args = json_object_get(c.manifest, "argv");
+    json_array_set_new(args, 1, json_string("other"));
+    json_t *params = json_pack("{s:s}", "variant", "book");
+    provider_session *s = provider_open(c, PROVIDER_SERVE, 3000, NULL, NULL);
+    assert(s && provider_call(s, params, 3000));
+    assert(drive(s) == PROVIDER_REPLY);
+    json_t *reply = provider_take(s);
+    assert(!strcmp(wire_string(reply, "result"), "text-to-speech/1"));
+    json_decref(reply);
+    json_decref(params);
+    provider_close(s);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    test_group_access(argv[1]);
+    json_t *errors = json_object();
+    json_t *catalog = provider_discover(errors);
+    assert(strstr(wire_string(errors, argv[2]), "offers[1].languages"));
+    assert(json_object_size(errors) >= 5);
+    json_decref(errors);
     json_t *empty = json_array(), *en = json_pack("[s]", "en"), *ja = json_pack("[s]", "ja");
     provider_choice c;
     assert(json_object_size(catalog) == 2);
@@ -59,6 +120,11 @@ int main(void) {
     assert(!strcmp(wire_string(c.manifest, "id"), "example"));
     assert(provider_select(catalog, PROVIDER_TEXT, en, empty, "remote/book", &c));
     assert(!strcmp(wire_string(c.offer, "network"), "test.invalid"));
+    assert(!provider_select(catalog, PROVIDER_TEXT, ja, empty, "remote/paid", &c));
+    assert(!provider_select(catalog, PROVIDER_TEXT, ja, empty, "example/paid", &c));
+    assert(provider_select(catalog, "text-to-speech/1", en, empty, "remote/book", &c));
+    test_other_method(c);
+    assert(provider_select(catalog, PROVIDER_TEXT, en, empty, "remote/book", &c));
     int progress = 0;
     provider_session *s = provider_open(c, PROVIDER_ENABLE, 3000, count, &progress);
     assert(s && drive(s) == PROVIDER_REPLY && progress == 1);
