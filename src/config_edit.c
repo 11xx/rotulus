@@ -26,6 +26,7 @@ static const setting settings[] = {
     {.key = "output.directory", .quoted = true},
     {.key = "output.format", .quoted = true},
     {.key = "output.marks"},
+    {.key = "select.tool", .quoted = true},
     {.key = "snip.copy", .quoted = true},
     {.key = "snip.notify"},
     {.key = "text.languages", .quoted = true},
@@ -70,6 +71,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->format == ROT_FMT_AUTO ? "auto" : cfg->format == ROT_FMT_PNG ? "png" : "jxl");
     } else if (!strcmp(key, "output.marks")) {
         puts(cfg->marks ? "true" : "false");
+    } else if (!strcmp(key, "select.tool")) {
+        puts(cfg->select_slurp ? "slurp" : "own");
     } else if (!strcmp(key, "snip.copy")) {
         puts(cfg->snip_copy == ROT_COPY_IMAGE ? "image" : cfg->snip_copy == ROT_COPY_PATH ? "path" : "none");
     } else if (!strcmp(key, "snip.notify")) {

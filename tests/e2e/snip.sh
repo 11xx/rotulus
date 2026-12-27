@@ -6,4 +6,8 @@ export XDG_CACHE_HOME=$PWD/cache
 export ROTULUS_CONFIG=$PWD/snip.toml
 printf '[snip]\nnotify = false\n' >"$ROTULUS_CONFIG"
 hyprctl dismissnotify -1 >/dev/null 2>&1 || true
+if [[ ${1:-} == selector ]]; then
+    exec python3 -u tests/selector.py
+fi
+./rotulus config set select.tool slurp
 exec python3 -u tests/snip.py

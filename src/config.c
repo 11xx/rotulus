@@ -322,6 +322,14 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             return true;
         }
     }
+    if (!strcmp(section, "select") && !strcmp(key, "tool")) {
+        if (strcmp(val, "own") && strcmp(val, "slurp")) {
+            set_err(err_buf, err_cap, "invalid select.tool (own or slurp)", val);
+            return false;
+        }
+        cfg->select_slurp = !strcmp(val, "slurp");
+        return true;
+    }
     if (strcmp(section, "snip") == 0) {
         if (strcmp(key, "copy") == 0 && !rot_parse_copy(val, &cfg->snip_copy)) {
             set_err(err_buf, err_cap, "invalid snip.copy (image, path or none)", val);

@@ -6,12 +6,12 @@
 #include <string.h>
 #include <time.h>
 
-#include "cli_capture.h"
 #include "cli_output.h"
 #include "cli_recent.h"
 #include "cli_signals.h"
 #include "cli_text.h"
 #include "clipboard.h"
+#include "selector.h"
 #include "wayland_capture_internal.h"
 
 static bool output_bounds(const rot_wl_capture *wl, const char *monitor, rot_rect *rect) {
@@ -71,7 +71,8 @@ bool rot_capture_origin(rot_origin *origin, const rot_wl_capture *wl, rot_rect r
     return true;
 }
 
-static int select_region(const rot_cli_opts *opts, const rot_wl_capture *wl, rot_rect *rect) {
+static int select_region(const rot_cli_opts *opts, const rot_config *cfg, const rot_wl_capture *wl, rot_rect *rect,
+                         rot_selector **selector) {
     if (opts->geometry) {
         if (rot_cli_parse_geometry(opts->geometry, rect)) {
             return 0;
@@ -87,8 +88,7 @@ static int select_region(const rot_cli_opts *opts, const rot_wl_capture *wl, rot
         return 2;
     }
     char buf[128];
-    rot_slurp_status st = rot_cli_resolve_slurp(true, opts->boxes, buf, sizeof buf, rect);
-    return st == ROT_SLURP_OK ? 0 : rot_report_slurp_failure(st);
+    return rot_select_region(opts, cfg, buf, sizeof buf, rect, selector);
 }
 
 /* A compositor can fade a stale layer after slurp exits. Identical frames
@@ -143,7 +143,8 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
         return 2;
     }
     rot_screen_stream_config scfg = {0};
-    int rc = select_region(opts, wl, &scfg.region);
+    rot_selector *selector = NULL;
+    int rc = select_region(opts, cfg, wl, &scfg.region, &selector);
     if (rc != 0) {
         rot_wl_close(wl);
         return rc;
@@ -157,7 +158,9 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
         st = rot_screen_stream_next(stream, 2000, &frame);
     }
     rot_image candidate = {0};
-    if (st == ROT_OK && !opts->geometry && !opts->monitor && !opts->screen) {
+    if (selector) {
+        rot_selector_close(selector);
+    } else if (st == ROT_OK && !opts->geometry && !opts->monitor && !opts->screen) {
         st = clean_selection(stream, &frame, &candidate, start);
     }
     if (st == ROT_OK && !rot_sig_cancel_requested()) {

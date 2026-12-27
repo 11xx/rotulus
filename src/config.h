@@ -19,6 +19,7 @@ typedef struct rot_config {
     rot_image_format format;
     rot_copy_mode copy;
     bool notify;
+    bool select_slurp;
     rot_copy_mode snip_copy;
     bool snip_notify;
     char text_languages[1024];

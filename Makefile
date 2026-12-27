@@ -104,9 +104,11 @@ CLI_DEPS = $(shell pkg-config --libs jansson libcrypto)
 CLI_UNIT_SRCS = providers/provider_client.c providers/wire.c \
 	src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
 	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
-CLI_SRCS = $(CLI_UNIT_SRCS) src/cli_text.c src/text_provider.c src/overlay.c src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h \
-	src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
+SELECT_PROTO = build/proto/presentation-time.o build/proto/cursor-shape-v1.o build/proto/tablet-v2.o
+CLI_SRCS = $(CLI_UNIT_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
+	src/cli_snip.c src/cli_capture.c src/main.c
+CLI_HDRS = providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
+	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
 	src/cli_unmark.h src/cli_capture.h
@@ -261,13 +263,26 @@ build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/ro
 build/rotulus.pc: Makefile VERSION | build/lib
 	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
-build/rotulus: VERSION $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) build/librotulus.a \
+build/proto/presentation-time.c build/proto/presentation-time-client-protocol.h &: $(WL_PROTO_DIR)/stable/presentation-time/presentation-time.xml | build/proto
+	wayland-scanner client-header $< build/proto/presentation-time-client-protocol.h
+	wayland-scanner private-code $< build/proto/presentation-time.c
+build/proto/cursor-shape-v1.c build/proto/cursor-shape-v1-client-protocol.h &: $(WL_PROTO_DIR)/staging/cursor-shape/cursor-shape-v1.xml | build/proto
+	wayland-scanner client-header $< build/proto/cursor-shape-v1-client-protocol.h
+	wayland-scanner private-code $< build/proto/cursor-shape-v1.c
+build/proto/tablet-v2.c: $(WL_PROTO_DIR)/stable/tablet/tablet-v2.xml | build/proto
+	wayland-scanner private-code $< $@
+build/proto/cursor-shape-v1.o: build/proto/cursor-shape-v1-client-protocol.h
+build/proto/presentation-time.o: build/proto/presentation-time-client-protocol.h
+$(SELECT_PROTO): %.o: %.c
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/rotulus.asan: VERSION $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
+build/rotulus.asan: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
+		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) $(LIB_SRCS) $(PROTO_OBJS) \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/stream:
@@ -301,6 +316,14 @@ e2e: build/rotulus build/e2e/scroll_client
 	cp -f build/rotulus build/e2e/rotulus
 	$(NESTED_HYPRLAND) tests/e2e/run.sh build/e2e /tmp/out/rotulus /tmp/out/scroll_client
 	python3 tests/e2e/verify.py build/rotulus build/e2e/run
+
+.PHONY: selector-e2e
+selector-e2e: build/rotulus build/e2e/scroll_client
+	mkdir -p build/selector/tests
+	cp build/rotulus build/e2e/scroll_client build/selector/
+	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py build/selector/tests/
+	NESTED_TIMEOUT=120 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/selector selector
+	NESTED_TIMEOUT=120 NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/selector selector
 
 .PHONY: snip-e2e
 snip-e2e: build/rotulus build/e2e/scroll_client

@@ -80,7 +80,17 @@ def recent():
     return json.loads(rot("recent", "list", "--json"))
 
 
-def select_snip(pointer, *, cancel=False, box=False, quick=False):
+def wait_for_selector(p, namespace):
+    for _ in range(150):
+        if b"namespace: " + namespace in subprocess.check_output(["hyprctl", "layers"]):
+            break
+        assert p.poll() is None
+        time.sleep(0.01)
+    else:
+        raise AssertionError(subprocess.check_output(["hyprctl", "layers"]))
+
+
+def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"selection"):
     args = ["./rotulus", "snip", "--copy", "none", "--json"]
     if box:
         args += ["--boxes", "-"]
@@ -88,13 +98,7 @@ def select_snip(pointer, *, cancel=False, box=False, quick=False):
     if box:
         p.stdin.write((REGION + " synthetic window\n").encode())
     p.stdin.close()
-    for _ in range(150):
-        if b"namespace: selection" in subprocess.check_output(["hyprctl", "layers"]):
-            break
-        assert p.poll() is None
-        time.sleep(0.01)
-    else:
-        raise AssertionError(subprocess.check_output(["hyprctl", "layers"]))
+    wait_for_selector(p, namespace)
     if cancel:
         subprocess.run(["wtype", "-k", "Escape"], check=True)
         assert p.wait(timeout=4) == 130

@@ -6,7 +6,7 @@ This document specifies the CLI, configuration, signal, strip, library, and JSON
 
 ## Subcommands
 
-- `snip` selects a region with slurp, publishes a temporary PNG and prints its path. `--json` prints its item record.
+- `snip` selects a region, publishes a temporary PNG and prints its path. `--json` prints its item record.
 - `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
 - `recent` lists, saves, copies, protects and removes temporary pictures.
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
@@ -24,10 +24,10 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 - `0`: completed cleanly.
 - `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
-- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH`, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
+- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed).
 - `4`: incomplete capture saved after a late error (such as output mode or scale change, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Also returned when the picture was written but the strips or the result JSON could not be: the picture stays, and no strips are listed. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
-- `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled `slurp` region selection).
+- `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled region selection).
 
 ## Configuration and Output Naming
 
@@ -36,6 +36,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[capture]`: `fps` is an upper frame-rate limit in frames per second (default `60`; `0` captures every compositor redraw). `--fps` overrides it.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
+- `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive `snip`, `shot` and `scroll` captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
 - `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
@@ -59,9 +60,13 @@ rotulus recent save ID [-o PATH] [--json]
 rotulus scroll --replaces ID [--foreground | --duration SECONDS]
 ```
 
-The default selector is slurp. `--boxes` restricts slurp to one logical rectangle per line in the form `X,Y WxH [label]`, read from a file or standard input (`-`). The caller supplies window bounds. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds. The capture stream requires equal scales across a region.
+The built-in selector dims each output outside the selection and shows its size in logical pixels. Drag with the left button to include both endpoint pixels. Hold Space during a drag to move the region. Escape or right-click cancels without publishing a picture. A region can cross outputs of equal scale.
 
-Output discovery starts before selection. Capture starts when slurp exits. The selected area has no stroke or fill. A compositor may fade an earlier selection frame after a quick release. The stream keeps the latest picture after 100 ms without region damage. If damage continues for one second after selection, it takes the newest available frame. Direct geometry, monitor and desktop captures use the first frame.
+`snip --boxes` reads one logical rectangle per line in the form `X,Y WxH [label]` from a file or standard input (`-`). Click to select the first box containing the pointer, or drag for a custom region. With slurp, selection is restricted to the supplied boxes. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds.
+
+On release, the built-in selector gives up input and commits transparent buffers. Capture starts as soon as every output confirms presentation. The surfaces stay mapped through the first frame so closing animations cannot appear in the picture. A discarded clear or a two-second presentation timeout fails the capture. Direct geometry, monitor and desktop captures also use the first frame.
+
+With slurp, an earlier selection frame may fade out after the selector exits. Interactive slurp snips keep the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage.
 
 By default `wl-copy` owns an `image/png` offer after rotulus exits. `--copy path` offers the temporary path as text. `--copy none` leaves the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. Notifications use `notify-send` when present. `--save` also writes a permanent copy using the configured directory and format.
 
@@ -122,7 +127,7 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 
 - `starttime` records `/proc/<pid>/stat` field 22 so recycled PIDs are detected as stale and never signaled. Legacy records without `starttime` remain readable, and unknown additive keys are ignored.
 - `session.pid`: atomically written `<pid>\n` kept in sync for compatibility. If only `session.pid` exists with a live PID, `status`, `finish`, `cancel`, and toggle `scroll` treat it as an active `"capturing"` session with `geometry: null`.
-- Phases transition from `"selecting"` (before `slurp` completes, `geometry: null`) or `"starting"` (when `--geometry` is provided) to `"capturing"` (once the initial frame is captured) and `"assembling"` (once the capture loop exits without cancellation).
+- Phases transition from `"selecting"` (during interactive selection, `geometry: null`) or `"starting"` (when `--geometry` is provided) to `"capturing"` (once the initial frame is captured) and `"assembling"` (once the capture loop exits without cancellation).
 - Stale records naming dead, zombie, or reused PIDs are removed automatically. On exit, a process only unlinks `session.json` and `session.pid` entries that still record its own PID and start time.
 - Detached `rotulus scroll` finishes any live global session with `SIGUSR1` and exits `0`; when idle, it forks, redirects the detached child's `stdin`, `stdout`, and `stderr` to `/dev/null`, and waits for the child to claim the session before exiting `0`.
 

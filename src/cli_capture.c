@@ -22,6 +22,7 @@
 #include "engine/page.h"
 #include "overlay.h"
 #include "screen_stream.h"
+#include "selector.h"
 #include "wayland_capture.h"
 
 enum {
@@ -312,6 +313,7 @@ int rot_report_slurp_failure(rot_slurp_status st) {
 int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_sig_install();
     int rc = 2;
+    rot_selector *selector = NULL;
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
@@ -321,9 +323,9 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             goto done;
         }
     } else {
-        rot_slurp_status sst = rot_cli_resolve_slurp(false, NULL, geom_buf, sizeof geom_buf, &rect);
-        if (sst != ROT_SLURP_OK) {
-            rc = rot_report_slurp_failure(sst);
+        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
+        if (selection != 0) {
+            rc = selection;
             goto done;
         }
     }
@@ -349,6 +351,8 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
 
     rot_frame frame = {0};
     st = rot_screen_stream_next(stream, ROT_INITIAL_GRAB_TIMEOUT_MS, &frame);
+    rot_selector_close(selector);
+    selector = NULL;
     if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
         rc = 130;
     } else if (st != ROT_OK) {
@@ -367,6 +371,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
 done:
+    rot_selector_close(selector);
     rot_sig_close();
     return rc;
 }
@@ -738,6 +743,7 @@ static int claim_foreground_session(const rot_cli_opts *opts, rot_session_handle
 }
 
 int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, rot_session_handle *preclaimed) {
+    rot_selector *selector = NULL;
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
@@ -771,9 +777,9 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
             rc = 130;
             goto cleanup;
         }
-        rot_slurp_status sst = rot_cli_resolve_slurp(false, NULL, geom_buf, sizeof geom_buf, &rect);
-        if (sst != ROT_SLURP_OK) {
-            rc = rot_report_slurp_failure(sst);
+        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
+        if (selection != 0) {
+            rc = selection;
             goto cleanup;
         }
     }
@@ -798,6 +804,8 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
         goto cleanup;
     }
 
+    rot_selector_close(selector);
+    selector = NULL;
     if (session != NULL && rot_session_update(session, "capturing", geom_buf) != ROT_SESSION_OK) {
         fprintf(stderr, "rotulus: warning: failed to update session phase to capturing\n");
     }
@@ -828,6 +836,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     rot_page_close(page);
 
 cleanup:
+    rot_selector_close(selector);
     if (ready_armed && opts->ready_file != NULL) {
         (void)unlink(opts->ready_file);
     }

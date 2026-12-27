@@ -205,6 +205,7 @@ static void test_config_defaults_and_keys(void) {
     rot_config def = rot_config_default();
     assert(fabs(def.fps - 60.0) < 1e-6);
     assert(def.marks);
+    assert(!def.select_slurp);
     assert(def.overlay_enabled);
     assert(def.overlay_color_rgba == 0xF6C177FFU);
     assert(def.overlay_width == 4U);
@@ -233,6 +234,13 @@ static void test_config_defaults_and_keys(void) {
 
     assert(rot_config_load(missing_cfg, &cfg, err_buf, sizeof err_buf) == ROT_ERR_IO);
     assert(rot_config_load(tmp_dir, &cfg, err_buf, sizeof err_buf) == ROT_ERR_IO);
+
+    write_text_file(cfg_tmp, "[select]\ntool = \"slurp\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK && cfg.select_slurp);
+    write_text_file(cfg_tmp, "[select]\ntool = \"own\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK && !cfg.select_slurp);
+    write_text_file(cfg_tmp, "[select]\ntool = \"other\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
 
     write_text_file(cfg_tmp, "[capture]\nfps = -5\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
