@@ -66,6 +66,7 @@ typedef struct rot_shelf_model {
     const rot_shelf_result *result;
     size_t count, first, selected;
     bool expanded;
+    bool sampling; /* nothing is known yet of the ground beneath the controls */
     const char *text, *terms;
 } rot_shelf_model;
 
@@ -75,6 +76,9 @@ typedef struct rot_shelf_hint {
 } rot_shelf_hint;
 
 void rot_shelf_tick(rot_shelf_hint *hint, bool open, bool held, int64_t now);
+enum { ROT_SHELF_BOXES = ROT_SHELF_ROWS + 8 };
+/* Every box a frame draws in. */
+size_t rot_shelf_boxes(const rot_shelf_layout *layout, rot_shelf_box *boxes);
 bool rot_shelf_inside(rot_shelf_box b, int x, int y);
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);

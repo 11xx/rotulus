@@ -1,0 +1,153 @@
+#include "shelf_skin.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "shelf_fonts.h"
+
+static const uint32_t white = UINT32_MAX, blue = 0xffff9100U;
+
+static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
+    /* The box around the outermost picture of the leaning pile. */
+    l->pile[0] = rot_place(l, 19, 13, 166, 122);
+    int badge = m->count < 100 ? 32 : 42;
+    l->badge = rot_place(l, 12, 104, badge, 32);
+    if (l->rows) {
+        l->close = rot_place(l, 171, 107, 32, 32);
+        l->hint = rot_place(l, 194, 51, 214, 42);
+    }
+    if (l->terms.w > 300) {
+        l->terms = rot_area(l->left ? l->bar.x : l->bar.x + l->bar.w - 300, l->terms.y, 300, 30);
+    }
+}
+
+static void material(rot_canvas *c) {
+    ush_glass_material g = ush_glass_material_default();
+    g.optics.frost_space = UMBER_FROST_EXACT;
+    g.optics.flags |= UMBER_MATERIAL_FLAG_EXACT;
+    g.optics.frost = 11;
+    g.optics.refraction = 23;
+    g.optics.rim_band = 9;
+    memcpy(g.optics.tint, (float[4]){.07f, .07f, .085f, .74f}, sizeof g.optics.tint);
+    g.clear_rim = 6;
+    g.clear_tint = .62f;
+    c->glass[0] = c->glass[1] = g;
+}
+
+/* Smoke that white words can be read on over any page. */
+static void smoke(rot_canvas *c, rot_shelf_box b) {
+    float r = (float)b.h / 2;
+    rot_shadow(c, b, r, 3, 10, 0x40000000U);
+    if (c->has_glass) {
+        rot_pane(c, b, r, 0);
+    } else {
+        rot_put(c, b, UMBER_FILL, 0xeb1e1a1aU, r);
+    }
+    rot_rim(c, b, r, 0x9effffffU, 0x1fffffffU, 1);
+}
+
+static void lit(rot_canvas *c, rot_shelf_box b, bool on) {
+    float r = (float)b.h / 2;
+    rot_gradient(c, b, r, on ? 0xffffb44dU : 0xffffa22aU, on ? 0xffff9119U : 0xfff27f00U);
+    rot_rim(c, b, r, 0xbfffffffU, 0x26ffffffU, 1);
+}
+
+static void draw(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    static const float pile[] = {-2, 5, -9}, rows[] = {-1, 2, 1, -2};
+    material(c);
+    rot_shelf_box top = rot_place(l, 27, 24, 150, 100);
+    for (size_t i = c->m->count < 3 ? c->m->count : 3; i-- > 0;) {
+        if (i != 1) {
+            rot_shadow(c, top, 14, 3, 12, 0x73000000U);
+        }
+        rot_draw_card(c, i, top, (rot_card){.radius = 14, .degrees = pile[i], .place = ROT_CARD_PILE});
+    }
+    lit(c, l->badge, false);
+    rot_label(c, l->badge, c->number, 15, 600, 0, white);
+    if (!l->rows) {
+        return;
+    }
+    for (size_t i = 0; i < l->rows; i++) {
+        size_t index = l->first + i;
+        uint32_t lean = 0;
+        for (const char *id = c->m->items[index].id; *id; id++) {
+            lean = lean * 31 + (unsigned char)*id;
+        }
+        rot_shadow(c, l->cards[i], 14, 3, 12, 0x73000000U);
+        rot_card card = {.radius = 14, .degrees = rows[lean % 4]};
+        if (index == l->selected) {
+            card.ring = blue;
+            card.place = ROT_CARD_POINTED;
+        }
+        rot_draw_card(c, index, l->cards[i], card);
+    }
+    if (l->actions) {
+        smoke(c, l->bar);
+    }
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_control a = l->controls[i];
+        rot_shelf_box b = rot_area(a.box.x + 2, a.box.y, a.box.w - 4, a.box.h);
+        bool on = c->hover == a.action, down = c->m->pressed == a.action;
+        b = down ? rot_expand(b, -1) : b;
+        if (i) {
+            rot_put(c, b, UMBER_FILL, down ? 0x14ffffffU : on ? 0x47ffffffU : 0x1affffffU, 20);
+            rot_rim(c, b, 20, 0x6bffffffU, 0x1affffffU, 1);
+        } else {
+            lit(c, b, on);
+        }
+        rot_worded(c, b, a.action, a.label, 14, white);
+    }
+    if (l->terms.w) {
+        smoke(c, l->terms);
+        rot_worded(c, l->terms, ROT_SHELF_NONE, c->m->terms, 13, white);
+    }
+    if (l->close.w) {
+        smoke(c, l->close);
+        if (c->hover == ROT_SHELF_CLOSE) {
+            rot_put(c, l->close, UMBER_FILL, 0x47ffffffU, 16);
+        }
+        rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 16, l->close.y + 16, white);
+    }
+}
+
+/* The words go first, then the pill draws in to a bead at its middle, and the bead shrinks away. */
+static void caption(rot_canvas *c, float progress) {
+    rot_shelf_box b = c->l->hint;
+    float left = 1 - progress;
+    int h = (int)roundf((float)b.h * fminf(1, 3 * left));
+    int w = (int)roundf((float)b.h + (float)(b.w - b.h) * left * left);
+    w = w < h || left < 1.f / 3 ? h : w;
+    smoke(c, rot_area(b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h));
+    uint32_t alpha = (uint32_t)(255 * fmaxf(0, 1 - 6 * progress));
+    if (alpha) {
+        rot_worded(c, b, ROT_SHELF_NONE, c->hint, 14, alpha << 24 | 0xffffffU);
+    }
+}
+
+static void button(rot_canvas *c, rot_shelf_box b) {
+    material(c);
+    smoke(c, b);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, white);
+}
+
+const rot_skin rot_liquid = {
+    .name = "liquid-glass",
+    .faces = {{.data = fonts_Inter_SemiBold_ttf, .size = sizeof fonts_Inter_SemiBold_ttf, .weight = 600}},
+    .fonts = 1,
+    .margin = 19,
+    .closed = 225,
+    .start = 150,
+    .gap = 18,
+    .card_width = 150,
+    .center = 102,
+    .tail = 26,
+    .bar = 198,
+    .inset = 6,
+    .bar_height = 52,
+    .widths = {82, 116, 130, 76, 96},
+    .layout = layout,
+    .draw = draw,
+    .button = button,
+    .caption = caption,
+};

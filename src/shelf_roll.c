@@ -21,31 +21,19 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     }
 }
 
-static umber_command *grad(rot_canvas *c, rot_shelf_box b, int r, uint32_t a, uint32_t z) {
-    umber_command *k = rot_put(c, b, UMBER_GRADIENT, a, (float)r);
-    k->colour2 = z;
-    k->p[0] = 90;
-    return k;
-}
-
-static void shadow(rot_canvas *c, rot_shelf_box b, int r, int blur) {
-    b.y += 4;
-    rot_put(c, b, UMBER_SHADOW, 0x69000000U, (float)r)->p[0] = (float)blur * c->scale;
-}
-
 static void rod(rot_canvas *c, rot_shelf_box b) {
     int y = b.y + b.h / 2;
     rot_put(c, rot_area(b.x + 6, y - 4, b.w - 12, 8), UMBER_FILL, 0xff2b4574U, 2);
     for (int i = 0; i < 2; i++) {
-        grad(c, rot_area(i ? b.x + b.w - 10 : b.x, y - 9, 10, 18), 4, 0xff3a5a8fU, 0xff1e3257U);
+        rot_gradient(c, rot_area(i ? b.x + b.w - 10 : b.x, y - 9, 10, 18), 4, 0xff3a5a8fU, 0xff1e3257U);
     }
     b.x += 18;
     b.w -= 36;
-    shadow(c, b, b.h / 2, 9);
+    rot_shadow(c, b, (float)(b.h / 2), 4, 9, 0x69000000U);
     int half = (b.h * 4 + 5) / 10;
-    umber_command *k = grad(c, rot_area(b.x, b.y, b.w, half), 7, 0xff86b0c9U, 0xffe2f4fcU);
+    umber_command *k = rot_gradient(c, rot_area(b.x, b.y, b.w, half), 7, 0xff86b0c9U, 0xffe2f4fcU);
     k->radii[2] = k->radii[3] = 0;
-    k = grad(c, rot_area(b.x, b.y + half, b.w, b.h - half), 7, 0xffe2f4fcU, 0xff5f92b0U);
+    k = rot_gradient(c, rot_area(b.x, b.y + half, b.w, b.h - half), 7, 0xffe2f4fcU, 0xff5f92b0U);
     k->radii[0] = k->radii[1] = 0;
     rot_put(c, b, UMBER_BORDER, 0xcc527f9cU, 7)->p[0] = .75f * c->scale;
 }
@@ -53,14 +41,14 @@ static void rod(rot_canvas *c, rot_shelf_box b) {
 static void seal(rot_canvas *c, rot_shelf_box b) {
     static const int bumps[][3] = {{0, 0, 19},   {-9, -9, 10}, {10, -7, 11}, {8, 10, 10},
                                    {-10, 8, 11}, {0, 13, 8},   {1, -13, 9}};
-    shadow(c, rot_expand(b, -3), 18, 7);
+    rot_shadow(c, rot_expand(b, -3), 18, 4, 7, 0x69000000U);
     for (size_t i = 0; i < 7; i++) {
         int r = bumps[i][2];
         rot_put(c, rot_area(b.x + 21 + bumps[i][0] - r, b.y + 21 + bumps[i][1] - r, 2 * r + b.w - 42, 2 * r),
                 UMBER_FILL, 0xff19249dU, (float)r);
     }
     b = rot_expand(b, -7);
-    grad(c, b, 14, 0xff111a7fU, 0xff2b3abdU)->p[0] = 60;
+    rot_gradient(c, b, 14, 0xff111a7fU, 0xff2b3abdU)->p[0] = 60;
     rot_put(c, b, UMBER_BORDER, 0xb34f60d9U, 14)->p[0] = c->scale;
     b.y++;
     rot_label(c, b, c->number, 19, 400, 0, 0xff0a115fU);
@@ -69,8 +57,8 @@ static void seal(rot_canvas *c, rot_shelf_box b) {
 }
 
 static void slip(rot_canvas *c, rot_shelf_box b) {
-    shadow(c, b, 2, 9);
-    grad(c, b, 2, vellum, 0xffc4dfedU);
+    rot_shadow(c, b, 2, 4, 9, 0x69000000U);
+    rot_gradient(c, b, 2, vellum, 0xffc4dfedU);
     rot_put(c, b, UMBER_BORDER, 0xff6d9cb9U, 2)->p[0] = .75f * c->scale;
 }
 
@@ -103,12 +91,12 @@ static void actions(rot_canvas *c) {
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     rot_shelf_box s = l->pile[1];
-    shadow(c, s, 0, 16);
+    rot_shadow(c, s, 0, 4, 16, 0x69000000U);
     if (l->rows) {
         actions(c);
     }
-    grad(c, s, 0, edge, vellum)->p[0] = 0;
-    grad(c, rot_area(s.x + 60, s.y, s.w - 60, s.h), 0, vellum & 0xffffffU, edge)->p[0] = 0;
+    rot_gradient(c, s, 0, edge, vellum)->p[0] = 0;
+    rot_gradient(c, rot_area(s.x + 60, s.y, s.w - 60, s.h), 0, vellum & 0xffffffU, edge)->p[0] = 0;
     for (int i = 0; i < 2; i++) {
         rot_put(c, rot_area(i ? s.x + s.w - 6 : s.x + 5, s.y, 1, s.h), UMBER_FILL, 0x591c2aa3U, 0);
     }
@@ -120,7 +108,7 @@ static void draw(rot_canvas *c) {
         rot_put(c, rot_expand(b, 3), UMBER_BORDER, on ? red : 0xff5c8aa9U, 0)->p[0] = (on ? 3 : .8f) * c->scale;
         if (i) {
             int y = l->top ? b.y - 9 : b.y + b.h + 9;
-            grad(c, rot_area(s.x, y, s.w, 7), 0, 0x57345c7aU, 0x00345c7aU);
+            rot_gradient(c, rot_area(s.x, y, s.w, 7), 0, 0x57345c7aU, 0x00345c7aU);
             rot_put(c, rot_area(s.x, y, s.w, 1), UMBER_FILL, 0xcc456f8dU, 0);
             for (int x = s.x + 9; x < s.x + s.w - 9; x += 12) {
                 rot_shelf_box stitch = rot_area(x, y - 5, 2, 11);

@@ -84,19 +84,12 @@ void rot_shelf_images_close(rot_shelf_images *images) {
     }
 }
 
-uint32_t rot_shelf_image(rot_shelf_images *images, ush_layer_cpu_target *target, const rot_item *item) {
+rot_shelf_thumb *rot_shelf_find(rot_shelf_images *images, const rot_item *item) {
     for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
         rot_shelf_thumb *slot = &images->slots[i];
         if (!strcmp(slot->id, item->id)) {
             slot->used = ++images->generation;
-            rot_image img = slot->image;
-            uint32_t ref = (uint32_t)i + 1;
-            if (!slot->uploaded && img.rgba) {
-                slot->uploaded = umber_cpu_set_image(ush_layer_cpu_target_cpu(target), ref, (int)img.width,
-                                                     (int)img.height, img.rgba);
-                ush_layer_cpu_target_invalidate(target);
-            }
-            return slot->uploaded ? ref : 0;
+            return slot;
         }
     }
     if (images->ready < 0) {
@@ -108,7 +101,22 @@ uint32_t rot_shelf_image(rot_shelf_images *images, ush_layer_cpu_target *target,
             images->ready = -1;
         }
     }
-    return 0;
+    return NULL;
+}
+
+uint32_t rot_shelf_image(rot_shelf_images *images, ush_layer_cpu_target *target, const rot_item *item) {
+    rot_shelf_thumb *slot = rot_shelf_find(images, item);
+    if (!slot) {
+        return 0;
+    }
+    rot_image img = slot->image;
+    uint32_t ref = (uint32_t)(slot - images->slots) + 1;
+    if (!slot->uploaded && img.rgba) {
+        slot->uploaded =
+            umber_cpu_set_image(ush_layer_cpu_target_cpu(target), ref, (int)img.width, (int)img.height, img.rgba);
+        ush_layer_cpu_target_invalidate(target);
+    }
+    return slot->uploaded ? ref : 0;
 }
 
 uint32_t *rot_shelf_icon(const rot_shelf_images *images, const char *id, uint32_t scale, ush_layer_drag_icon *icon) {

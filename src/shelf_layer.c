@@ -66,6 +66,7 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
         .keyboard = USH_LAYER_KEYBOARD_NONE,
         .input_mode = USH_LAYER_INPUT_NONE,
     };
+    view->host = layer->host;
     view->output = *output;
     view->left = bounds.x;
     view->top = bounds.y;

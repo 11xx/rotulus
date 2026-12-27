@@ -29,7 +29,7 @@ rot_shelf_box rot_expand(rot_shelf_box b, int d) {
 }
 
 const rot_skin *rot_skin_find(const char *name) {
-    static const rot_skin *const skins[] = {&rot_spines, &rot_bits, &rot_roll};
+    static const rot_skin *const skins[] = {&rot_spines, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
     for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
         if (!strcmp(name, skins[i]->name)) {
             return skins[i];
@@ -79,6 +79,51 @@ void rot_draw_picture(rot_canvas *c, size_t i, rot_shelf_box b, int radius, bool
     }
 }
 
+void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, int px, uint32_t ink) {
+    float size = roundf((float)px * c->scale);
+    umber_extent e = umber_measure(c->core, text, (uint32_t)strlen(text), size, 600, 0, 0, NULL, 0);
+    bool fits = icon && e.width <= (float)(b.w - 34) * c->scale;
+    rot_label(c, rot_area(b.x + (fits ? 19 : 2), b.y, b.w - (fits ? 19 : 4), b.h), text, px, 600, 0, ink);
+    if (fits) {
+        rot_icon(c, icon, (int)(c->commands[c->count - 1].x / c->scale) - 12, b.y + b.h / 2, ink);
+    }
+}
+
+void rot_pane(rot_canvas *c, rot_shelf_box b, float radius, uint32_t material) {
+    assert(c->pane_count < sizeof c->panes / sizeof *c->panes);
+    float unit = c->scale / c->surface, r = radius * unit;
+    rot_put(c, b, UMBER_PUNCH, 0, radius);
+    c->panes[c->pane_count++] = (ush_glass_shape){
+        .x = (float)b.x * unit,
+        .y = (float)b.y * unit,
+        .width = (float)b.w * unit,
+        .height = (float)b.h * unit,
+        .radii = {r, r, r, r},
+        .material = material,
+    };
+}
+
+void rot_rim(rot_canvas *c, rot_shelf_box b, float radius, uint32_t lit, uint32_t far, float width) {
+    umber_command *k = rot_put(c, b, UMBER_BORDER, lit, radius);
+    k->colour2 = far;
+    k->p[0] = width * c->scale;
+    k->p[1] = 60;
+    k->p[2] = UMBER_BORDER_SPECULAR;
+    k->p[3] = .55f;
+}
+
+void rot_shadow(rot_canvas *c, rot_shelf_box b, float radius, int dy, int blur, uint32_t colour) {
+    b.y += dy;
+    rot_put(c, b, UMBER_SHADOW, colour, radius)->p[0] = (float)blur * c->scale;
+}
+
+umber_command *rot_gradient(rot_canvas *c, rot_shelf_box b, float radius, uint32_t from, uint32_t to) {
+    umber_command *k = rot_put(c, b, UMBER_GRADIENT, from, radius);
+    k->colour2 = to;
+    k->p[0] = 90;
+    return k;
+}
+
 void rot_arrow(rot_canvas *c, uint32_t colour) {
     rot_put(c, (rot_shelf_box){.x = 32, .y = 22, .w = 2, .h = 12}, UMBER_FILL, colour, 1);
     for (int i = 0; i < 5; i++) {
@@ -87,20 +132,30 @@ void rot_arrow(rot_canvas *c, uint32_t colour) {
     }
 }
 
-static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects) {
-    static_assert(ROT_SHELF_ROWS + 8 <= USH_LAYER_MAX_INPUT_RECTS, "shelf input");
-    rot_shelf_box areas[ROT_SHELF_ROWS + 8] = {l->pile[0], l->pile[1], l->pile[2], l->badge,
-                                               l->hint,    l->close,   l->bar,     l->terms};
-    if (input && l->leaving) {
-        areas[4].w = 0;
-    }
+size_t rot_shelf_boxes(const rot_shelf_layout *l, rot_shelf_box *out) {
+    rot_shelf_box areas[ROT_SHELF_BOXES] = {l->pile[0], l->pile[1], l->pile[2], l->badge,
+                                            l->hint,    l->close,   l->bar,     l->terms};
     size_t n = 0;
     memcpy(areas + 8, l->cards, l->rows * sizeof *l->cards);
     for (size_t i = 0; i < 8 + l->rows; i++) {
-        rot_shelf_box b = areas[i];
-        if (b.w) {
-            rects[n++] = (ush_layer_rect){.x = b.x, .y = b.y, .width = b.w, .height = b.h};
+        if (areas[i].w) {
+            out[n++] = areas[i];
         }
+    }
+    return n;
+}
+
+static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects) {
+    static_assert((int)ROT_SHELF_BOXES <= (int)USH_LAYER_MAX_INPUT_RECTS, "shelf input");
+    rot_shelf_box areas[ROT_SHELF_BOXES];
+    rot_shelf_layout drawn = *l;
+    if (input && l->leaving) {
+        drawn.hint.w = 0;
+    }
+    size_t n = rot_shelf_boxes(&drawn, areas);
+    for (size_t i = 0; i < n; i++) {
+        rot_shelf_box b = areas[i];
+        rects[i] = (ush_layer_rect){.x = b.x, .y = b.y, .width = b.w, .height = b.h};
     }
     return n;
 }
@@ -148,16 +203,55 @@ bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, con
     return false;
 }
 
-bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_images *images,
-                    rot_shelf_action hover) {
+static rot_canvas canvas(const rot_shelf_view *v) {
+    float scale = ush_layer_surface_scale(v->target.surface);
+    return (rot_canvas){.scale = scale,
+                        .surface = scale,
+                        .core = ush_layer_cpu_target_measure_core(v->target.cpu),
+                        .target = v->target.cpu,
+                        .cpu = ush_layer_cpu_target_cpu(v->target.cpu),
+                        .has_glass = ush_layer_has_glass(v->host)};
+}
+
+static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect *input, size_t count) {
     ush_layer_surface *surface = v->target.surface;
-    rot_canvas c = {.scale = ush_layer_surface_scale(surface),
-                    .core = ush_layer_cpu_target_measure_core(v->target.cpu),
-                    .target = v->target.cpu,
-                    .l = l,
-                    .m = m,
-                    .images = images,
-                    .hover = hover};
+    if (c->material.transmission > 0 && !umber_cpu_has_backdrop(c->cpu)) {
+        umber_cpu_set_backdrop(c->cpu, &(umber_cpu_backdrop){0});
+    }
+    ush_glass glass = {.materials = c->glass, .material_count = 2, .shapes = c->panes, .shape_count = c->pane_count};
+    ush_status shown = ush_layer_surface_set_glass(surface, c->pane_count ? &glass : NULL);
+    umber_frame frame = {.commands = c->commands,
+                         .count = c->count,
+                         .clips = c->clip,
+                         .clip_count = 1,
+                         .materials = &c->material,
+                         .material_count = 1,
+                         .placements = &c->lens,
+                         .placement_count = 1};
+    if (shown != USH_OK ||
+        ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, input, (uint32_t)count) != USH_OK ||
+        ush_layer_cpu_target_draw(c->target, &frame) != USH_OK) {
+        return false;
+    }
+    v->has_glass = c->has_glass;
+    v->drawn = true;
+    v->confirmed = false;
+    ush_layer_surface_clear_dirty(surface);
+    return true;
+}
+
+bool rot_shelf_stale(const rot_shelf_view *v) {
+    return !v->drawn || ush_layer_surface_is_dirty(v->target.surface) || v->has_glass != ush_layer_has_glass(v->host);
+}
+
+bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_images *images,
+                    rot_shelf_action hover, const rot_shelf_ground *ground) {
+    rot_canvas c = canvas(v);
+    c.l = l;
+    c.m = m;
+    c.images = images;
+    c.hover = hover;
+    c.ground = ground;
     snprintf(c.number, sizeof c.number, "%zu", m->count);
     snprintf(c.title, sizeof c.title, "%s shot%s", c.number, m->count == 1 ? "" : "s");
     snprintf(c.hint, sizeof c.hint, m->count == 1 ? "Drag to take this picture" : "Drag the pile to take all %s",
@@ -168,15 +262,7 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     }
     ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
     size_t len = boxes(l, true, rects);
-    umber_frame frame = {.commands = c.commands, .count = c.count, .clips = c.clip, .clip_count = 1};
-    if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, rects, (uint32_t)len) != USH_OK ||
-        ush_layer_cpu_target_draw(c.target, &frame) != USH_OK) {
-        return false;
-    }
-    v->drawn = true;
-    v->confirmed = false;
-    ush_layer_surface_clear_dirty(surface);
-    return true;
+    return commit(v, &c, rects, len);
 }
 
 rot_shelf_box rot_button_box(const rot_skin *skin) {
@@ -184,25 +270,17 @@ rot_shelf_box rot_button_box(const rot_skin *skin) {
     return rot_area(10, 29 - h / 2, 92, h);
 }
 
-bool rot_shelf_button_draw(rot_shelf_view *v, uint32_t colour) {
-    ush_layer_surface *surface = v->target.surface;
-    if (v->drawn && !ush_layer_surface_is_dirty(surface)) {
+bool rot_shelf_button_draw(rot_shelf_view *v, uint32_t colour, const rot_shelf_ground *ground) {
+    if (!rot_shelf_stale(v)) {
         return true;
     }
-    rot_canvas c = {.scale = ush_layer_surface_scale(surface),
-                    .core = ush_layer_cpu_target_measure_core(v->target.cpu),
-                    .target = v->target.cpu};
+    static const rot_shelf_layout alone = {.width = 112, .height = 58, .top = true};
+    rot_canvas c = canvas(v);
+    c.l = &alone;
     c.colour = colour;
+    c.ground = ground;
     rot_shelf_box b = rot_button_box(v->skin);
     v->skin->button(&c, b);
     ush_layer_rect rect = {.x = b.x, .y = b.y, .width = b.w, .height = b.h};
-    umber_frame frame = {.commands = c.commands, .count = c.count};
-    if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, &rect, 1) != USH_OK ||
-        ush_layer_cpu_target_draw(c.target, &frame) != USH_OK) {
-        return false;
-    }
-    v->drawn = true;
-    v->confirmed = false;
-    ush_layer_surface_clear_dirty(surface);
-    return true;
+    return commit(v, &c, &rect, 1);
 }

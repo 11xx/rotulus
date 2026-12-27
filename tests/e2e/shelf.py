@@ -20,12 +20,15 @@ SKIN = sys.argv[1] if len(sys.argv) > 1 else "spines"
 SPINES = SKIN == "spines"
 ROLL = SKIN == "roll"
 BITS = SKIN == "one-bit"
+LIQUID = SKIN == "liquid-glass"
+WATER = SKIN == "water"
+GLASS = os.environ.get("GLASS") == "1"
 PW, PH = (2560, 1440) if SCALE == 2 else (1280, 720)
 W, H = int(PW / SCALE), int(PH / SCALE)
 HANDLE = 32 if ROLL else 80
 ROW = 121 if ROLL else 220 if BITS else 200
 GAP = 118
-CLOSE = (248, 29) if ROLL else (161, 137) if BITS else (204, 109)
+CLOSE = (248, 29) if ROLL else (161, 137) if BITS else (187, 123) if LIQUID else (212, 129) if WATER else (204, 109)
 CORNER = f"{W-320},{H-320} 320x320"
 ELSEWHERE = "40,40 320x320"
 SHOTS = Path(f"shots-{SCALE}")
@@ -58,6 +61,12 @@ def badge(width=W, height=H):
     if BITS:
         data = pixels_in(f"{width-165},{height-146} 128x16")
         return data[::3].count(0) > 24
+    if LIQUID:
+        data = pixels_in(f"{width-40},{height-132} 24x24")
+        return sum(b > 230 and r < 60 for r, b in zip(data[::3], data[2::3])) > 150
+    if WATER:
+        data = pixels_in(f"{width-78},{height-74} 28x28")
+        return sum(min(p) > 250 for p in zip(data[::3], data[1::3], data[2::3])) > 8
     data = pixels_in(f"{width-58},{height-57} 30x32")
     return data.count(bytes((20, 22, 26))) > 150
 
@@ -325,7 +334,7 @@ def check_text(p):
     time.sleep(0.3)
     shot("download-disabled")
     assert "Enable text" not in Path("labels").read_text().splitlines()
-    click(p, W - 584, H - ROW)
+    click(p, W - (620 if LIQUID else 584), H - ROW)
     assert b"capturing" not in subprocess.run(["./rotulus", "status"], capture_output=True).stdout
     assert not (home / "book").exists() and "enable" not in calls.read_text()
     clear()
@@ -448,6 +457,8 @@ def check_pixels(p, client):
         beside += [f"{W-216},{H-75} 26x32", f"{W-100},{H-18} 64x8"]
     elif ROLL:
         beside += [f"{W-252},{H-46} 28x24", f"{W-100},{H-14} 64x8"]
+    elif LIQUID or WATER:
+        beside += [f"{W-240},{H-80} 28x40", f"{W-150},{H-3} 90x3", f"{W-7},{H-90} 7x60"]
     elif SPINES:
         beside += [f"{W-250},{H-75} 25x32", f"{W-225},{H-75} 12x32"]
     clean = []
@@ -644,7 +655,7 @@ def check_large(p):
 
 
 def check_caption(p):
-    region = f"{W-326},{H-(50 if SPINES else 76 if ROLL else 60)} 80x20"
+    region = f"{W-326},{H-(50 if SPINES else 76 if ROLL else 80 if LIQUID or WATER else 60)} 80x20"
 
     def capture():
         return Path(rot("shot", "--geometry", region, "--format", "png")).read_bytes()
@@ -671,6 +682,35 @@ def check_caption(p):
     assert pixels_in(region) != shown and capture() == clean
     check_idle()
     print("drag hint left, captures during and after were exact")
+
+
+def check_glass(p):
+    """The plugin leaves and returns under an open pile, which must repaint both ways."""
+    move(p, 50, 50)
+    for x in (40, 180):
+        snip(f"{x},40 284x180")
+    until(badge, "pile for glass")
+    move(p, W - 100, H - 80)
+    move(p, W - 112, H - ROW)
+    time.sleep(0.6)
+    region = f"{W-504},{H-ROW-26} 306x52"
+
+    def settled():
+        before = pixels_in(region)
+        time.sleep(0.3)
+        return before if pixels_in(region) == before else None
+
+    glass = until(settled, "glass did not settle")
+    shot("glass")
+    library = os.path.abspath("umber-glass-hyprland.so")
+    ctl("plugin", "unload", library)
+    painted = until(settled, "painted look did not settle")
+    shot("painted")
+    assert painted != glass
+    ctl("plugin", "load", library)
+    until(lambda: settled() == glass, "glass did not return")
+    clear()
+    print("glass left and returned under an open pile")
 
 
 def corners(p):
@@ -753,6 +793,9 @@ def main():
         client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         assert client.stdout.readline().startswith(b"READY 2560 1440 ")
         time.sleep(.6)
+    # Loading a plugin reloads the configuration, which would undo the larger output of scale 2.
+    if GLASS and SCALE != 2:
+        check_glass(p)
     if len(sys.argv) > 2 and sys.argv[2] == "pixels":
         check_pixels(p, client)
         check_failure()

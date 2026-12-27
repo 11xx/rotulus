@@ -105,7 +105,7 @@ static void stroke(rot_canvas *c, int x, int y, int w, int h, int angle, uint32_
     rot_put(c, box, UMBER_FILL, ink, 1);
 }
 
-static void icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
+void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
     if (action == ROT_SHELF_COPY) {
         rot_put(c, rot_area(x - 3, y - 3, 10, 10), UMBER_BORDER, ink, 1)->p[0] = 2 * c->scale;
         stroke(c, x - 2, y - 6, 10, 2, 0, ink);
@@ -142,12 +142,12 @@ static void stripes(rot_canvas *c, uint32_t colour) {
         rot_put(c, b, UMBER_FILL, paint(shade), 0);
         b.y += c->m->pressed == a.action ? 2 : 0;
         if (i == l->wide) {
-            icon(c, a.action, b.x + 19, b.y + 21, ink);
+            rot_icon(c, a.action, b.x + 19, b.y + 21, ink);
             rot_label(c, rot_area(b.x + 8, b.y + b.h - 40, b.w - 16, 32), a.label, 21, 600, 0, ink);
             umber_command *word = &c->commands[c->count - 1];
             word->x = fminf(word->x, roundf((float)(b.x + 14) * c->scale));
         } else {
-            icon(c, a.action, b.x + b.w / 2, b.y + b.h - 24, ink);
+            rot_icon(c, a.action, b.x + b.w / 2, b.y + b.h - 24, ink);
         }
     }
 }
@@ -192,7 +192,7 @@ static void draw(rot_canvas *c) {
         rot_draw_picture(c, index, b, 0, false);
     }
     rot_put(c, l->close, UMBER_FILL, paint(ROT_COAL), 0);
-    icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, UINT32_MAX);
+    rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, UINT32_MAX);
     if (l->terms.w) {
         rot_put(c, l->terms, UMBER_FILL, paint(ROT_COAL), 0);
         rot_label(c, l->terms, c->m->terms, 16, 600, 0, UINT32_MAX);
@@ -216,7 +216,7 @@ static void button(rot_canvas *c, rot_shelf_box b) {
     uint32_t ink = paint(rot_stripe_ink(c->colour));
     rot_put(c, b, UMBER_FILL, paint(c->colour), 0);
     rot_label(c, rot_area(b.x + 6, b.y, 58, b.h), "Scroll", 21, 600, 0, ink);
-    icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
+    rot_icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
 }
 
 const rot_skin rot_spines = {

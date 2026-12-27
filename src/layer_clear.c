@@ -87,7 +87,8 @@ bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *present
     clear_batch batch = {0};
     for (size_t i = 0; i < count; i++) {
         ush_layer_surface *surface = targets[i].surface;
-        if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_NONE, NULL, 0) != USH_OK ||
+        if (ush_layer_surface_set_glass(surface, NULL) != USH_OK ||
+            ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_NONE, NULL, 0) != USH_OK ||
             ush_layer_surface_set_keyboard_interactivity(surface, USH_LAYER_KEYBOARD_NONE) != USH_OK) {
             goto done;
         }

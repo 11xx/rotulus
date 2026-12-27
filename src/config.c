@@ -341,7 +341,8 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             return true;
         }
         if (!strcmp(key, "skin")) {
-            if (strcmp(val, "spines") && strcmp(val, "one-bit") && strcmp(val, "roll")) {
+            if (strcmp(val, "spines") && strcmp(val, "one-bit") && strcmp(val, "roll") && strcmp(val, "liquid-glass") &&
+                strcmp(val, "water")) {
                 set_err(err_buf, err_cap, "invalid shelf.skin", val);
                 return false;
             }

@@ -15,7 +15,8 @@ typedef struct rot_shelf_view {
     rot_layer_target target;
     ush_layer_output_info output;
     int left, top;
-    bool drawn, confirmed;
+    ush_layer *host;
+    bool drawn, confirmed, has_glass;
 } rot_shelf_view;
 
 bool rot_shelf_layer_open(rot_shelf_layer *layer);

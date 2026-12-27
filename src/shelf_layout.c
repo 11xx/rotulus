@@ -103,6 +103,7 @@ static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
         if (!c.label) {
             continue;
         }
+        c.box.w = skin->widths[i] ? skin->widths[i] : c.box.w;
         const rot_shelf_result *r = m->result;
         if (r && r->label && r->action == c.action && !strcmp(r->id, item->id)) {
             c.label = r->label;

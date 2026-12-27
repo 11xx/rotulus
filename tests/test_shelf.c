@@ -392,6 +392,7 @@ static void labels(const rot_skin *skin, rot_item *items) {
     umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
     assert(core);
     rot_shelf_images images = {0};
+    rot_shelf_ground ground = {0};
     rot_shelf_result result = {0};
     rot_shelf_model m = {.skin = skin,
                          .items = items,
@@ -414,6 +415,7 @@ static void labels(const rot_skin *skin, rot_item *items) {
                                 .l = &l,
                                 .m = &m,
                                 .images = &images,
+                                .ground = &ground,
                                 .hover = actions[j],
                                 .number = "100",
                                 .title = "100 shots",
@@ -443,6 +445,161 @@ static void labels(const rot_skin *skin, rot_item *items) {
         }
     }
     umber_close(core);
+}
+
+static void within(const rot_shelf_layout *l, const rot_canvas *c, umber_cpu *cpu) {
+    int w = (int)((float)l->width * c->scale), h = (int)((float)l->height * c->scale);
+    uint8_t *pixels = calloc((size_t)w * (size_t)h, 4);
+    assert(pixels);
+    umber_frame frame = {.commands = c->commands,
+                         .count = c->count,
+                         .clips = c->clip,
+                         .clip_count = 1,
+                         .materials = &c->material,
+                         .material_count = 1,
+                         .placements = &c->lens,
+                         .placement_count = 1};
+    assert(umber_cpu_draw(cpu, &frame, pixels, w, h));
+    rot_shelf_box boxes[ROT_SHELF_BOXES];
+    size_t n = rot_shelf_boxes(l, boxes);
+    for (size_t i = 0; i < n; i++) {
+        rot_shelf_box b = rot_expand(boxes[i], l->skin->margin);
+        int left = (int)(fmaxf(0, (float)b.x) * c->scale), right = (int)((float)(b.x + b.w) * c->scale);
+        for (int y = 0; y < h; y++) {
+            if ((float)y >= (float)b.y * c->scale && (float)y < (float)(b.y + b.h) * c->scale && left < w) {
+                memset(pixels + 4 * (y * w + left), 0, 4 * (size_t)((right < w ? right : w) - left));
+            }
+        }
+    }
+    for (int i = 0; i < w * h; i++) {
+        assert(!pixels[4 * i + 3]);
+    }
+    free(pixels);
+    for (uint32_t i = 0; i < c->pane_count; i++) {
+        ush_glass_shape p = c->panes[i];
+        bool inside = false;
+        for (size_t j = 0; j < n; j++) {
+            rot_shelf_box b = boxes[j];
+            inside |= p.x >= (float)b.x && p.y >= (float)b.y && p.x + p.width <= (float)(b.x + b.w) &&
+                      p.y + p.height <= (float)(b.y + b.h);
+        }
+        assert(inside && p.material < 2 && p.width >= 2 * p.radii[0] && p.height >= 2 * p.radii[0]);
+    }
+}
+
+/* Everything a frame shows, glass included, lies within the margin a capture clears. */
+static void reach(const rot_skin *skin, rot_item *items) {
+    char why[128];
+    umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
+    umber_cpu *cpu = umber_cpu_open(skin->faces, skin->fonts, why, sizeof why);
+    assert(core && cpu && umber_cpu_set_backdrop(cpu, &(umber_cpu_backdrop){0}));
+    bool glass = skin == &rot_liquid || skin == &rot_water;
+    rot_shelf_model m = {.skin = skin, .items = items, .count = 100, .text = "Copy text"};
+    rot_shelf_images images = {0};
+    rot_shelf_ground ground = {0};
+    for (size_t i = 0; i < ROT_SHELF_ROWS + 4; i++) {
+        snprintf(items[i].id, sizeof items[i].id, "%zu", i);
+        memcpy(images.slots[i].id, items[i].id, sizeof items[i].id);
+        assert(rot_image_alloc(60, 40, &images.slots[i].image) == ROT_OK);
+        memset(images.slots[i].image.rgba, 200, images.slots[i].image.stride * 40);
+    }
+    for (int i = 0; i < 16; i++) {
+        m.expanded = i > 1;
+        m.selected = (size_t)i % 3;
+        m.terms = i & 1 ? "39 MB, MIT" : NULL;
+        m.departure = i == 2 || !glass ? 0 : (float)(i - 2) / 14;
+        memset(ground.cells, i % 3 * 50, sizeof ground.cells);
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1280, 720, i % 4 > 2 ? "top-left" : "bottom-right");
+        rot_canvas c = {.scale = (float[]){2, 1.25f, 1, 1.5f}[i / 4],
+                        .core = core,
+                        .cpu = cpu,
+                        .l = &l,
+                        .m = &m,
+                        .images = &images,
+                        .ground = &ground,
+                        .hover = ROT_SHELF_SAVE,
+                        .has_glass = i & 1,
+                        .number = "100",
+                        .title = "100 shots",
+                        .hint = "Drag the pile to take all 100"};
+        c.surface = c.scale;
+        if (glass) {
+            skin->draw(&c);
+            if (l.hint.w) {
+                skin->caption(&c, m.departure);
+            }
+            assert(!c.pane_count == (!c.has_glass || !l.rows));
+            within(&l, &c, cpu);
+        }
+    }
+    for (size_t i = 0; i < ROT_SHELF_ROWS + 4; i++) {
+        rot_image_free(&images.slots[i].image);
+        items[i].id[0] = 0;
+    }
+    umber_cpu_close(cpu);
+    umber_close(core);
+}
+
+static void ground(void) {
+    static uint32_t pixels[100][100];
+    const char *corners[] = {"bottom-right", "top-left"};
+    rot_item items[2] = {{.record = json_pack("{s:s}", "kind", "snip")}};
+    items[1].record = items[0].record;
+    rot_shelf_model m = {.skin = &rot_water, .items = items, .count = 2, .expanded = true};
+    for (size_t i = 0; i < 2; i++) {
+        rot_shelf_ground *g = calloc(1, sizeof *g);
+        assert(g);
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1280, 720, corners[i]);
+        rot_shelf_box over = rot_area(l.bar.x + 100, l.bar.y, 100, 48);
+        assert(rot_ground_under(g, &l, over) == ROT_GROUND_MIXED);
+        g->area = rot_area(l.bar.x, l.bar.y - 20, 400, 100);
+        g->top = l.top;
+        g->height = l.height;
+        for (int part = 0; part < 4; part++) {
+            for (int p = 0; p < 10000; p++) {
+                bool pale = part == 0 || (part == 2 && p % 100 < 37) || (part == 3 && p % 100 == 37 && p < 3600);
+                pixels[p / 100][p % 100] = pale ? 0xfffbfaf6U : 0xff15171cU;
+            }
+            rot_ground_read(g, pixels[0], 100, 100);
+            rot_ground_tone expected = part == 0 ? ROT_GROUND_LIGHT : part == 2 ? ROT_GROUND_MIXED : ROT_GROUND_DARK;
+            assert(rot_ground_under(g, &l, over) == expected);
+        }
+        /* A taller pile keeps what is known, because rows count from the screen edge. */
+        rot_shelf_layout taller = l;
+        taller.height += 200;
+        over.y += l.top ? 0 : 200;
+        assert(rot_ground_under(g, &taller, over) == ROT_GROUND_DARK);
+        over.y -= l.top ? 0 : 200;
+        /* What the pile covers keeps its last clean reading. */
+        for (size_t p = 0; p < sizeof g->cells; p++) {
+            g->cells[p] |= 128;
+        }
+        memset(pixels, 255, sizeof pixels);
+        rot_ground_read(g, pixels[0], 100, 100);
+        assert(rot_ground_under(g, &l, over) == ROT_GROUND_DARK);
+        /* A page that changed around the pile takes the old readings beneath it along. */
+        for (int p = 0; p < 10000; p++) {
+            size_t at = (size_t)(p % (int)(sizeof g->cells / 2));
+            g->cells[2 * at] &= 127;
+        }
+        rot_ground_read(g, pixels[0], 100, 100);
+        assert(rot_ground_under(g, &l, over) == ROT_GROUND_LIGHT);
+        for (size_t p = 0; p < sizeof g->cells; p++) {
+            assert(!(g->cells[p] & 128) || g->cells[p] == 128);
+        }
+        rot_ground_reset(g);
+        assert(rot_ground_under(g, &l, over) == ROT_GROUND_MIXED);
+        /* The caption and the close box wait for a running sample and nothing else does. */
+        m.sampling = true;
+        rot_shelf_layout waiting;
+        rot_shelf_arrange(&waiting, &m, 1280, 720, corners[i]);
+        assert(!waiting.hint.w && !waiting.close.w && waiting.rows == l.rows && waiting.bar.w == l.bar.w);
+        m.sampling = false;
+        free(g);
+    }
+    json_decref(items[0].record);
 }
 
 static void zones(void) {
@@ -595,14 +752,15 @@ static void skins(void) {
         items[i].record = json_pack("{s:i,s:i,s:s,s:b}", "width", i % 2 ? 320 : 640, "height", i % 2 ? 1800 : 360,
                                     "kind", i % 3 ? "scroll" : "snip", "scrollable", i % 4 != 1);
     }
-    const rot_skin *skins[] = {&rot_spines, &rot_bits, &rot_roll};
-    for (size_t i = 0; i < 3; i++) {
+    const rot_skin *skins[] = {&rot_spines, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
+    for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
         assert(rot_skin_find(skins[i]->name) == skins[i]);
         bounds(skins[i], items);
         clearing(skins[i], items);
         if (skins[i]->fonts) {
             labels(skins[i], items);
         }
+        reach(skins[i], items);
     }
     assert(!rot_skin_find("missing"));
     for (size_t i = 0; i < 102; i++) {
@@ -614,6 +772,7 @@ static void skins(void) {
 int main(void) {
     hint_clock();
     skins();
+    ground();
     zones();
     extraction();
     palette();

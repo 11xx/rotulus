@@ -38,6 +38,7 @@ typedef struct shelf {
     rot_shelf_result result;
     rot_shelf_hint hint;
     rot_shelf_motion motion;
+    rot_shelf_ground ground;
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
@@ -160,10 +161,11 @@ static bool arrange(shelf *s) {
             rot_shelf_clear(&s->layer, &v, 1, &s->bus);
         }
         s->model.expanded &= same_output(&v->output, &output);
+        rot_ground_reset(&s->ground);
         rot_shelf_view_close(v);
         for (size_t i = 0; i < sizeof s->images.slots / sizeof *s->images.slots; i++) {
             s->images.slots[i].uploaded = false;
-            memset(s->images.slots[i].mono_height, 0, sizeof s->images.slots[i].mono_height);
+            memset(s->images.slots[i].prepared, 0, sizeof s->images.slots[i].prepared);
         }
         s->dirty = true;
     }
@@ -171,6 +173,10 @@ static bool arrange(shelf *s) {
         return true;
     }
     const char *corner = s->cfg.shelf_corner;
+    if (!s->model.expanded || !s->layer.skin->samples) {
+        rot_ground_reset(&s->ground);
+    }
+    s->model.sampling = s->layer.skin->samples && !s->ground.answered;
     s->model.colour_rgba = s->cfg.shelf_colour_rgba;
     s->model.motion = &s->motion;
     s->model.now = rot_shelf_now();
@@ -343,6 +349,17 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
 
 static bool button_ready(shelf *s) {
     rot_shelf_button *b = &s->button;
+    rot_shelf_view *v = &b->view;
+    if (s->layer.skin->samples && !v->drawn && !b->ground.opened) {
+        rot_shelf_box box = rot_button_box(v->skin);
+        ush_layer_rect screen = {.x = v->left + box.x, .y = v->top + box.y, .width = box.w, .height = box.h};
+        b->ground.opened = true;
+        rot_ground_sample(&b->ground, v->host, v->output.name, screen, box,
+                          &(rot_shelf_layout){.top = true, .height = 58});
+    }
+    if (rot_ground_pending(&b->ground)) {
+        return false;
+    }
     if (b->colour || s->layer.skin != &rot_spines) {
         return true;
     }
@@ -375,11 +392,19 @@ static bool render(shelf *s) {
         return false;
     }
     covered |= rot_shelf_overlap(&s->bus, v, &s->layout);
-    if (!covered && (!v->drawn || s->dirty || ush_layer_surface_is_dirty(v->target.surface))) {
+    if (!covered && (s->dirty || rot_shelf_stale(v))) {
+        if (s->layout.rows && s->layer.skin->samples) {
+            rot_ground_follow(&s->ground, v->host, v->output.name, v->left, v->top, &s->layout, s->model.count);
+            s->dirty = true;
+            if (s->model.sampling && s->ground.answered && !arrange(s)) {
+                return false;
+            }
+        }
         s->dirty = false;
-        if (!rot_shelf_draw(v, &s->layout, &s->model, &s->images, s->hover)) {
+        if (!rot_shelf_draw(v, &s->layout, &s->model, &s->images, s->hover, &s->ground)) {
             return false;
         }
+        rot_ground_cover(&s->ground, &s->layout);
     }
     bool button = rot_shelf_button_show(&s->button, &s->layer, &v->output, &s->bus);
     if (button && !covered && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
@@ -399,7 +424,7 @@ static bool render(shelf *s) {
         clear[n++] = &s->button.view;
     }
     bool ok = rot_shelf_clear(&s->layer, clear, n, &s->bus);
-    if (button && !rot_shelf_button_draw(&s->button.view, s->button.colour >> 8)) {
+    if (button && !rot_shelf_button_draw(&s->button.view, s->button.colour >> 8, &s->button.ground)) {
         return false;
     }
     rot_shelf_reply(&s->bus, ok);
@@ -421,6 +446,12 @@ static int timeout_ms(const shelf *s) {
     }
     if (s->hint.next) {
         ms = deadline(ms, s->hint.next - rot_shelf_now());
+    }
+    if (s->ground.capture) {
+        ms = deadline(ms, ush_layer_capture_timeout_ms(s->ground.capture, 0));
+    }
+    if (s->button.ground.capture) {
+        ms = deadline(ms, ush_layer_capture_timeout_ms(s->button.ground.capture, 0));
     }
     if (s->button.expires) {
         ms = deadline(ms, s->button.expires - rot_shelf_now());
@@ -512,6 +543,8 @@ static int loop(shelf *s) {
             s->motion.next = 0;
             s->dirty = true;
         }
+        s->dirty |= rot_ground_finish(&s->ground);
+        rot_ground_finish(&s->button.ground);
         if (s->result.expires && rot_shelf_now() >= s->result.expires) {
             s->result = (rot_shelf_result){0};
             s->dirty = true;
@@ -589,6 +622,8 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
         s.pile.target.captured = true;
         rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.pile.target, 1);
     }
+    rot_ground_reset(&s.ground);
+    rot_ground_reset(&s.button.ground);
     rot_shelf_text_close(&s.text);
     rot_shelf_disconnect(&s.bus);
     rot_shelf_release(s.child_fd);

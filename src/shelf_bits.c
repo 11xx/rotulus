@@ -26,7 +26,7 @@ bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_comman
     img->y = roundf(img->y);
     img->w = roundf(img->w);
     img->h = roundf(img->h);
-    if (slot->mono_height[pile] == (int)img->h) {
+    if (slot->prepared[pile] == (int)img->h) {
         return true;
     }
     int w = (int)img->w, h = (int)img->h;
@@ -51,7 +51,7 @@ bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_comman
     bool ok = umber_cpu_set_image(ush_layer_cpu_target_cpu(c->target), img->ref, w, h, pixels);
     free(pixels);
     if (ok) {
-        slot->mono_height[pile] = h;
+        slot->prepared[pile] = h;
     }
     return ok;
 }
