@@ -1,0 +1,27 @@
+#ifndef ROT_SHELF_LAYER_H
+#define ROT_SHELF_LAYER_H
+
+#include "layer_clear.h"
+#include "shelf_socket.h"
+
+typedef struct rot_shelf_layer {
+    ush_layer *host;
+    struct wp_presentation *presentation;
+} rot_shelf_layer;
+
+typedef struct rot_shelf_view {
+    rot_layer_target target;
+    ush_layer_output_info output;
+    int left, top;
+    bool drawn, confirmed;
+} rot_shelf_view;
+
+bool rot_shelf_layer_open(rot_shelf_layer *layer);
+void rot_shelf_layer_close(rot_shelf_layer *layer);
+bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
+                         ush_layer_rect bounds, const char *name);
+void rot_shelf_view_close(rot_shelf_view *view);
+/* Commit transparent buffers before acknowledging a capture. Hidden views stay mapped. */
+bool rot_shelf_clear(rot_shelf_layer *layer, rot_shelf_view **views, size_t count, const rot_shelf_bus *bus);
+
+#endif

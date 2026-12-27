@@ -12,6 +12,7 @@
 #include "cli_text.h"
 #include "clipboard.h"
 #include "selector.h"
+#include "shelf_socket.h"
 #include "wayland_capture_internal.h"
 
 static bool output_bounds(const rot_wl_capture *wl, const char *monitor, rot_rect *rect) {
@@ -144,11 +145,14 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
     }
     rot_screen_stream_config scfg = {0};
     rot_selector *selector = NULL;
+    int shelf = opts->geometry || opts->monitor || opts->screen ? -1 : rot_shelf_select();
     int rc = select_region(opts, cfg, wl, &scfg.region, &selector);
     if (rc != 0) {
+        rot_shelf_release(shelf);
         rot_wl_close(wl);
         return rc;
     }
+    shelf = rot_shelf_frame(shelf, scfg.region, false);
     struct timespec start = {0};
     clock_gettime(CLOCK_MONOTONIC, &start);
     rot_screen_stream *stream = NULL;
@@ -163,6 +167,7 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
     } else if (st == ROT_OK && !opts->geometry && !opts->monitor && !opts->screen) {
         st = clean_selection(stream, &frame, &candidate, start);
     }
+    rot_shelf_release(shelf);
     if (st == ROT_OK && !rot_sig_cancel_requested()) {
         rot_origin origin = {0};
         rot_store store = {0};

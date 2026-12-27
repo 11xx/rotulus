@@ -23,6 +23,7 @@
 #include "overlay.h"
 #include "screen_stream.h"
 #include "selector.h"
+#include "shelf_socket.h"
 #include "wayland_capture.h"
 
 enum {
@@ -314,6 +315,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_sig_install();
     int rc = 2;
     rot_selector *selector = NULL;
+    int shelf = -1;
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
@@ -323,6 +325,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             goto done;
         }
     } else {
+        shelf = rot_shelf_select();
         int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
         if (selection != 0) {
             rc = selection;
@@ -335,6 +338,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
         goto done;
     }
+    shelf = rot_shelf_frame(shelf, rect, false);
     rot_screen_stream_config scfg = {.region = rect, .max_fps = 0.0};
     rot_screen_stream *stream = NULL;
     rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
@@ -351,6 +355,8 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
 
     rot_frame frame = {0};
     st = rot_screen_stream_next(stream, ROT_INITIAL_GRAB_TIMEOUT_MS, &frame);
+    rot_shelf_release(shelf);
+    shelf = -1;
     rot_selector_close(selector);
     selector = NULL;
     if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
@@ -371,6 +377,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
 done:
+    rot_shelf_release(shelf);
     rot_selector_close(selector);
     rot_sig_close();
     return rc;
@@ -744,6 +751,7 @@ static int claim_foreground_session(const rot_cli_opts *opts, rot_session_handle
 
 int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, rot_session_handle *preclaimed) {
     rot_selector *selector = NULL;
+    int shelf = -1;
     char geom_buf[128] = "";
     rot_rect rect = {0};
     if (opts->geometry != NULL) {
@@ -777,6 +785,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
             rc = 130;
             goto cleanup;
         }
+        shelf = rot_shelf_select();
         int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
         if (selection != 0) {
             rc = selection;
@@ -798,6 +807,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     rot_overlay *ov = NULL;
     uint32_t init_h = 0U;
     scroll_loop_state loop_st = {.locked = true};
+    shelf = rot_shelf_frame(shelf, rect, true);
     rot_status st = open_scroll_pipeline(opts, cfg, rect, &wl, &stream, &page, &ov, &init_h, &loop_st.origin);
     if (st != ROT_OK) {
         rc = (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) ? 130 : 2;
@@ -836,6 +846,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     rot_page_close(page);
 
 cleanup:
+    rot_shelf_release(shelf);
     rot_selector_close(selector);
     if (ready_armed && opts->ready_file != NULL) {
         (void)unlink(opts->ready_file);

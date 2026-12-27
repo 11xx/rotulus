@@ -105,9 +105,9 @@ CLI_UNIT_SRCS = providers/provider_client.c providers/wire.c \
 	src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
 	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
 SELECT_PROTO = build/proto/presentation-time.o build/proto/cursor-shape-v1.o build/proto/tablet-v2.o
-CLI_SRCS = $(CLI_UNIT_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
+CLI_SRCS = $(CLI_UNIT_SRCS) src/shelf_socket.c src/shelf_layer.c src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
+CLI_HDRS = src/shelf_socket.h src/shelf_layer.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -432,3 +432,15 @@ accuracy:
 provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
+
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c
+build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h Makefile | build/lib
+	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) -o $@
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) -o $@.asan
+
+.PHONY: shelf-test
+shelf-test: build/test_shelf
+	./build/test_shelf
+	./build/test_shelf.asan
+
+check: shelf-test
