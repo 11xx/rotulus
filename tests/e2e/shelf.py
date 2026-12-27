@@ -37,9 +37,12 @@ def pid():
     return int(match[1]) if match else None
 
 
-def badge():
-    pixels = subprocess.check_output(["grim", "-g", f"{W-38},{H-144} 12x12", "-t", "ppm", "-"])
-    data = pixels.split(b"\n", 3)[3]
+def pixels_in(region):
+    return subprocess.check_output(["grim", "-g", region, "-t", "ppm", "-"]).split(b"\n", 3)[3]
+
+
+def badge(width=W, height=H):
+    data = pixels_in(f"{width-38},{height-144} 12x12")
     return sum(r < 40 and 100 < g < 170 and b > 220 for r, g, b in zip(data[::3], data[1::3], data[2::3])) > 15
 
 
@@ -421,6 +424,43 @@ def check_idle():
     assert before == after and switches() == first
 
 
+def check_selection(p):
+    width, height = p.desktop
+    move(p, 50, 50)
+    for x in (40, 180, 320):
+        snip(f"{x},40 284x180")
+    until(lambda: badge(width, height), "pile for selection")
+    move(p, width - 100, height - 80)
+    time.sleep(0.4)
+
+    # Fractional scaling blends a thin blue edge with the paper behind it.
+    def blue_pixels(data):
+        return sum(b > 200 and b - r > 130 for r, b in zip(data[::3], data[2::3]))
+
+    # Include the turned corners and the pixels immediately outside the card.
+    newest = f"{width-200},{height-278} 176x112"
+    middle = f"{width-200},{height-392} 176x112"
+    move(p, width - 112, height - 222)
+    assert blue_pixels(pixels_in(newest)) > 100
+
+    def settled():
+        frame = pixels_in(middle)
+        time.sleep(0.1)
+        return frame if pixels_in(middle) == frame else None
+
+    fresh = until(settled, "card did not settle after expansion")
+    assert not blue_pixels(fresh)
+    move(p, width - 112, height - 336)
+    assert blue_pixels(pixels_in(middle)) > 100
+    remaining = blue_pixels(pixels_in(newest))
+    assert not remaining, f"{remaining} selection-blue pixels on the unselected newest card"
+    move(p, width - 112, height - 222)
+    assert blue_pixels(pixels_in(newest)) > 100
+    assert pixels_in(middle) == fresh, "selection left pixels around the unselected middle card"
+    clear()
+    print(f"scale {SCALE} unselected card matches fresh drawing")
+
+
 def check_large(p):
     from snip import wait_for_selector
 
@@ -431,6 +471,10 @@ def check_large(p):
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert client.stdout.readline().startswith(b"READY 2560 1440 ")
     time.sleep(0.8)
+    check_selection(p)
+    if SCALE == 2:
+        client.communicate(b"QUIT\n", timeout=3)
+        return
     timings = []
     for i in range(5):
         clear()
@@ -500,6 +544,7 @@ def main():
         clear()
         client.communicate(b"QUIT\n", timeout=3)
         print("double-scale pile and expansion passed")
+        check_large(p)
         return
     check_drag(p)
     check_card_actions(p)
