@@ -300,6 +300,9 @@ static bool render(shelf *s) {
         }
     }
     bool button = rot_shelf_button_show(&s->button, &s->layer, &v->output, &s->bus);
+    if (button && !covered && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
+        button = false;
+    }
     rot_shelf_view *clear[2] = {0};
     size_t n = 0;
     if (covered) {

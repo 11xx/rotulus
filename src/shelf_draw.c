@@ -92,6 +92,27 @@ static size_t boxes(const rot_shelf_layout *l, ush_layer_rect *rects) {
     return n;
 }
 
+bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *layout, const rot_shelf_view *button) {
+    ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
+    size_t count = boxes(layout, rects);
+    uint32_t width, height;
+    ush_layer_surface_logical_size(button->target.surface, &width, &height);
+    rot_rect bounds = {.x = button->left, .y = button->top, .width = width, .height = height};
+    for (size_t i = 0; i < count; i++) {
+        ush_layer_rect r = rects[i];
+        rot_rect control = {
+            .x = pile->left + r.x,
+            .y = pile->top + r.y,
+            .width = (uint32_t)r.width,
+            .height = (uint32_t)r.height,
+        };
+        if (rot_shelf_intersects(control, bounds)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, const rot_shelf_layout *layout) {
     ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
     size_t count = boxes(layout, rects);
