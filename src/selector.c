@@ -379,6 +379,14 @@ static bool select_and_clear(rot_selector *s) {
     if (s->cursor && s->enter_serial) {
         wl_pointer_set_cursor(s->pointer, s->enter_serial, NULL, 0, 0);
     }
+    for (size_t i = 0; i < s->count; i++) {
+        const ush_layer_output_info *o = &s->outputs[i];
+        rot_rect r = s->region;
+        s->targets[i].captured =
+            s->state != SELECTED ||
+            ((int64_t)r.x < (int64_t)o->logical_x + o->logical_w && (int64_t)r.x + r.width > o->logical_x &&
+             (int64_t)r.y < (int64_t)o->logical_y + o->logical_h && (int64_t)r.y + r.height > o->logical_y);
+    }
     bool cleared = rot_layer_clear_presented(s->layer, s->presentation, s->targets, s->count);
     return cleared && s->state == SELECTED;
 }

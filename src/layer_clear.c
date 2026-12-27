@@ -84,16 +84,19 @@ bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *present
         return false;
     }
     bool ok = false;
-    clear_batch batch = {.pending = count};
+    clear_batch batch = {0};
     for (size_t i = 0; i < count; i++) {
         ush_layer_surface *surface = targets[i].surface;
         if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_NONE, NULL, 0) != USH_OK ||
             ush_layer_surface_set_keyboard_interactivity(surface, USH_LAYER_KEYBOARD_NONE) != USH_OK) {
             goto done;
         }
-        feedback[i] = wp_presentation_feedback(presentation, ush_layer_surface_wl_surface(surface));
-        if (!feedback[i] || wp_presentation_feedback_add_listener(feedback[i], &listener, &batch) < 0) {
-            goto done;
+        if (targets[i].captured) {
+            feedback[i] = wp_presentation_feedback(presentation, ush_layer_surface_wl_surface(surface));
+            if (!feedback[i] || wp_presentation_feedback_add_listener(feedback[i], &listener, &batch) < 0) {
+                goto done;
+            }
+            batch.pending++;
         }
         /* Even a previous empty frame needs a fresh commit for this feedback object. */
         ush_layer_cpu_target_invalidate(targets[i].cpu);

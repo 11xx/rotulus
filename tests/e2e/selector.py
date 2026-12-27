@@ -166,6 +166,12 @@ def check_outputs(pointer):
     pointer.region = width - 120, 80, 240, 180
     pointer.capture({pointer.reference()})
     print("drag across two outputs pixel exact")
+    ctl("dispatch", 'hl.dsp.dpms({action="disable",monitor="second"})')
+    time.sleep(0.3)
+    assert b"dpmsStatus: 0" in ctl("monitors")
+    pointer.region = 80, 60, 240, 180
+    pointer.capture({pointer.reference()})
+    print("selection with the other output asleep pixel exact")
     ctl("output", "remove", "second")
     time.sleep(0.4)
 
