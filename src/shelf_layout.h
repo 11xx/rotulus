@@ -28,7 +28,9 @@ typedef struct rot_shelf_control {
 } rot_shelf_control;
 
 typedef struct rot_shelf_layout {
+    const struct rot_skin *skin;
     int width, height;
+    bool left, top, leaving;
     rot_shelf_box pile[3], badge, close, hint, bar, terms;
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[6];
@@ -44,6 +46,9 @@ typedef struct rot_shelf_result {
 } rot_shelf_result;
 
 typedef struct rot_shelf_model {
+    const struct rot_skin *skin;
+    rot_shelf_action pressed;
+    float departure;
     const rot_item *items;
     const rot_shelf_result *result;
     size_t count, first, selected;
@@ -51,6 +56,13 @@ typedef struct rot_shelf_model {
     const char *text, *terms;
 } rot_shelf_model;
 
+typedef struct rot_shelf_hint {
+    int64_t due, remaining, next;
+    float departure;
+} rot_shelf_hint;
+
+void rot_shelf_tick(rot_shelf_hint *hint, bool open, bool held, int64_t now);
+bool rot_shelf_inside(rot_shelf_box b, int x, int y);
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,

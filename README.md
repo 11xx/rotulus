@@ -32,7 +32,7 @@ On Linux, your Wayland compositor needs `zwlr-screencopy-manager-v1` or `ext-ima
 
 Building `librotulus.a` takes a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4` and `libjxl` with `libjxl_threads`.
 
-The command-line tool also needs Jansson, OpenSSL’s `libcrypto`, [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur) and [umber-shell](https://github.com/11xx/umber-shell). Building the three sibling libraries takes SDL3, Vulkan headers, FreeType, HarfBuzz and `libjpeg`.
+The command-line tool also needs `xxd`, Jansson, OpenSSL’s `libcrypto`, [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur) and [umber-shell](https://github.com/11xx/umber-shell). Building the three sibling libraries takes SDL3, Vulkan headers, FreeType, HarfBuzz and `libjpeg`.
 
 For the optional [text providers](providers/CONTRACT.md#bundled-offers), `pkg-config` must find `jansson`, `libarchive` and `openssl`. PP-OCR uses `curl` to download its models and runtime on Linux x86-64. The Tesseract provider uses the system’s `tesseract` and its language packs.
 
@@ -96,4 +96,4 @@ An OCR tool can start reading the pages as soon as `pages/strips.json` appears. 
 
 ## Licence
 
-Released into the public domain under the [Unlicense](UNLICENSE).
+Rotulus is released into the public domain under the [Unlicense](UNLICENSE). The bundled [IM Fell DW Pica](fonts/IMFellDWPica-OFL.txt) and [Jersey 15](fonts/Jersey15-OFL.txt) fonts use the SIL Open Font License.

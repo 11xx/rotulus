@@ -32,6 +32,8 @@ static const setting settings[] = {
     {.key = "snip.copy", .quoted = true},
     {.key = "snip.notify"},
     {.key = "shelf.enabled"},
+    {.key = "shelf.hint"},
+    {.key = "shelf.skin", .quoted = true},
     {.key = "shelf.corner", .quoted = true},
     {.key = "text.languages", .quoted = true},
     {.key = "text.provider", .quoted = true},
@@ -85,6 +87,10 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
                                       : "none");
     } else if (!strcmp(key, "shelf.enabled")) {
         puts(cfg->shelf_enabled ? "true" : "false");
+    } else if (!strcmp(key, "shelf.hint")) {
+        puts(cfg->shelf_hint ? "true" : "false");
+    } else if (!strcmp(key, "shelf.skin")) {
+        puts(cfg->shelf_skin);
     } else if (!strcmp(key, "shelf.corner")) {
         puts(cfg->shelf_corner);
     } else if (!strcmp(key, "capture.notify") || !strcmp(key, "snip.notify")) {

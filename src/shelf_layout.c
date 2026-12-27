@@ -2,12 +2,45 @@
 
 #include <string.h>
 
+#include "shelf_skin.h"
+
 static int minimum(int a, int b) {
     return a < b ? a : b;
 }
 
-static rot_shelf_box place(int x, int y, int w, int h, int width, int height, bool left, bool top) {
-    return (rot_shelf_box){.x = left ? x : width - x - w, .y = top ? y : height - y - h, .w = w, .h = h};
+rot_shelf_box rot_area(int x, int y, int w, int h) {
+    return (rot_shelf_box){.x = x, .y = y, .w = w, .h = h};
+}
+
+rot_shelf_box rot_place(const rot_shelf_layout *l, int x, int y, int w, int h) {
+    return rot_area(l->left ? x : l->width - x - w, l->top ? y : l->height - y - h, w, h);
+}
+
+void rot_shelf_tick(rot_shelf_hint *h, bool open, bool held, int64_t now) {
+    if (!open) {
+        *h = (rot_shelf_hint){0};
+        return;
+    }
+    if (!h->due && !h->remaining) {
+        h->due = now + 4000;
+    }
+    if (held && h->departure == 0) {
+        if (h->due) {
+            h->remaining = h->due - now > 1000 ? h->due - now : 1000;
+            h->due = h->next = 0;
+        }
+        return;
+    }
+    if (h->remaining) {
+        h->due = now + h->remaining;
+        h->remaining = 0;
+    }
+    if (now >= h->due) {
+        h->departure = now >= h->due + 384 ? 1 : (float)(now - h->due + 1) / 385;
+        h->next = h->departure < 1 ? now + 16 : 0;
+    } else {
+        h->next = h->due;
+    }
 }
 
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
@@ -26,111 +59,121 @@ void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
     result->expires = result->label ? now + 1500 : 0;
 }
 
-static void actions(rot_shelf_layout *l, bool left, bool snip, const rot_shelf_model *m) {
+static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
+    const rot_skin *skin = l->skin;
+    const rot_item *item = &m->items[l->selected];
     rot_shelf_control buttons[] = {
         {.action = ROT_SHELF_START_SCROLL, .label = "Scroll", .box.w = 68},
-        {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 115},
+        {.action = ROT_SHELF_TEXT, .label = m->text, .box.w = 108},
+        {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 122},
         {.action = ROT_SHELF_SAVE, .label = "Save", .box.w = 62},
-        {.action = ROT_SHELF_REMOVE, .label = "Remove", .box.w = 80},
+        {.action = ROT_SHELF_REMOVE, .label = "Remove", .box.w = 84},
     };
-    rot_shelf_box card = l->cards[l->selected - l->first];
-    int width = m->text ? 110 : 10;
-    for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
+    int total = 0;
+    for (size_t i = rot_item_can_scroll(item) ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
+        rot_shelf_control c = buttons[i];
+        if (!c.label) {
+            continue;
+        }
         const rot_shelf_result *r = m->result;
-        if (r && r->label && r->action == buttons[i].action && !strcmp(r->id, m->items[l->selected].id)) {
-            buttons[i].label = r->label;
+        if (r && r->label && r->action == c.action && !strcmp(r->id, item->id)) {
+            c.label = r->label;
             if (r->width) {
-                buttons[i].box.w = r->width;
+                c.box.w = r->width;
             }
         }
-        width += buttons[i].box.w;
-    }
-    int x = left ? 204 : l->width - 204 - width;
-    int y = card.y + (card.h - 42) / 2;
-    l->bar = (rot_shelf_box){.x = x, .y = y, .w = width, .h = 42};
-    if (m->terms && *m->terms) {
-        l->terms = (rot_shelf_box){.x = x, .y = y + 46, .w = width, .h = 30};
-    }
-    x += 5;
-    if (m->text) {
-        l->controls[l->actions++] = (rot_shelf_control){
-            .action = ROT_SHELF_TEXT,
-            .label = m->text,
-            .box = {.x = x, .y = y + 5, .w = 100, .h = 32},
-        };
-        x += 100;
-    }
-    for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
-        rot_shelf_control c = buttons[i];
-        c.box.x = x;
-        c.box.y = y + 5;
-        c.box.h = 32;
-        x += c.box.w;
+        total += c.box.w;
         l->controls[l->actions++] = c;
     }
+    rot_shelf_box card = l->cards[l->selected - l->first];
+    int pad = skin->inset, width = minimum(total + 2 * pad, l->width - skin->bar - 14);
+    l->bar = rot_place(l, skin->bar, 0, width, skin->bar_height);
+    l->bar.y = card.y + (card.h - l->bar.h) / 2;
+    if (m->terms && *m->terms) {
+        int dy = l->top ? l->bar.h + 4 : -34;
+        l->terms = rot_area(l->bar.x, l->bar.y + dy, width, 30);
+    }
+    int x = l->bar.x + pad, used = 0;
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_box *b = &l->controls[i].box;
+        used += b->w;
+        int end = l->bar.x + pad + (width - 2 * pad) * used / total;
+        *b = rot_area(x, l->bar.y + pad, end - x, l->bar.h - 2 * pad);
+        x = end;
+    }
+}
+
+static rot_shelf_box shape(const rot_item *item, int max_width, int max_height) {
+    double w = json_number_value(json_object_get(item->record, "width"));
+    double h = json_number_value(json_object_get(item->record, "height"));
+    double ratio = w > 0 && h > 0 ? w / h : 1;
+    int ch = ratio >= 1 ? 100 : ratio < 0.625 ? 160 : (int)(100 / ratio);
+    ch = minimum(ch, max_height);
+    int cw = ratio < 0.5 ? 80 : ratio >= 1.6 ? max_width : minimum(max_width, (int)(ratio * ch + 0.5));
+    return rot_area(0, 0, cw, ch);
 }
 
 void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width, int height, const char *corner) {
-    bool top = !strncmp(corner, "top-", 4), left = strstr(corner, "-left") != NULL;
-    size_t rows = height >= 290 && m->expanded ? (size_t)(height - 176) / 114 : 0;
-    if (rows > ROT_SHELF_ROWS) {
-        rows = ROT_SHELF_ROWS;
+    const rot_skin *s = m->skin ? m->skin : &rot_pills;
+    *l = (rot_shelf_layout){.skin = s, .left = strstr(corner, "-left") != NULL, .top = !strncmp(corner, "top-", 4)};
+    size_t first = m->first < m->count ? m->first : 0;
+    int used = s->start;
+    int available = height - s->start - s->tail;
+    while (m->expanded && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS && l->rows < m->count) {
+        bool backfill = first + l->rows == m->count;
+        size_t i = backfill ? first - 1 : first + l->rows;
+        rot_shelf_box b = shape(&m->items[i], s->card_width, available);
+        if (used + b.h + s->tail > height) {
+            break;
+        }
+        first -= backfill;
+        used += b.h + s->gap;
+        l->rows++;
     }
-    if (rows > m->count) {
-        rows = m->count;
+    l->width = minimum(width, l->rows ? 720 : s->closed);
+    l->height = minimum(height, l->rows ? used - s->gap + s->tail : 176);
+    l->first = first;
+    l->selected = m->selected >= first && m->selected - first < l->rows ? m->selected : first;
+    int y = s->start;
+    for (size_t i = 0; i < l->rows; i++) {
+        rot_shelf_box b = shape(&m->items[first + i], s->card_width, available);
+        l->cards[i] = rot_place(l, s->center - b.w / 2, y, b.w, b.h);
+        y += b.h + s->gap;
     }
-    width = minimum(width, rows ? 700 : 196);
-    height = minimum(height, 176 + 114 * (int)rows);
-    *l = (rot_shelf_layout){.width = width, .height = height, .rows = rows};
-    l->pile[0] = place(28, 30, 136, 104, width, height, left, top);
-    if (m->count > 1) {
-        l->pile[1] = place(23, 34, 136, 104, width, height, left, top);
+    s->layout(l, m);
+    if (l->rows) {
+        actions(l, m);
     }
-    if (m->count > 2) {
-        l->pile[2] = place(35, 38, 136, 104, width, height, left, top);
+    l->leaving = m->departure > 0;
+    if (!l->rows || m->departure >= 1) {
+        l->hint = (rot_shelf_box){0};
     }
-    l->badge = place(16, 120, m->count < 100 ? 32 : 58, 32, width, height, left, top);
-    if (!rows) {
-        return;
-    }
-    l->first = m->first <= m->count - rows ? m->first : m->count - rows;
-    l->selected = m->selected >= l->first && m->selected - l->first < rows ? m->selected : l->first;
-    l->close = place(152, 120, 32, 32, width, height, left, top);
-    l->hint = place(190, 58, 224, 32, width, height, left, top);
-    for (size_t i = 0; i < rows; i++) {
-        const rot_item *item = &m->items[l->first + i];
-        double w = json_number_value(json_object_get(item->record, "width"));
-        double h = json_number_value(json_object_get(item->record, "height"));
-        int cw = w >= h * 1.6 ? 160 : w < h * 0.84 ? 84 : (int)(w * 100 / h);
-        l->cards[i] = place(112 - cw / 2, 172 + (int)i * 114, cw, 100, width, height, left, top);
-    }
-    actions(l, left, rot_item_can_scroll(&m->items[l->selected]), m);
 }
 
-static bool inside(rot_shelf_box b, int x, int y) {
+bool rot_shelf_inside(rot_shelf_box b, int x, int y) {
     return x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h;
 }
 
 rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *index) {
-    if (inside(l->close, x, y)) {
+    if (rot_shelf_inside(l->close, x, y)) {
         return ROT_SHELF_CLOSE;
     }
-    for (size_t i = 0; i < 3; i++) {
-        if (inside(l->pile[i], x, y)) {
-            return ROT_SHELF_PILE;
-        }
-    }
-    if (inside(l->badge, x, y) || inside(l->hint, x, y)) {
-        return ROT_SHELF_PILE;
-    }
     for (size_t i = 0; i < l->rows; i++) {
-        if (inside(l->cards[i], x, y)) {
+        if (rot_shelf_inside(l->cards[i], x, y)) {
             *index = l->first + i;
             return ROT_SHELF_CARD;
         }
     }
+    for (size_t i = 0; i < 3; i++) {
+        if (rot_shelf_inside(l->pile[i], x, y)) {
+            return ROT_SHELF_PILE;
+        }
+    }
+    if (rot_shelf_inside(l->badge, x, y) || (!l->leaving && rot_shelf_inside(l->hint, x, y))) {
+        return ROT_SHELF_PILE;
+    }
     for (size_t i = 0; i < l->actions; i++) {
-        if (inside(l->controls[i].box, x, y)) {
+        if (rot_shelf_inside(l->controls[i].box, x, y)) {
             return l->controls[i].action;
         }
     }

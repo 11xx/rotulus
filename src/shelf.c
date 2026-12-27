@@ -20,6 +20,7 @@
 #include "shelf_button.h"
 #include "shelf_drag.h"
 #include "shelf_draw.h"
+#include "shelf_skin.h"
 #include "shelf_text.h"
 
 typedef struct shelf {
@@ -34,6 +35,7 @@ typedef struct shelf {
     rot_shelf_layout layout;
     rot_shelf_model model;
     rot_shelf_result result;
+    rot_shelf_hint hint;
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
@@ -53,6 +55,11 @@ static void free_items(shelf *s) {
 }
 
 static bool refresh(shelf *s) {
+    rot_config cfg;
+    if (s->layer.skin && rot_config_load(s->config_path, &cfg, NULL, 0) == ROT_OK) {
+        s->cfg = cfg;
+    }
+    s->layer.skin = rot_skin_find(s->cfg.shelf_skin);
     rot_store store = {0};
     if (!rot_store_open(&store, &s->cfg)) {
         return false;
@@ -79,9 +86,21 @@ static bool refresh(shelf *s) {
     }
     rot_store_close(&store);
     bool expanded = s->model.expanded;
+    size_t selected = 0, first = 0;
+    if (expanded && s->model.count) {
+        for (size_t i = 0; i < n; i++) {
+            if (!strcmp(items[i].id, s->items[s->model.selected].id)) {
+                selected = i;
+                size_t row = s->model.selected - s->layout.first;
+                first = i > row ? i - row : 0;
+                break;
+            }
+        }
+    }
     free_items(s);
     s->items = items;
-    s->model = (rot_shelf_model){.items = items, .count = n, .expanded = expanded};
+    s->model = (rot_shelf_model){
+        .skin = s->layer.skin, .items = items, .count = n, .expanded = expanded, .selected = selected, .first = first};
     s->pressed = ROT_SHELF_NONE;
     s->dirty = true;
     s->bus.refresh = false;
@@ -130,21 +149,25 @@ static bool arrange(shelf *s) {
         return false;
     }
     rot_shelf_view *v = &s->pile;
-    if (v->target.surface && (!same_output(&v->output, &output) || ush_layer_surface_is_closed(v->target.surface))) {
+    if (v->target.surface && (v->skin != s->layer.skin || !same_output(&v->output, &output) ||
+                              ush_layer_surface_is_closed(v->target.surface))) {
         if (!ush_layer_surface_is_closed(v->target.surface)) {
             rot_shelf_clear(&s->layer, &v, 1, &s->bus);
         }
+        s->model.expanded &= same_output(&v->output, &output);
         rot_shelf_view_close(v);
         for (size_t i = 0; i < sizeof s->images.slots / sizeof *s->images.slots; i++) {
             s->images.slots[i].uploaded = false;
+            memset(s->images.slots[i].mono_height, 0, sizeof s->images.slots[i].mono_height);
         }
-        s->model.expanded = false;
         s->dirty = true;
     }
     if (!s->dirty && v->target.surface) {
         return true;
     }
     const char *corner = s->cfg.shelf_corner;
+    s->model.pressed = s->pressed;
+    s->model.departure = s->cfg.shelf_hint ? s->hint.departure : 1;
     s->model.result = &s->result;
     s->model.text = rot_shelf_text_label(&s->text);
     s->model.terms = s->text.notice.terms;
@@ -263,6 +286,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
+        s->dirty = true;
         if (ev->pressed) {
             s->pressed = hit;
             s->press_x = s->pointer_x;
@@ -333,6 +357,9 @@ static int deadline(int timeout, int64_t remaining) {
 
 static int timeout_ms(const shelf *s) {
     int ms = -1;
+    if (s->hint.next) {
+        ms = deadline(ms, s->hint.next - rot_shelf_now());
+    }
     if (s->button.expires) {
         ms = deadline(ms, s->button.expires - rot_shelf_now());
     }
@@ -429,6 +456,11 @@ static int loop(shelf *s) {
         if ((s->bus.refresh || (s->model.count && rot_session_now_ms() >= s->expiry)) && !refresh(s)) {
             return 2;
         }
+        bool over = s->hover == ROT_SHELF_PILE &&
+                    rot_shelf_inside(s->layout.hint, s->pointer_x - s->pile.left, s->pointer_y - s->pile.top);
+        float departure = s->hint.departure;
+        rot_shelf_tick(&s->hint, s->model.expanded && s->cfg.shelf_hint, over || s->dragging, rot_shelf_now());
+        s->dirty |= departure != s->hint.departure;
         if (s->images.ready < 0 && (s->model.expanded || *s->text.pending)) {
             rot_shelf_text_start(&s->text, &s->cfg);
         }

@@ -108,6 +108,11 @@ CLI_UNIT_SRCS = providers/provider_client.c providers/wire.c \
 	src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
 	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
 SELECT_PROTO = build/proto/presentation-time.o build/proto/cursor-shape-v1.o build/proto/tablet-v2.o
+build/proto/shelf_fonts.h: $(wildcard fonts/*.ttf) Makefile | build/proto
+	{ for font in $(filter %.ttf,$^); do xxd -i "$$font"; done; } | sed 's/^unsigned/static const unsigned/' > $@
+
+build/rotulus build/rotulus.asan build/test_shelf build/shelf/rotulus: build/proto/shelf_fonts.h
+
 SHELF_SRCS = $(wildcard src/shelf*.c)
 CLI_SRCS = $(CLI_UNIT_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
@@ -396,6 +401,7 @@ check: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sani
 install: WERROR =
 install: build/rotulus build/librotulus.a build/rotulus.pc
 	mkdir -p $(PREFIX)/bin $(PREFIX)/lib $(PREFIX)/lib/pkgconfig $(PREFIX)/include/rotulus
+	install -Dm 0644 -t $(PREFIX)/share/doc/rotulus fonts/*-OFL.txt
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
@@ -437,10 +443,11 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c
-build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h src/shelf_layout.h src/shelf_text.h src/store.h Makefile | build/lib
-	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@.asan
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_pills.c src/shelf_bits.c src/shelf_roll.c
+SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+build/test_shelf: $(SHELF_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a $(USH_ARCHIVES) Makefile
+	$(CC) $(CFLAGS_STRICT) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@.asan
 
 .PHONY: shelf-test
 shelf-test: build/test_shelf
@@ -465,6 +472,4 @@ build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HD
 shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 	cp build/e2e/scroll_client build/shelf/
 	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/text_fake.py build/shelf/tests/
-	NESTED_TIMEOUT=150 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
-	NESTED_TIMEOUT=150 NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
-	NESTED_TIMEOUT=60 NESTED_SCALE=2 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
+	bash tests/e2e/shelf_runs.sh "$(NESTED_HYPRLAND)"

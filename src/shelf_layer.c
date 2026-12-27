@@ -6,6 +6,7 @@
 #include <wayland-client.h>
 
 #include "presentation-time-client-protocol.h"
+#include "shelf_skin.h"
 
 static void global(void *data, struct wl_registry *registry, uint32_t name, const char *iface, uint32_t version) {
     (void)version;
@@ -81,7 +82,13 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
             return false;
         }
     }
-    ush_layer_cpu_config cpu = {.transparent = true, .faces = fonts.faces, .face_count = 1};
+    view->skin = layer->skin;
+    int n = layer->skin->fonts;
+    umber_face faces[3] = {layer->skin->faces[0], layer->skin->faces[1]};
+    faces[n] = fonts.faces[0];
+    faces[n].family = n;
+    faces[n].group = 0;
+    ush_layer_cpu_config cpu = {.transparent = true, .faces = faces, .face_count = n + 1};
     bool ok = ush_layer_surface_open_cpu_target(view->target.surface, &cpu, &view->target.cpu) == USH_OK;
     ush_font_set_deinit(&fonts);
     return ok;

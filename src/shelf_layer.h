@@ -5,11 +5,13 @@
 #include "shelf_socket.h"
 
 typedef struct rot_shelf_layer {
+    const struct rot_skin *skin;
     ush_layer *host;
     struct wp_presentation *presentation;
 } rot_shelf_layer;
 
 typedef struct rot_shelf_view {
+    const struct rot_skin *skin;
     rot_layer_target target;
     ush_layer_output_info output;
     int left, top;

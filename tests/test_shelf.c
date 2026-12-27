@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "shelf_skin.h"
+#include "shelf_draw.h"
 #include "shelf_socket.h"
 #include "shelf_layout.h"
 #include "shelf_text.h"
@@ -188,7 +190,227 @@ static void results(void) {
     json_decref(record);
 }
 
+static void hint_clock(void) {
+    rot_shelf_hint h = {0};
+    rot_shelf_tick(&h, true, false, 10);
+    assert(h.next == 4010 && h.departure == 0);
+    rot_shelf_tick(&h, true, false, 2100);
+    assert(h.next == 4010);
+    rot_shelf_tick(&h, true, true, 3010);
+    assert(!h.next && h.remaining == 1000);
+    rot_shelf_tick(&h, true, true, 9999);
+    assert(!h.next && h.departure == 0);
+    rot_shelf_tick(&h, true, false, 10000);
+    assert(h.next == 11000);
+    rot_shelf_tick(&h, true, true, 10900);
+    rot_shelf_tick(&h, true, false, 11100);
+    assert(h.next == 12100);
+    rot_shelf_tick(&h, true, false, 12200);
+    assert(h.departure > 0 && h.departure < 1 && h.next <= 12216);
+    rot_shelf_tick(&h, true, true, 12500);
+    assert(h.departure == 1 && !h.next);
+    rot_shelf_tick(&h, true, false, 16500);
+    assert(h.departure == 1 && !h.next);
+    rot_shelf_tick(&h, false, false, 16510);
+    assert(!h.next && !h.due && h.departure == 0);
+    rot_shelf_tick(&h, true, false, 17000);
+    assert(h.next == 21000);
+    rot_shelf_tick(&h, true, true, 18000);
+    rot_shelf_tick(&h, true, false, 19000);
+    assert(h.next == 22000);
+    rot_shelf_tick(&h, false, false, 19100);
+    assert(!h.next && !h.due);
+}
+
+static bool apart(rot_shelf_box a, rot_shelf_box b) {
+    return !a.w || !b.w || a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+}
+
+static void in_surface(const rot_shelf_layout *l, rot_shelf_box b) {
+    assert(b.x >= 0 && b.y >= 0 && b.x + b.w <= l->width && b.y + b.h <= l->height);
+}
+
+static void check_box(const rot_shelf_layout *l, rot_shelf_box b, rot_shelf_action action, size_t item) {
+    in_surface(l, b);
+    assert(b.w > 0 && b.h > 0);
+    const int xs[] = {b.x, b.x + b.w / 2, b.x + b.w - 1}, ys[] = {b.y, b.y + b.h / 2, b.y + b.h - 1};
+    for (size_t x = 0; x < 3; x++) {
+        for (size_t y = 0; y < 3; y++) {
+            size_t index = SIZE_MAX;
+            assert(rot_shelf_hit(l, xs[x], ys[y], &index) == action);
+            if (action == ROT_SHELF_CARD) {
+                assert(index == item);
+            }
+        }
+    }
+}
+
+static void geometry(const rot_shelf_layout *l, const rot_shelf_model *m) {
+    for (size_t i = 0; i < 3; i++) {
+        in_surface(l, l->pile[i]);
+    }
+    in_surface(l, l->badge);
+    if (!l->rows) {
+        assert(!l->hint.w && !l->actions && !l->bar.w && !l->terms.w);
+        return;
+    }
+    assert(l->first <= m->first && m->first < l->first + l->rows);
+    assert(l->selected == m->selected);
+    assert(l->actions == (rot_item_can_scroll(&m->items[m->selected]) ? 5 : 4));
+    check_box(l, l->close, ROT_SHELF_CLOSE, 0);
+    check_box(l, l->hint, ROT_SHELF_PILE, 0);
+    in_surface(l, l->terms);
+    in_surface(l, l->bar);
+    assert(apart(l->terms, l->bar) && apart(l->hint, l->bar) && apart(l->terms, l->hint));
+    assert(apart(l->close, l->hint) && apart(l->close, l->bar) && apart(l->close, l->terms));
+    for (size_t i = 0; i < l->rows; i++) {
+        rot_shelf_box b = l->cards[i];
+        check_box(l, b, ROT_SHELF_CARD, l->first + i);
+        assert(apart(b, l->bar) && apart(b, l->terms) && apart(b, l->hint) && apart(b, l->close));
+        assert(b.h >= 100 && b.h <= 160);
+        if (i) {
+            assert(apart(rot_expand(b, 6), rot_expand(l->cards[i - 1], 6)));
+        }
+        if (l->skin != &rot_roll) {
+            assert(apart(b, l->pile[0]) && apart(b, l->pile[1]) && apart(b, l->pile[2]));
+        }
+    }
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_control c = l->controls[i];
+        check_box(l, c.box, c.action, 0);
+        assert(rot_shelf_inside(l->bar, c.box.x, c.box.y));
+        assert(rot_shelf_inside(l->bar, c.box.x + c.box.w - 1, c.box.y + c.box.h - 1));
+        if (i) {
+            assert(apart(l->controls[i - 1].box, c.box));
+        }
+    }
+}
+
+static void bounds(const rot_skin *skin, rot_item *items) {
+    const char *corners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+    const int outputs[][2] = {{196, 176}, {320, 240}, {500, 290}, {640, 360}, {1024, 576}, {1280, 720}, {2560, 1440}};
+    rot_shelf_model m = {
+        .skin = skin, .items = items, .expanded = true, .text = "Enable text", .terms = "39 MB, Apache-2.0"};
+    for (size_t i = 0; i < 4; i++) {
+        for (size_t j = 0; j < sizeof outputs / sizeof *outputs; j++) {
+            int w = outputs[j][0], h = outputs[j][1];
+            for (m.count = 1; m.count <= 40; m.count++) {
+                for (m.first = 0; m.first < m.count; m.first++) {
+                    m.selected = m.first;
+                    rot_shelf_layout l;
+                    rot_shelf_arrange(&l, &m, w, h, corners[i]);
+                    assert(l.width <= w && l.height <= h);
+                    assert((l.rows > 0) == (w >= 500 && h >= skin->start + 100 + skin->tail));
+                    geometry(&l, &m);
+                }
+            }
+        }
+    }
+}
+
+static void clearing(const rot_skin *skin, rot_item *items) {
+    rot_shelf_model m = {.skin = skin, .items = items, .count = 100, .expanded = true};
+    rot_shelf_layout l;
+    rot_shelf_arrange(&l, &m, 1280, 720, "bottom-right");
+    rot_shelf_view v = {0};
+    rot_shelf_bus bus = {.existing_scroll = {.x = l.hint.x + 50, .y = l.hint.y + 12, .width = 1, .height = 1}};
+    check_box(&l, l.hint, ROT_SHELF_PILE, 0);
+    assert(rot_shelf_overlap(&bus, &v, &l));
+    rot_shelf_box bar = l.bar, hint = l.hint;
+    for (int phase = 1; phase <= 2; phase++) {
+        m.count++;
+        m.departure = (float)phase / 2;
+        rot_shelf_arrange(&l, &m, 1280, 720, "bottom-right");
+        assert(rot_shelf_overlap(&bus, &v, &l) == (phase == 1));
+        assert(l.bar.x == bar.x && l.bar.y == bar.y);
+        check_box(&l, hint, ROT_SHELF_NONE, 0);
+    }
+    bus.existing_scroll.x = l.bar.x - skin->margin;
+    bus.existing_scroll.y = l.bar.y + 10;
+    assert(rot_shelf_overlap(&bus, &v, &l));
+    bus.existing_scroll.x--;
+    assert(!rot_shelf_overlap(&bus, &v, &l));
+}
+
+static void labels(const rot_skin *skin, rot_item *items) {
+    char why[128];
+    umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
+    assert(core);
+    rot_shelf_images images = {0};
+    rot_shelf_result result = {0};
+    rot_shelf_model m = {.skin = skin,
+                         .items = items,
+                         .expanded = true,
+                         .text = "Enable text",
+                         .terms = "9223372036 GB, Apache-2.0 OR MIT OR BSD-3-Clause",
+                         .result = &result,
+                         .count = 100};
+    rot_shelf_layout l;
+    const float scales[] = {1, 1.25f, 1.5f, 2};
+    const rot_shelf_action actions[] = {ROT_SHELF_COPY, ROT_SHELF_SAVE, ROT_SHELF_REMOVE};
+    for (size_t i = 0; i < 4; i++) {
+        for (size_t j = 0; j < 3; j++) {
+            result.action = actions[j];
+            rot_shelf_finish(&result, false, 0);
+            for (int width = 500; width <= 800; width += 150) {
+                rot_shelf_arrange(&l, &m, width, 1440, "top-left");
+                rot_canvas c = {.scale = scales[i],
+                                .core = core,
+                                .l = &l,
+                                .m = &m,
+                                .images = &images,
+                                .hover = actions[j],
+                                .number = "100",
+                                .title = "100 shots",
+                                .hint = "Drag the pile to take all 100"};
+                skin->draw(&c);
+                skin->caption(&c, 0);
+                skin->button(&c, rot_area(10, 10, 92, 38));
+                size_t n = 0;
+                for (uint32_t k = 0; k < c.count; k++) {
+                    const umber_command *cmd = &c.commands[k];
+                    if (cmd->kind != UMBER_TEXT) {
+                        continue;
+                    }
+                    umber_extent e =
+                        umber_measure(core, cmd->text, cmd->length, cmd->p[0], (int)cmd->p[1], cmd->ref, 0, NULL, 0);
+                    assert(e.width > 0 && e.width <= cmd->w);
+                    assert(cmd->x >= 0 && cmd->x + e.width <= c.scale * (float)l.width);
+                    n++;
+                }
+                assert(n >= l.actions + 4);
+            }
+        }
+    }
+    umber_close(core);
+}
+
+static void skins(void) {
+    rot_item *items = calloc(102, sizeof *items);
+    assert(items);
+    for (size_t i = 0; i < 102; i++) {
+        items[i].record = json_pack("{s:i,s:i,s:s,s:b}", "width", i % 2 ? 320 : 640, "height", i % 2 ? 1800 : 360,
+                                    "kind", i % 3 ? "scroll" : "snip", "scrollable", i % 4 != 1);
+    }
+    const rot_skin *skins[] = {&rot_pills, &rot_bits, &rot_roll};
+    for (size_t i = 0; i < 3; i++) {
+        assert(rot_skin_find(skins[i]->name) == skins[i]);
+        bounds(skins[i], items);
+        clearing(skins[i], items);
+        if (skins[i]->fonts) {
+            labels(skins[i], items);
+        }
+    }
+    assert(!rot_skin_find("missing"));
+    for (size_t i = 0; i < 102; i++) {
+        json_decref(items[i].record);
+    }
+    free(items);
+}
+
 int main(void) {
+    hint_clock();
+    skins();
     consent();
     results();
     buttons();

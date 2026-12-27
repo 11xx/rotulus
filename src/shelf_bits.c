@@ -1,0 +1,175 @@
+#include "shelf_skin.h"
+
+#include <math.h>
+#include <stdlib.h>
+
+#include "shelf_fonts.h"
+
+static const uint32_t black = 0xff000000U, white = UINT32_MAX;
+static const int pattern[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+
+static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
+    for (int i = 0; i < 3 && (size_t)i < m->count; i++) {
+        l->pile[i] = rot_place(l, 25 + 6 * i, 22 + 6 * i, 154, 126);
+    }
+    rot_shelf_box w = l->pile[0];
+    l->close = rot_area(w.x + 10, w.y + 4, 15, 15);
+    l->hint = rot_place(l, 206, 34, 226, 34);
+}
+
+bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_command *img) {
+    rot_shelf_thumb *slot = &c->images->slots[ref - 1];
+    rot_image src = slot->image;
+    int pile = b.y == c->l->pile[0].y + 24;
+    img->ref = ref + (pile ? 32U : 16U);
+    img->x = roundf(img->x);
+    img->y = roundf(img->y);
+    img->w = roundf(img->w);
+    img->h = roundf(img->h);
+    if (slot->mono_height[pile] == (int)img->h) {
+        return true;
+    }
+    int w = (int)img->w, h = (int)img->h;
+    uint8_t *pixels = malloc((size_t)w * (size_t)h * 4);
+    if (!pixels) {
+        return false;
+    }
+    double step = fmin((double)src.width / b.w, (double)src.height / b.h);
+    for (int y = 0; y < h; y++) {
+        int j = y * b.h / h;
+        uint32_t sy = (uint32_t)((src.height - b.h * step) / 2 + (j + 0.5) * step);
+        for (int x = 0; x < w; x++) {
+            int i = x * b.w / w;
+            uint32_t sx = (uint32_t)((src.width - b.w * step) / 2 + (i + 0.5) * step);
+            const uint8_t *p = src.rgba + sy * src.stride + sx * 4;
+            int grey = (54 * p[0] + 183 * p[1] + 19 * p[2]) / 256;
+            uint8_t *q = pixels + 4 * (y * w + x);
+            q[0] = q[1] = q[2] = grey > pattern[j % 4][i % 4] * 16 + 8 ? 255 : 0;
+            q[3] = 255;
+        }
+    }
+    bool ok = umber_cpu_set_image(ush_layer_cpu_target_cpu(c->target), img->ref, w, h, pixels);
+    free(pixels);
+    if (ok) {
+        slot->mono_height[pile] = h;
+    }
+    return ok;
+}
+
+static void plate(rot_canvas *c, rot_shelf_box b, int line) {
+    rot_put(c, rot_area(b.x + 4, b.y + 4, b.w, b.h), UMBER_FILL, black, 0);
+    rot_put(c, b, UMBER_FILL, white, 0);
+    rot_put(c, b, UMBER_BORDER, black, 0)->p[0] = (float)line * c->scale;
+}
+
+static void draw(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    rot_shelf_box w = l->pile[0];
+    for (int i = 2; i > 0; i--) {
+        if (l->pile[i].w) {
+            rot_put(c, l->pile[i], UMBER_FILL, white, 0);
+            rot_put(c, l->pile[i], UMBER_BORDER, black, 0)->p[0] = 2 * c->scale;
+        }
+    }
+    plate(c, w, 2);
+    for (int i = 0; i < 5; i++) {
+        rot_put(c, rot_area(w.x + 5, w.y + 5 + i * 3, w.w - 10, 1), UMBER_FILL, black, 0);
+    }
+    rot_put(c, rot_expand(l->close, 3), UMBER_FILL, white, 0);
+    rot_put(c, l->close, c->hover == ROT_SHELF_CLOSE ? UMBER_FILL : UMBER_BORDER, black, 0)->p[0] =
+        roundf(1.5f * c->scale);
+    int tw = c->m->count >= 100 ? 94 : c->m->count >= 10 ? 76 : 64;
+    rot_shelf_box title = rot_area(w.x + 83 - tw / 2, w.y + 2, tw, 20);
+    rot_put(c, title, UMBER_FILL, white, 0);
+    rot_label(c, title, c->title, 20, 400, 0, black);
+    rot_draw_picture(c, 0, rot_area(w.x + 2, w.y + 24, 150, 100), 0, true);
+    rot_put(c, rot_area(w.x, w.y + 22, w.w, 2), UMBER_FILL, black, 0);
+    if (!l->rows) {
+        return;
+    }
+    for (size_t i = 0; i < l->rows; i++) {
+        bool active = l->first + i == l->selected;
+        plate(c, rot_expand(l->cards[i], active ? 5 : 2), active ? 3 : 2);
+        rot_draw_picture(c, l->first + i, l->cards[i], 0, !active);
+    }
+    if (l->terms.w) {
+        plate(c, l->terms, 2);
+        rot_label(c, l->terms, c->m->terms, 18, 400, 0, black);
+    }
+    plate(c, l->bar, 2);
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_control a = l->controls[i];
+        bool on = c->hover == a.action;
+        if (on) {
+            rot_put(c, a.box, UMBER_FILL, black, 0);
+        }
+        if (i) {
+            rot_put(c, rot_area(a.box.x, a.box.y, 2, a.box.h), UMBER_FILL, black, 0);
+        }
+        a.box.y += c->m->pressed == a.action ? 2 : 0;
+        rot_label(c, a.box, a.label, 21, 400, 0, on ? white : black);
+    }
+}
+
+static void caption(rot_canvas *c, float progress) {
+    rot_shelf_box b = c->l->hint;
+    int step = (int)(progress * 4);
+    uint32_t start = c->count;
+    plate(c, b, 2);
+    rot_label(c, b, c->hint, 20, 400, 0, black);
+    if (!step) {
+        return;
+    }
+    umber_cpu *cpu = ush_layer_cpu_target_cpu(c->target);
+    umber_frame f = {.commands = c->commands + start, .count = c->count - start};
+    int w = (int)roundf((float)(b.w + 4) * c->scale), h = (int)roundf((float)(b.h + 4) * c->scale);
+    uint8_t *pixels = calloc((size_t)w * (size_t)h, 4);
+    if (!pixels) {
+        return;
+    }
+    for (uint32_t i = start; i < c->count; i++) {
+        c->commands[i].x -= (float)b.x * c->scale;
+        c->commands[i].y -= (float)b.y * c->scale;
+    }
+    c->count = start;
+    if (umber_cpu_draw(cpu, &f, pixels, w, h)) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                uint8_t *p = pixels + 4 * (y * w + x);
+                p[0] = p[1] = p[2] = p[0] > 127 ? 255 : 0;
+                p[3] = p[3] > 127 && pattern[(y * (b.h + 4) / h) % 4][(x * (b.w + 4) / w) % 4] >= step * 4 ? 255 : 0;
+            }
+        }
+        uint32_t id = 64 + (uint32_t)step;
+        if (umber_cpu_set_image(cpu, id, w, h, pixels)) {
+            rot_put(c, rot_area(b.x, b.y, b.w + 4, b.h + 4), UMBER_IMAGE, white, 0)->ref = id;
+        }
+    }
+    free(pixels);
+}
+
+static void button(rot_canvas *c, rot_shelf_box b) {
+    rot_put(c, b, UMBER_FILL, white, 10);
+    rot_put(c, b, UMBER_BORDER, black, 10)->p[0] = 3 * c->scale;
+    rot_put(c, rot_expand(b, -5), UMBER_BORDER, black, 6)->p[0] = roundf(1.5f * c->scale);
+    rot_label(c, b, "Scroll", 21, 400, 0, black);
+}
+
+const rot_skin rot_bits = {
+    .name = "one-bit",
+    .faces = {{.data = fonts_Jersey15_Regular_ttf, .size = sizeof fonts_Jersey15_Regular_ttf, .weight = 400}},
+    .fonts = 1,
+    .margin = 9,
+    .closed = 196,
+    .start = 170,
+    .gap = 18,
+    .card_width = 150,
+    .center = 102,
+    .tail = 14,
+    .bar = 202,
+    .bar_height = 36,
+    .layout = layout,
+    .draw = draw,
+    .button = button,
+    .caption = caption,
+};

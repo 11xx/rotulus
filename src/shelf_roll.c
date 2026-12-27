@@ -1,0 +1,186 @@
+#include "shelf_skin.h"
+
+#include <math.h>
+#include <stdio.h>
+
+#include "shelf_fonts.h"
+
+static const uint32_t ink = 0xff1f2a3bU, red = 0xff1c2aa3U, vellum = 0xffd7eaf4U, edge = 0xffb6d5e6U;
+
+static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
+    int w = l->width < 234 ? l->width - 50 : 176, x = (l->width < 234 ? l->width : 234) / 2 - w / 2;
+    int end = l->rows ? l->height - 22 : 149;
+    l->pile[0] = rot_place(l, x - 22, 16, w + 44, 34);
+    l->pile[1] = rot_place(l, x, 42, w, end - 42);
+    l->pile[2] = rot_place(l, x - 20, end - 9, w + 40, 18);
+    int seal = m->count >= 100 ? 52 : 42;
+    l->badge = rot_place(l, x + 33 - seal / 2, 12, seal, 42);
+    if (l->rows) {
+        l->close = rot_place(l, 234, 15, 28, 28);
+        l->hint = rot_place(l, 232, 47, 240, 32);
+    }
+}
+
+static umber_command *grad(rot_canvas *c, rot_shelf_box b, int r, uint32_t a, uint32_t z) {
+    umber_command *k = rot_put(c, b, UMBER_GRADIENT, a, (float)r);
+    k->colour2 = z;
+    k->p[0] = 90;
+    return k;
+}
+
+static void shadow(rot_canvas *c, rot_shelf_box b, int r, int blur) {
+    b.y += 4;
+    rot_put(c, b, UMBER_SHADOW, 0x69000000U, (float)r)->p[0] = (float)blur * c->scale;
+}
+
+static void rod(rot_canvas *c, rot_shelf_box b) {
+    int y = b.y + b.h / 2;
+    rot_put(c, rot_area(b.x + 6, y - 4, b.w - 12, 8), UMBER_FILL, 0xff2b4574U, 2);
+    for (int i = 0; i < 2; i++) {
+        grad(c, rot_area(i ? b.x + b.w - 10 : b.x, y - 9, 10, 18), 4, 0xff3a5a8fU, 0xff1e3257U);
+    }
+    b.x += 18;
+    b.w -= 36;
+    shadow(c, b, b.h / 2, 9);
+    int half = (b.h * 4 + 5) / 10;
+    umber_command *k = grad(c, rot_area(b.x, b.y, b.w, half), 7, 0xff86b0c9U, 0xffe2f4fcU);
+    k->radii[2] = k->radii[3] = 0;
+    k = grad(c, rot_area(b.x, b.y + half, b.w, b.h - half), 7, 0xffe2f4fcU, 0xff5f92b0U);
+    k->radii[0] = k->radii[1] = 0;
+    rot_put(c, b, UMBER_BORDER, 0xcc527f9cU, 7)->p[0] = .75f * c->scale;
+}
+
+static void seal(rot_canvas *c, rot_shelf_box b) {
+    static const int bumps[][3] = {{0, 0, 19},   {-9, -9, 10}, {10, -7, 11}, {8, 10, 10},
+                                   {-10, 8, 11}, {0, 13, 8},   {1, -13, 9}};
+    shadow(c, rot_expand(b, -3), 18, 7);
+    for (size_t i = 0; i < 7; i++) {
+        int r = bumps[i][2];
+        rot_put(c, rot_area(b.x + 21 + bumps[i][0] - r, b.y + 21 + bumps[i][1] - r, 2 * r + b.w - 42, 2 * r),
+                UMBER_FILL, 0xff19249dU, (float)r);
+    }
+    b = rot_expand(b, -7);
+    grad(c, b, 14, 0xff111a7fU, 0xff2b3abdU)->p[0] = 60;
+    rot_put(c, b, UMBER_BORDER, 0xb34f60d9U, 14)->p[0] = c->scale;
+    b.y++;
+    rot_label(c, b, c->number, 19, 400, 0, 0xff0a115fU);
+    b.y--;
+    rot_label(c, b, c->number, 19, 400, 0, 0xffa8b9f3U);
+}
+
+static void slip(rot_canvas *c, rot_shelf_box b) {
+    shadow(c, b, 2, 9);
+    grad(c, b, 2, vellum, 0xffc4dfedU);
+    rot_put(c, b, UMBER_BORDER, 0xff6d9cb9U, 2)->p[0] = .75f * c->scale;
+}
+
+static void actions(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    slip(c, l->bar);
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_control a = l->controls[i];
+        rot_shelf_box b = a.box;
+        bool on = c->hover == a.action;
+        if (i) {
+            rot_put(c, rot_area(b.x, b.y + 8, 1, 18), UMBER_FILL, 0xff608fb0U, 0);
+        }
+        if (on) {
+            rot_put(c, rot_area(b.x + 12, b.y + 28, b.w - 24, 1), UMBER_FILL, red, 0);
+        }
+        b.y += c->m->pressed == a.action ? 2 : 0;
+        rot_label(c, b, a.label, 17, 400, on ? 0 : 1, on ? red : ink);
+    }
+    if (l->terms.w) {
+        slip(c, l->terms);
+        rot_label(c, l->terms, c->m->terms, 16, 400, 0, ink);
+    }
+    slip(c, l->close);
+    rot_label(c, l->close, "×", 20, 400, 0, c->hover == ROT_SHELF_CLOSE ? red : ink);
+}
+
+static void draw(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    rot_shelf_box s = l->pile[1];
+    shadow(c, s, 0, 16);
+    if (l->rows) {
+        actions(c);
+    }
+    grad(c, s, 0, edge, vellum)->p[0] = 0;
+    grad(c, rot_area(s.x + 60, s.y, s.w - 60, s.h), 0, vellum & 0xffffffU, edge)->p[0] = 0;
+    for (int i = 0; i < 2; i++) {
+        rot_put(c, rot_area(i ? s.x + s.w - 6 : s.x + 5, s.y, 1, s.h), UMBER_FILL, 0x591c2aa3U, 0);
+    }
+    for (size_t i = 0; i < (l->rows ? l->rows : 1); i++) {
+        rot_shelf_box b = l->rows ? l->cards[i] : rot_area(s.x + 13, l->top ? 55 : l->height - 135, s.w - 26, 80);
+        bool on = l->rows && l->first + i == l->selected;
+        rot_put(c, rot_expand(b, 3), UMBER_FILL, 0xfff0faffU, 0);
+        rot_draw_picture(c, l->rows ? l->first + i : 0, b, 0, false);
+        rot_put(c, rot_expand(b, 3), UMBER_BORDER, on ? red : 0xff5c8aa9U, 0)->p[0] = (on ? 3 : .8f) * c->scale;
+        if (i) {
+            int y = l->top ? b.y - 9 : b.y + b.h + 9;
+            grad(c, rot_area(s.x, y, s.w, 7), 0, 0x57345c7aU, 0x00345c7aU);
+            rot_put(c, rot_area(s.x, y, s.w, 1), UMBER_FILL, 0xcc456f8dU, 0);
+            for (int x = s.x + 9; x < s.x + s.w - 9; x += 12) {
+                rot_shelf_box stitch = rot_area(x, y - 5, 2, 11);
+                umber_command *k = rot_put(c, stitch, UMBER_TURN, 0, 0);
+                k->p[0] = 32;
+                k->ref = 1;
+                rot_put(c, stitch, UMBER_FILL, 0xf22c4a6bU, 1);
+            }
+        }
+    }
+    rod(c, l->pile[2]);
+    rod(c, l->pile[0]);
+    seal(c, l->badge);
+}
+
+static void caption(rot_canvas *c, float progress) {
+    rot_shelf_box b = c->l->hint;
+    bool left = c->l->left;
+    int dx = (int)((float)(b.w + 40) * progress);
+    int x = left ? b.x - 27 : b.x + b.w + 27;
+    c->clip[0] = left ? (int)roundf((float)x * c->scale) : 0;
+    c->clip[2] = (int)roundf((float)(left ? c->l->width : x) * c->scale);
+    c->clip[3] = (int)roundf((float)c->l->height * c->scale);
+    b.x += left ? -dx : dx;
+    uint32_t first = c->count;
+    slip(c, b);
+    snprintf(c->hint, sizeof c->hint, c->m->count == 1 ? "drag to take this picture" : "drag the roll to take all %s",
+             c->number);
+    rot_label(c, rot_area(left ? b.x + 40 : b.x + 8, b.y, b.w - 48, b.h), c->hint, 16, 400, 1, ink);
+    rot_label(c, rot_area(left ? b.x + 6 : b.x + b.w - 38, b.y, 32, b.h), left ? "☜" : "☞", 20, 400, 0, red);
+    for (uint32_t i = first; i < c->count; i++) {
+        c->commands[i].clip = 1;
+    }
+}
+
+static void button(rot_canvas *c, rot_shelf_box b) {
+    slip(c, b);
+    rot_arrow(c, red);
+    b.x += 9;
+    rot_label(c, b, "Scroll", 17, 400, 0, red);
+}
+
+const rot_skin rot_roll = {
+    .name = "roll",
+    .faces = {{.data = fonts_IMFellDWPica_Roman_ttf, .size = sizeof fonts_IMFellDWPica_Roman_ttf, .weight = 400},
+              {.data = fonts_IMFellDWPica_Italic_ttf,
+               .size = sizeof fonts_IMFellDWPica_Italic_ttf,
+               .weight = 400,
+               .family = 1}},
+    .fonts = 2,
+    .margin = 21,
+    .closed = 234,
+    .start = 71,
+    .gap = 18,
+    .card_width = 150,
+    .center = 117,
+    .tail = 40,
+    .bar = 205,
+    .inset = 4,
+    .bar_height = 42,
+    .layout = layout,
+    .draw = draw,
+    .button = button,
+    .caption = caption,
+};

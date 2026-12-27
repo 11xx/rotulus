@@ -50,8 +50,8 @@ bool rot_shelf_button_show(rot_shelf_button *button, rot_shelf_layer *layer, con
     }
     int x = position.x - bounds.x, y = position.y - bounds.y;
     /* Each button has one fixed location. A moving surface can cross an unrelated crop. */
-    if (v->target.surface && (strcmp(v->output.name, output->name) || v->left != x || v->top != y ||
-                              ush_layer_surface_is_closed(v->target.surface))) {
+    if (v->target.surface && (v->skin != layer->skin || strcmp(v->output.name, output->name) || v->left != x ||
+                              v->top != y || ush_layer_surface_is_closed(v->target.surface))) {
         if (v->drawn && !ush_layer_surface_is_closed(v->target.surface)) {
             v->drawn = false;
             v->target.captured = !strcmp(v->output.name, output->name);

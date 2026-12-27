@@ -28,6 +28,8 @@ rot_config rot_config_default(void) {
         .capture_copy = ROT_COPY_AUTO,
         .capture_notify = true,
         .shelf_enabled = true,
+        .shelf_hint = true,
+        .shelf_skin = "pills",
         .shelf_corner = "bottom-right",
         .text_ask_download = true,
         .max_age_hours = 24,
@@ -320,6 +322,21 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
                 set_err(err_buf, err_cap, "invalid shelf.enabled (true or false)", val);
                 return false;
             }
+            return true;
+        }
+        if (!strcmp(key, "hint")) {
+            if (!parse_bool_val(val, &cfg->shelf_hint)) {
+                set_err(err_buf, err_cap, "invalid shelf.hint (true or false)", val);
+                return false;
+            }
+            return true;
+        }
+        if (!strcmp(key, "skin")) {
+            if (strcmp(val, "pills") && strcmp(val, "one-bit") && strcmp(val, "roll")) {
+                set_err(err_buf, err_cap, "invalid shelf.skin", val);
+                return false;
+            }
+            memcpy(cfg->shelf_skin, val, strlen(val) + 1);
             return true;
         }
         if (!strcmp(key, "corner")) {

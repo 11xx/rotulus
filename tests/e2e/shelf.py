@@ -8,6 +8,7 @@ import re
 import signal
 import shutil
 import subprocess
+import sys
 import time
 from urllib.parse import unquote, urlparse
 
@@ -15,7 +16,15 @@ from selector import Drag, SCALE, ctl
 from snip import recent, rot
 from verify import decode_png_rgba, expected_doc_row_rgba
 
-W, H = int(1280 / SCALE), int(720 / SCALE)
+SKIN = sys.argv[1] if len(sys.argv) > 1 else "pills"
+ROLL = SKIN == "roll"
+BITS = SKIN == "one-bit"
+PW, PH = (2560, 1440) if SCALE == 2 else (1280, 720)
+W, H = int(PW / SCALE), int(PH / SCALE)
+HANDLE = 32 if ROLL else 80
+ROW = 121 if ROLL else 220 if BITS else 222
+GAP = 114 if SKIN == "pills" else 118
+CLOSE = (248, 29) if ROLL else (161, 137) if BITS else (168, 136)
 CORNER = f"{W-320},{H-320} 320x320"
 ELSEWHERE = "40,40 320x320"
 SHOTS = Path(f"shots-{SCALE}")
@@ -42,6 +51,12 @@ def pixels_in(region):
 
 
 def badge(width=W, height=H):
+    if ROLL:
+        data = pixels_in(f"{width-73},{height-42} 22x18")
+        return sum(r > 100 and g < 80 for r, g in zip(data[::3], data[1::3])) > 15
+    if BITS:
+        data = pixels_in(f"{width-165},{height-146} 128x16")
+        return data[::3].count(0) > 24
     data = pixels_in(f"{width-38},{height-144} 12x12")
     return sum(r < 40 and 100 < g < 170 and b > 220 for r, g, b in zip(data[::3], data[1::3], data[2::3])) > 15
 
@@ -77,11 +92,12 @@ def drag(p, single, items):
     receiver = subprocess.Popen(["./receiver", "one" if single else "all"], stdout=subprocess.PIPE)
     assert receiver.stdout.readline().strip() == b"READY"
     move(p, W - 100, H - 80)
+    move(p, W - 100, H - HANDLE)
     if single:
-        move(p, W - 112, H - 222)
+        move(p, W - 112, H - ROW)
     p.event(2, 272, 1)
     time.sleep(0.08)
-    move(p, W - 128, H - 222 if single else H - 80)
+    move(p, W - 128, H - ROW if single else H - HANDLE)
     move(p, 535, 120)
     move(p, 560, 125)
     shot("drag-one" if single else "drag-all")
@@ -111,10 +127,12 @@ def check_drag(p):
     time.sleep(0.3)
     shot("expanded")
     drag(p, True, items)
+    if SCALE == 2:
+        check_caption(p)
     drag(p, False, items)
     assert all(item["keep_until"] > time.time() * 1000 + 290000 for item in recent())
     move(p, W - 100, H - 80)
-    click(p, W - 168, H - 136)
+    click(p, W - CLOSE[0], H - CLOSE[1])
     until(lambda: not pid(), "close")
     assert len(recent()) == 3
     shelf = subprocess.Popen(["./rotulus", "shelf"])
@@ -146,6 +164,7 @@ def check_plain_shot(p):
         until(badge, "plain shot in pile")
         move(p, W - 100, H - 80)
         wait_label("Copy picture")
+        shot("plain")
         assert "Scroll" not in Path("labels").read_text().splitlines()
         assert b"namespace: rotulus-scroll-button" not in ctl("layers")
         assert recent() == [item]
@@ -153,7 +172,7 @@ def check_plain_shot(p):
             ["./rotulus", "scroll", "--replaces", "last", "--duration", "0.1"], capture_output=True
         )
         assert refused.returncode == 2 and b"--replaces" in refused.stderr
-        click(p, W - 168, H - 136)
+        click(p, W - CLOSE[0], H - CLOSE[1])
         until(lambda: not pid(), "close plain shot")
         if restart:
             assert shelf.wait(timeout=3) == 0
@@ -170,20 +189,22 @@ def check_card_actions(p):
     source = snip(ELSEWHERE)
     until(badge, "card actions")
     move(p, W - 100, H - 80)
-    move(p, W - 112, H - 222)
-    click(p, W - 410, H - 222)
+    move(p, W - 112, H - ROW)
+    move(p, W - 410, H - ROW)
+    shot("pointed")
+    click(p, W - 410, H - ROW)
     assert subprocess.check_output(["wl-paste", "-n", "-t", "image/png"]) == Path(source["path"]).read_bytes()
     wait_label("Copied")
     shot("picture-copied")
     locked = Path.home() / "locked"
     locked.mkdir(mode=0o500)
     rot("config", "set", "output.directory", str(locked))
-    click(p, W - 322, H - 222)
+    click(p, W - 322, H - ROW)
     wait_label("Could not save")
     shot("save-failed")
     assert "saved_path" not in recent()[0] and not list(locked.iterdir())
     rot("config", "set", "output.directory", "")
-    click(p, W - 322, H - 222)
+    click(p, W - 322, H - ROW)
     wait_label("Saved")
     shot("saved")
     until(lambda: recent()[0].get("saved_path"), "save from card")
@@ -192,15 +213,15 @@ def check_card_actions(p):
     store = Path(source["path"]).parent.parent
     store.chmod(0o500)
     try:
-        click(p, W - 410, H - 222)
+        click(p, W - 410, H - ROW)
         wait_label("Could not copy")
         shot("copy-failed")
-        click(p, W - 248, H - 222)
+        click(p, W - 248, H - ROW)
         wait_label("Could not remove")
         shot("remove-failed")
     finally:
         store.chmod(0o700)
-    click(p, W - 248, H - 222)
+    click(p, W - 248, H - ROW)
     until(lambda: not pid(), "remove from card")
     del os.environ["CHECK_LABELS"]
     assert not recent()
@@ -237,7 +258,9 @@ def check_text(p):
     until(lambda: calls.exists() and "status" in calls.read_text(), "checking provider")
     time.sleep(0.3)
     shot("download-disabled")
-    click(p, W - 584, H - 222)
+    assert "Enable text" not in Path("labels").read_text().splitlines()
+    click(p, W - 584, H - ROW)
+    assert b"capturing" not in subprocess.run(["./rotulus", "status"], capture_output=True).stdout
     assert not (home / "book").exists() and "enable" not in calls.read_text()
     clear()
     rot("config", "set", "text.ask_download", "true")
@@ -248,7 +271,7 @@ def check_text(p):
         move(p, W - 100, H - 80)
         wait_label("39 MB, MIT")
         (directory / "local.json").write_text(json.dumps(manifest | dict(offers=[offer | change])))
-        click(p, W - 584, H - 222)
+        click(p, W - 530, H - ROW)
         wait_label("Try again")
         assert "enable" not in calls.read_text()
         clear()
@@ -259,7 +282,7 @@ def check_text(p):
     time.sleep(0.5)
     wait_label("39 MB, MIT")
     shot("download-offer")
-    click(p, W - 584, H - 222)
+    click(p, W - 530, H - ROW)
     until(lambda: "enable" in calls.read_text(), "download button")
     wait_label("12 of 39 MB")
     shot("downloading")
@@ -280,7 +303,7 @@ def check_text(p):
     time.sleep(0.5)
     shot("text-ready")
     subprocess.run(["wl-copy", "other"], check=True)
-    click(p, W - 584, H - 222)
+    click(p, W - 530, H - ROW)
     until(lambda: paste() == "猫\n고양이", "copy ready text")
     assert calls.read_text().count("enable") == 1 and calls.read_text().count("serve") == 1
     clear()
@@ -331,7 +354,7 @@ def check_button(p):
 def check_pixels(p, client):
     move(p, 50, 60)
     side = int(320 * SCALE)
-    rows = [expected_doc_row_rgba(1280 - side, y, side) for y in range(720 - side, 720 + 128)]
+    rows = [expected_doc_row_rgba(PW - side, y, side) for y in range(PH - side, PH + 128)]
     expected = b"".join(rows[:side])
     source = snip(CORNER)
     reference = Path(source["path"]).read_bytes()
@@ -343,6 +366,10 @@ def check_pixels(p, client):
     print("20 overlapping snips and shot pixel exact")
     # These regions stop just short of hiding the pile, where a tilted card or its shadow would show.
     beside = [f"{W-291},{H-200} 100x200", f"{W-191},{H-262} 191x100", f"{W-240},{H-9} 240x9"]
+    if BITS:
+        beside += [f"{W-216},{H-75} 26x32", f"{W-100},{H-18} 64x8"]
+    elif ROLL:
+        beside += [f"{W-252},{H-46} 28x24", f"{W-100},{H-14} 64x8"]
     clean = []
     for region in beside:
         clear()
@@ -463,6 +490,26 @@ def check_selection(p):
     move(p, width - 100, height - 80)
     time.sleep(0.4)
 
+    if SKIN != "pills":
+
+        def frame(row):
+            return pixels_in(f"{width-188},{height-row-55} 166x110")
+        move(p, width - 112, height - ROW)
+        def settled():
+            pair = frame(ROW), frame(ROW + GAP)
+            time.sleep(.1)
+            return pair if pair == (frame(ROW), frame(ROW + GAP)) else None
+
+        selected, plain = until(settled, "initial selection not settled")
+        move(p, width - 112, height - ROW - GAP)
+        newest, middle = until(settled, "middle card not settled")
+        assert selected != newest and plain != middle
+        move(p, width - 112, height - ROW)
+        assert until(settled, "selection did not return") == (selected, plain)
+        clear()
+        print(f"scale {SCALE} unselected card matches fresh drawing")
+        return
+
     # Fractional scaling blends a thin blue edge with the paper behind it.
     def blue_pixels(data):
         return sum(b > 200 and b - r > 130 for r, b in zip(data[::3], data[2::3]))
@@ -502,9 +549,6 @@ def check_large(p):
     assert client.stdout.readline().startswith(b"READY 2560 1440 ")
     time.sleep(0.8)
     check_selection(p)
-    if SCALE == 2:
-        client.communicate(b"QUIT\n", timeout=3)
-        return
     timings = []
     for i in range(5):
         clear()
@@ -514,7 +558,7 @@ def check_large(p):
         start = p.drag()
         assert app.wait(timeout=4) == 0
         until(lambda: Path("drawn").exists() and Path("drawn").stat().st_size, "thumbnail")
-        timings.append(round((int(Path("drawn").read_text().splitlines()[0]) - start) / 1e6, 1))
+        timings.append(round((int(Path("drawn").read_text().split()[0]) - start) / 1e6, 1))
     print(f"scale {SCALE} cold release to drawn 1080p thumbnail ms {timings}")
     check_idle()
     if SCALE == 1.25:
@@ -548,11 +592,80 @@ def check_large(p):
     clear()
 
 
+def check_caption(p):
+    region = f"{W-326},{H-(84 if SKIN == 'pills' else 76 if ROLL else 60)} 80x20"
+
+    def capture():
+        return Path(rot("shot", "--geometry", region, "--format", "png")).read_bytes()
+
+    move(p, 50, 50)
+    time.sleep(.45)
+    clean = capture()
+    start = time.monotonic()
+    move(p, W - 100, H - 80)
+    move(p, W - 100, H - HANDLE)
+    time.sleep(.35)
+    shown = pixels_in(region)
+    drawn = Path("drawn")
+    drawn.write_text("")
+    time.sleep(max(0, start + 4.17 - time.monotonic()))
+    screenshot = subprocess.Popen(["grim", SHOTS / "leaving.png"])
+    time.sleep(0.04)
+    damages = [int(line.split()[2]) for line in drawn.read_text().splitlines()]
+    assert damages and 0 < max(damages) < 100000, damages
+    assert time.monotonic() < start + 4.35
+    assert capture() == clean
+    assert screenshot.wait(timeout=3) == 0
+    time.sleep(.6)
+    assert pixels_in(region) != shown and capture() == clean
+    check_idle()
+    print("drag hint left, captures during and after were exact")
+
+
+def corners(p):
+    move(p, 50, 50)
+    for geometry in ["70,10 184x320", "160,40 300x200", "320,80 300x200", "480,80 300x200"]:
+        snip(geometry)
+    owner = until(pid, "pile for corners")
+    for corner in ("bottom-right", "top-left", "top-right", "bottom-left"):
+        rot("config", "set", "shelf.corner", corner)
+        rot("shelf")
+        time.sleep(.45)
+        x = 110 if "left" in corner else W - 110
+        y = lambda d: d if "top" in corner else H - d
+        move(p, x, y(80))
+        time.sleep(.4)
+        move(p, x, y(ROW + GAP))
+        shot(corner)
+        move(p, W // 2, H // 2)
+        time.sleep(.45)
+    rot("config", "set", "shelf.corner", "bottom-right")
+    rot("config", "set", "shelf.hint", "false")
+    assert rot("config", "get", "shelf.hint") == "false"
+    rot("config", "set", "shelf.skin", "one-bit" if ROLL else "roll")
+    rot("shelf")
+    time.sleep(.5)
+    assert pid() == owner
+    move(p, W - 100, H - 80)
+    time.sleep(.5)
+    shot("switched")
+    rot("config", "set", "shelf.skin", SKIN)
+    rot("config", "set", "shelf.hint", "true")
+    snip(ELSEWHERE)
+    until(badge, "skin restored on capture")
+    assert pid() == owner
+    clear()
+
+
 def main():
     clear()
     assert rot("config", "get", "shelf.enabled") == "true"
     assert rot("config", "get", "shelf.corner") == "bottom-right"
-    for key in ["corner", "enabled"]:
+    assert rot("config", "get", "shelf.hint") == "true"
+    assert rot("config", "get", "shelf.skin") == "pills"
+    rot("config", "set", "shelf.skin", SKIN)
+    assert rot("config", "get", "shelf.skin") == SKIN
+    for key in ["corner", "enabled", "skin", "hint"]:
         assert (
             subprocess.run(
                 ["./rotulus", "config", "set", "shelf." + key, "bad"], capture_output=True
@@ -565,26 +678,39 @@ def main():
     p = Drag(W, H)
     assert ctl("eval", "hl.config({animations={enabled=true}})").strip() == b"ok"
     if SCALE == 2:
+        p.desktop = (640, 360)
         snip("40,40 200x120")
-        until(badge, "double scale")
-        move(p, W - 100, H - 80)
+        until(lambda: badge(640, 360), "double scale")
+        move(p, 540, 280)
         time.sleep(0.5)
-        shot("expanded")
-        assert b"640 290" in ctl("layers")
+        shot("small")
+        if SKIN == "pills":
+            assert b"640 290" in ctl("layers")
+        else:
+            assert b"640 " in ctl("layers")
         clear()
         client.communicate(b"QUIT\n", timeout=3)
         print("double-scale pile and expansion passed")
+        ctl("eval", 'hl.monitor({output="WAYLAND-1",mode="2560x1440@60",position="0x0",scale=2})')
+        time.sleep(.6)
+        p.desktop = W, H
+        client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert client.stdout.readline().startswith(b"READY 2560 1440 ")
+        time.sleep(.6)
+    if len(sys.argv) > 2 and sys.argv[2] == "pixels":
+        check_pixels(p, client)
+        check_failure()
+        client.communicate(b"QUIT\n", timeout=3)
         check_large(p)
         return
     check_drag(p)
     check_plain_shot(p)
     check_card_actions(p)
     check_button(p)
-    check_pixels(p, client)
-    check_failure()
+    if SCALE == 2:
+        corners(p)
     check_text(p)
     client.communicate(b"QUIT\n", timeout=3)
-    check_large(p)
 
 
 if __name__ == "__main__":

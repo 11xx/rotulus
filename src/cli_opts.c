@@ -199,6 +199,7 @@ void rot_cli_print_usage(void) {
          "    and licence before you click Enable text, then shows progress.\n"
          "    Scroll starts a fresh capture of the same region. The button appears beside the region\n"
          "    for up to five seconds if there is room.\n"
+         "    Choose one-bit or roll with shelf.skin. Set shelf.hint to false to hide the drag tip.\n"
          "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
          "  rotulus recent list|clear [--json]\n"
          "  rotulus recent path|save|copy|remove|protect ID [--json]\n"

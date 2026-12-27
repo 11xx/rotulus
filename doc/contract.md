@@ -41,7 +41,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
-- `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`).
+- `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`). Set `skin` to `"one-bit"` or `"roll"` to change the pile and Scroll button. The drag tip appears for four seconds each time the pile opens and pauses under the pointer. Set `hint = false` to hide it. The next capture or `rotulus shelf` applies these settings to an open pile.
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 

@@ -54,7 +54,10 @@ ush_status __wrap_ush_layer_cpu_target_draw(ush_layer_cpu_target *target, const 
                 clock_gettime(CLOCK_MONOTONIC, &ts);
                 FILE *log = fopen("drawn", "a");
                 assert(log);
-                fprintf(log, "%ld%09ld\n", ts.tv_sec, ts.tv_nsec);
+                ush_layer_cpu_stats stats;
+                ush_layer_cpu_target_stats(target, &stats);
+                fprintf(log, "%ld%09ld %llu %llu\n", ts.tv_sec, ts.tv_nsec, (unsigned long long)stats.last_draw_ns,
+                        (unsigned long long)stats.last_damage_pixels);
                 fclose(log);
                 if (getenv("CHECK_LABELS")) {
                     FILE *labels = fopen("labels.new", "w");

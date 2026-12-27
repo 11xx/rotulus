@@ -10,6 +10,7 @@ typedef struct rot_shelf_thumb {
     uint64_t used;
     rot_image image;
     bool uploaded;
+    int mono_height[2];
 } rot_shelf_thumb;
 
 typedef struct rot_shelf_images {
