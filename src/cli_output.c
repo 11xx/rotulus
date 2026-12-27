@@ -365,6 +365,14 @@ static bool emit_commit_stdout(const rot_cli_opts *opts, const rot_cli_result *r
     return fflush(stdout) == 0 && ferror(stdout) == 0;
 }
 
+/* The first error explains the result; a later one never hides it. */
+static void note_side_error(rot_cli_result *res, rot_status st, const char *message) {
+    if (res->error_status == ROT_OK) {
+        res->error_status = st;
+        res->error_message = message;
+    }
+}
+
 int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, const rot_row_source *source,
                            rot_cli_result *res, rot_image_format requested_fmt, const char *default_kind) {
     if (rot_sig_cancel_requested()) {
@@ -406,10 +414,15 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
             return 130;
         }
         if (st != ROT_OK) {
-            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
-            fprintf(stderr, "rotulus: failed writing strips (%s)\n", rot_status_name(st));
+            fprintf(stderr, "rotulus: failed writing strips (%s); saving the picture\n", rot_status_name(st));
+            cleanup_partial(NULL, false, opts->strips_dir, strip_count, NULL, false);
             rot_strips_free(strips);
-            return 2;
+            strips = NULL;
+            strip_count = 0U;
+            res->strips = NULL;
+            res->strips_dir = NULL;
+            res->strip_count = 0U;
+            note_side_error(res, st, "failed writing strips");
         }
     }
 
@@ -434,13 +447,13 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
 
     if (opts->result_json != NULL) {
         if (!write_json_file_atomic(opts->result_json, rot_cli_emit_json, res)) {
-            bool cancelled = rot_sig_cancel_requested();
-            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
-            if (!cancelled) {
-                fprintf(stderr, "rotulus: failed to write result JSON %s\n", opts->result_json);
+            if (rot_sig_cancel_requested()) {
+                cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+                rot_strips_free(strips);
+                return 130;
             }
-            rot_strips_free(strips);
-            return cancelled ? 130 : 2;
+            fprintf(stderr, "rotulus: failed to write result JSON %s; the picture is saved\n", opts->result_json);
+            note_side_error(res, ROT_ERR_IO, "failed to write result JSON");
         }
     }
 

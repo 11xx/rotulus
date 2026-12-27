@@ -703,7 +703,7 @@ static void run_pwrite_fault_op(const char *root, int op, io_fail_mode mode, int
             rot_canvas_close(c);
             break;
         }
-        assert(st == ROT_ERR_IO);
+        assert(st == (err == ENOSPC ? ROT_ERR_NO_SPACE : ROT_ERR_IO));
         hits += 1;
 
         for (int32_t tx = 0; tx < 6; ++tx) {
@@ -873,7 +873,7 @@ static void test_rlimit_fsize(const char *root) {
             }
             painted += 1;
         }
-        assert(st == ROT_ERR_IO);
+        assert(st == ROT_ERR_NO_SPACE);
         assert(painted >= 5 && painted < 12);
 
         /* Keep RLIMIT_FSIZE active: reading ALL painted tiles (spilled + dirty) must succeed with zero pwrites. */
@@ -994,7 +994,7 @@ static void test_append_ftruncate_rollback(const char *root) {
     rot_frame fr = {ROT_CANVAS_TILE, ROT_CANVAS_TILE, ROT_CANVAS_TILE * 4U, pix, false};
 
     arm_pwrite(1, IO_FAIL_SHORT_THEN_ERRNO, ENOSPC);
-    assert(rot_canvas_paint(c, &fr, 5 * ROT_CANVAS_TILE, 0, &vq) == ROT_ERR_IO);
+    assert(rot_canvas_paint(c, &fr, 5 * ROT_CANVAS_TILE, 0, &vq) == ROT_ERR_NO_SPACE);
     int fd = fault.last_pwrite_fd;
     assert(fault.pwrite_triggered && fd >= 0);
     fault_reset();

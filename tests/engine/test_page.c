@@ -933,7 +933,7 @@ static void test_post_spill_enospc_finish(void) {
         rot_frame f = doc_view(&d, 0U, y, 256U, 200U);
         rot_page_step prev = s;
         rot_status st = rot_page_add(page, &f, &s);
-        if (st == ROT_ERR_IO || st == ROT_ERR_NO_SPACE) {
+        if (st == ROT_ERR_NO_SPACE) {
             assert(s.event == prev.event && s.x == prev.x && s.y == prev.y);
             hit_err = true;
             break;

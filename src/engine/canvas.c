@@ -257,6 +257,10 @@ static rot_status resolve_spill_dir(const rot_canvas *c, char **out) {
     return ROT_OK;
 }
 
+static rot_status spill_errno_status(int err) {
+    return (err == ENOSPC || err == EDQUOT || err == EFBIG) ? ROT_ERR_NO_SPACE : ROT_ERR_IO;
+}
+
 static rot_status spill_open_file(rot_canvas *c) {
     if (c->spill_fd >= 0) {
         return ROT_OK;
@@ -276,8 +280,9 @@ static rot_status spill_open_file(rot_canvas *c) {
 #ifdef O_TMPFILE
     fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0 && errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOSYS && errno != EPERM) {
+        st = spill_errno_status(errno);
         free(dir);
-        return ROT_ERR_IO;
+        return st;
     }
 #endif
     if (fd < 0) {
@@ -297,9 +302,10 @@ static rot_status spill_open_file(rot_canvas *c) {
         memcpy(tmpl + dlen, tmpl_suffix, tlen + 1U);
         fd = mkostemp(tmpl, O_CLOEXEC);
         if (fd < 0) {
+            st = spill_errno_status(errno);
             free(tmpl);
             free(dir);
-            return ROT_ERR_IO;
+            return st;
         }
         if (unlink(tmpl) != 0) {
             close(fd);
@@ -336,7 +342,7 @@ static rot_status pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t of
             if (errno == EINTR) {
                 continue;
             }
-            return ROT_ERR_IO;
+            return spill_errno_status(errno);
         }
         if (n == 0) {
             return ROT_ERR_IO;

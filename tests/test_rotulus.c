@@ -11,6 +11,7 @@
 #include "session.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -633,6 +634,72 @@ static void test_commit_cancel_preserves_explicit_files(void) {
     free(rgba);
 }
 
+/* A picture that can be written outlives a failure to write its strips or its record. */
+static void test_commit_side_output_failure_keeps_picture(void) {
+    char tmp_dir[] = "/tmp/rotulus-side-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    uint32_t w = 320U;
+    uint32_t h = 240U;
+    uint8_t *rgba = calloc((size_t)w * h, 4U);
+    assert(rgba != NULL);
+    fill_pattern_rows(rgba, w, 0U, h, 444U);
+    mem_source ms = {.width = w, .height = h, .rgba = rgba};
+    rot_row_source src = {.width = w, .height = h, .has_unseen = false, .context = &ms, .read = mem_source_read};
+    rot_cli_part part = {.x = 0U, .y = 0U, .width = w, .height = h};
+
+    char json_as_dir[512];
+    char strips_as_file[512];
+    char res_json[512];
+    snprintf(json_as_dir, sizeof json_as_dir, "%s/taken", tmp_dir);
+    snprintf(strips_as_file, sizeof strips_as_file, "%s/not-a-dir", tmp_dir);
+    snprintf(res_json, sizeof res_json, "%s/result.json", tmp_dir);
+    assert(mkdir(json_as_dir, 0700) == 0);
+    write_text_file(strips_as_file, "ORIGINAL");
+
+    rot_config cfg = rot_config_default();
+    snprintf(cfg.output_dir, sizeof cfg.output_dir, "%s/pictures", tmp_dir);
+
+    rot_cli_opts json_opts = {.cmd = "scroll", .result_json = json_as_dir, .strip_max_height = 240U};
+    rot_cli_result json_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
+    assert(rot_cli_commit_capture(&json_opts, &cfg, &src, &json_res, ROT_FMT_PNG, "first") == 4);
+
+    rot_cli_opts strip_opts = {
+        .cmd = "scroll", .strips_dir = strips_as_file, .result_json = res_json, .strip_max_height = 240U};
+    rot_cli_result strip_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
+    assert(rot_cli_commit_capture(&strip_opts, &cfg, &src, &strip_res, ROT_FMT_PNG, "second") == 4);
+
+    char jbuf[4096];
+    read_text_file(res_json, jbuf, sizeof jbuf);
+    assert(strstr(jbuf, "\"strips\": []") != NULL && strstr(jbuf, "\"error\": {\"code\": ") != NULL);
+    read_text_file(strips_as_file, jbuf, sizeof jbuf);
+    assert(strcmp(jbuf, "ORIGINAL") == 0);
+
+    DIR *dir = opendir(cfg.output_dir);
+    assert(dir != NULL);
+    size_t pictures = 0U;
+    for (struct dirent *e = readdir(dir); e != NULL; e = readdir(dir)) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        char path[1024];
+        struct stat st = {0};
+        snprintf(path, sizeof path, "%s/%s", cfg.output_dir, e->d_name);
+        assert(stat(path, &st) == 0 && st.st_size > 0);
+        assert(unlink(path) == 0);
+        pictures += 1U;
+    }
+    closedir(dir);
+    assert(pictures == 2U);
+
+    rmdir(cfg.output_dir);
+    rmdir(json_as_dir);
+    unlink(strips_as_file);
+    unlink(res_json);
+    rmdir(tmp_dir);
+    free(rgba);
+}
+
 static uint8_t *build_two_mark_fixture(uint32_t w, uint32_t h0, uint32_t h1, uint32_t h2, uint32_t *out_mh,
                                        uint8_t **out_expected) {
     uint32_t mh = rot_mark_height(w, 1.0);
@@ -1054,6 +1121,7 @@ int main(void) {
     test_exclusive_default_filename_race();
     test_commit_strips_before_picture_and_json();
     test_commit_cancel_preserves_explicit_files();
+    test_commit_side_output_failure_keeps_picture();
     test_unmark_cli();
     test_doctor_and_help_cli();
     test_session_json_and_lifecycle();
