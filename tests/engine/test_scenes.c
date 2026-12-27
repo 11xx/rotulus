@@ -809,6 +809,58 @@ static void test_random_consistency_and_pointer_rules(void) {
     assert(jr.passed && jr.parts == 2U && jr.breaks == 1U && jr.diff_pixels == 0U && jr.false_joins == 0U);
 }
 
+static void test_table_scrolls(void) {
+    static const uint64_t seeds[] = {
+        UINT64_C(0x0cbf66dfa0007529),
+        UINT64_C(0x10eaaf6dce710421),
+        UINT64_C(0xb59fe9c0590b99d9),
+    };
+    sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
+    for (size_t i = 0; i < sizeof seeds / sizeof *seeds; ++i) {
+        char name[64];
+        sc_scene *sc = NULL;
+        assert(sc_random_open(seeds[i], name, sizeof name, &sc));
+        sc_result res = sc_run_scene_open(sc, &opts);
+        assert(res.passed);
+        sc_scene_close(sc);
+    }
+}
+
+static void test_flicker_placement(void) {
+    char name[64];
+    sc_scene *sc = NULL;
+    assert(sc_random_open(UINT64_C(0x334168a204977d6b), name, sizeof name, &sc));
+    const sc_spec *spec = sc_scene_spec(sc);
+    size_t stride = (size_t)spec->view_w * 4U;
+    uint8_t *pixels = malloc(stride * spec->view_h);
+    assert(pixels != NULL);
+    rot_frame frame = {
+        .width = spec->view_w,
+        .height = spec->view_h,
+        .stride = stride,
+        .pixels = pixels,
+    };
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step previous = {0};
+    size_t count = sc_scene_frame_count(sc);
+    assert(count >= 2U);
+    for (size_t i = 0; i < count; ++i) {
+        sc_scene_render_frame(sc, i, pixels, stride);
+        rot_page_step step = {0};
+        assert(rot_page_add(page, &frame, &step) == ROT_OK);
+        if (i == count - 1U) {
+            assert(previous.event == ROT_PAGE_FOLLOWED && step.event == ROT_PAGE_FOLLOWED);
+            assert(step.part == previous.part && step.x == previous.x);
+            assert(step.y - previous.y == sc_scene_step(sc, i).y - sc_scene_step(sc, i - 1U).y);
+        }
+        previous = step;
+    }
+    rot_page_close(page);
+    free(pixels);
+    sc_scene_close(sc);
+}
+
 static void test_linked_page_smoke(void) {
     static const char *const SMOKE[] = {"01_plain_down", "14_jump_no_overlap", "24_still_view", "35_real_wheel_60fps"};
     sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
@@ -827,6 +879,8 @@ int main(void) {
     test_short_join_credit();
     test_scorer_failures_and_diagnostics();
     test_random_consistency_and_pointer_rules();
+    test_table_scrolls();
+    test_flicker_placement();
     test_linked_page_smoke();
     puts("test_scenes: OK");
     return 0;
