@@ -10,6 +10,8 @@
 #include "cli_unmark.h"
 #include "config.h"
 #include "config_edit.h"
+#include "shelf.h"
+#include "shelf_socket.h"
 #include "text_provider.h"
 
 static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out) {
@@ -70,7 +72,14 @@ int main(int argc, char **argv) {
     }
 
     if (recent) {
-        return rot_cmd_recent(&opts, &cfg);
+        int result = rot_cmd_recent(&opts, &cfg);
+        if (!result && (!strcmp(opts.positional, "remove") || !strcmp(opts.positional, "clear"))) {
+            rot_shelf_notify(ROT_SHELF_REFRESH);
+        }
+        return result;
+    }
+    if (!strcmp(opts.cmd, "shelf")) {
+        return rot_cmd_shelf(&opts, &cfg);
     }
     rot_store_sweep(&cfg);
     if (text) {

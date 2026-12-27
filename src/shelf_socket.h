@@ -33,6 +33,7 @@ typedef struct rot_shelf_peer {
 typedef struct rot_shelf_bus {
     int listener, lock;
     rot_shelf_peer peers[ROT_SHELF_CLIENTS];
+    rot_rect existing_scroll;
     bool hidden, refresh, snip;
 } rot_shelf_bus;
 

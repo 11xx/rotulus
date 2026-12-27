@@ -28,6 +28,7 @@ typedef struct rot_cli_opts {
     bool enable;
     bool screen;
     bool save;
+    bool hide, show;
     const char *config_path;
     const char *geometry;
     const char *output;

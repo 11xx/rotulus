@@ -31,12 +31,13 @@ enum {
     CMD_RECENT = 1U << 8,
     CMD_CONFIG = 1U << 9,
     CMD_TEXT = 1U << 10,
+    CMD_SHELF = 1U << 11,
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
 #define CMD_ALL                                                                                                        \
     (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
-     CMD_CONFIG | CMD_TEXT)
+     CMD_CONFIG | CMD_TEXT | CMD_SHELF)
 
 typedef enum opt_id {
     OPT_CONFIG = 0,
@@ -73,6 +74,8 @@ typedef enum opt_id {
     OPT_PROVIDERS,
     OPT_ENABLE,
     OPT_REPLACES,
+    OPT_HIDE,
+    OPT_SHOW,
 } opt_id;
 
 typedef struct opt_spec {
@@ -83,6 +86,8 @@ typedef struct opt_spec {
 } opt_spec;
 
 static const opt_spec OPT_TABLE[] = {
+    {.name = "--hide", .id = OPT_HIDE, .cmds = CMD_SHELF},
+    {.name = "--show", .id = OPT_SHOW, .cmds = CMD_SHELF},
     {.name = "--monitor", .id = OPT_MONITOR, .takes_value = true, .cmds = CMD_SNIP},
     {.name = "--screen", .id = OPT_SCREEN, .cmds = CMD_SNIP},
     {.name = "--boxes", .id = OPT_BOXES, .takes_value = true, .cmds = CMD_SNIP},
@@ -127,7 +132,7 @@ static const opt_spec OPT_TABLE[] = {
 };
 
 void rot_cli_print_usage(void) {
-    puts("usage: rotulus <snip|recent|text|config|shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
+    puts("usage: rotulus <snip|shelf|recent|text|config|shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
          "  rotulus --version            print the release version\n"
          "  rotulus -h | --help          show this help\n"
          "  rotulus scroll               start a capture or finish the active one\n"
@@ -162,6 +167,9 @@ void rot_cli_print_usage(void) {
          "  rotulus snip [--geometry REGION | --monitor NAME | --screen | --boxes FILE|-] [--json]\n"
          "    --boxes reads X,Y WxH [label] lines. Click to pick a box.\n"
          "    --copy image|path|none (default image), --no-notify, --save for a permanent copy\n"
+         "  rotulus shelf [--hide | --show]  reopen or hide/show the corner pile\n"
+         "    Drag the pile for all PNGs, hover to drag one, copy, save, or remove. Close keeps files.\n"
+         "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
          "  rotulus recent list|clear or recent path|save|copy|remove|protect ID [--json]\n"
          "    ID accepts last. save accepts -o PATH. protect holds a dropped file for five minutes.\n"
          "  snip, shot and scroll use select.tool=own by default (slurp fallback).\n"
@@ -297,6 +305,9 @@ static uint32_t command_bit(const char *cmd) {
     if (!strcmp(cmd, "text")) {
         return CMD_TEXT;
     }
+    if (!strcmp(cmd, "shelf")) {
+        return CMD_SHELF;
+    }
     if (!strcmp(cmd, "snip")) {
         return CMD_SNIP;
     }
@@ -370,6 +381,12 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
     switch (spec->id) {
     case OPT_MONITOR:
         opts->monitor = val;
+        return 0;
+    case OPT_SHOW:
+        opts->show = true;
+        return 0;
+    case OPT_HIDE:
+        opts->hide = true;
         return 0;
     case OPT_SCREEN:
         opts->screen = true;
@@ -573,6 +590,10 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
     }
     if ((opts.geometry != NULL) + (opts.monitor != NULL) + (opts.boxes != NULL) + opts.screen > 1) {
         fprintf(stderr, "rotulus: choose only one snip region\n");
+        return 2;
+    }
+    if (opts.hide && opts.show) {
+        fprintf(stderr, "rotulus: choose --hide or --show\n");
         return 2;
     }
     if (opts.foreground && opts.has_duration) {

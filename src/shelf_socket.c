@@ -13,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { VERSION = 1, LIMIT_MS = 150 };
+enum { VERSION = 1, LIMIT_MS = 149 };
 
 int64_t rot_shelf_now(void) {
     struct timespec ts = {0};
@@ -201,6 +201,7 @@ static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
     }
     if (msg.op == ROT_SHELF_HIDE || msg.op == ROT_SHELF_SHOW) {
         bus->hidden = msg.op == ROT_SHELF_HIDE;
+        bus->refresh |= !bus->hidden;
     }
     peer->pending = msg.op != ROT_SHELF_SELECT;
 }
@@ -232,7 +233,7 @@ bool rot_shelf_intersects(rot_rect a, rot_rect b) {
 }
 
 bool rot_shelf_covered(const rot_shelf_bus *bus, rot_rect rect) {
-    if (bus->hidden) {
+    if (bus->hidden || rot_shelf_intersects(bus->existing_scroll, rect)) {
         return true;
     }
     for (size_t i = 0; i < ROT_SHELF_CLIENTS; i++) {

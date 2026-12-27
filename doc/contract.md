@@ -8,6 +8,7 @@ This document specifies the CLI, configuration, signal, strip, library, and JSON
 
 - `snip` selects a region, publishes a temporary PNG and prints its path. `--json` prints its item record.
 - `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
+- `shelf` opens the corner pile of recent pictures.
 - `recent` lists, saves, copies, protects and removes temporary pictures.
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
 - `shot`: capture one region immediately.
@@ -38,6 +39,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive `snip`, `shot` and `scroll` captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
 - `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
+- `[shelf]` sets `enabled` (default `true`) for automatic opening after a snip and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`).
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
@@ -64,7 +66,7 @@ The built-in selector dims each output outside the selection and shows its size 
 
 `snip --boxes` reads one logical rectangle per line in the form `X,Y WxH [label]` from a file or standard input (`-`). Click to select the first box containing the pointer, or drag for a custom region. With slurp, selection is restricted to the supplied boxes. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds.
 
-On release, the built-in selector gives up input and commits transparent buffers. Capture starts as soon as every output confirms presentation. The surfaces stay mapped through the first frame so closing animations cannot appear in the picture. A discarded clear or a two-second presentation timeout fails the capture. Direct geometry, monitor and desktop captures also use the first frame.
+On release, the built-in selector gives up input and commits transparent buffers. Capture starts as soon as each output touched by the region confirms presentation. The surfaces stay mapped through the first frame so closing animations cannot appear in the picture. A discarded clear or a two-second presentation timeout fails the capture. Direct geometry, monitor and desktop captures also use the first frame.
 
 With slurp, an earlier selection frame may fade out after the selector exits. Interactive slurp snips keep the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage.
 
@@ -89,6 +91,14 @@ If recent publication fails, a snip or temporary scroll saves a permanent PNG un
 The store discards items with unreadable records or missing pictures. Other numbered item schemas remain hidden and count toward the size limit. The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
 
 `scroll --replaces ID` uses the snip's region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the snip. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the snip in place. With a permanent destination, `--replaces` also publishes a recent PNG.
+
+## Capture shelf
+
+A published snip starts the shelf or wakes the existing one on the same Wayland display. Publication succeeds independently of the shelf. Run `rotulus shelf` to reopen it from recent pictures. The newest picture determines the output and sits on top. Hover to unfold the pile and use the wheel to reach older pictures. Drag the pile for all pictures or a card for one. Each card offers Copy picture, Save and Remove, using the corresponding `recent` actions. The close button keeps the pictures. The shelf exits on close or when the last picture expires or is removed. It takes no keyboard focus.
+
+Drags offer COPY and `text/uri-list` with PNG files in capture order, oldest first. One picture also offers `image/png`. Dragging reserves the files for five minutes. Dropping leaves them in the pile.
+
+Before selection the shelf hides on every output. Before a direct capture or after selection, `shot`, `snip` and `scroll` request a clear of the logical region over a same-user socket under `$XDG_RUNTIME_DIR`. The shelf clears intersecting views, including their shadows, with transparent buffers and empty input regions. It acknowledges after presentation on the affected output. The capture proceeds after at most 150 ms even if the shelf is unavailable, so an unresponsive shelf may remain visible. Closing the connection restores the views after the frame or when the scroll ends, including cancellation and process death. For other capture tools, use `rotulus shelf --hide` before capture and `rotulus shelf --show` afterwards. Both require a running shelf.
 
 ## Recognizing text
 

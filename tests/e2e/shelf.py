@@ -1,0 +1,318 @@
+"""Synthetic shelf captures and transfers inside the isolated Hyprland harness."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+from urllib.parse import unquote, urlparse
+
+from selector import Drag, SCALE, ctl
+from snip import recent, rot
+from verify import decode_png_rgba, expected_doc_row_rgba
+
+W, H = int(1280 / SCALE), int(720 / SCALE)
+CORNER = f"{W-320},{H-320} 320x320"
+ELSEWHERE = "40,40 320x320"
+SHOTS = Path(f"shots-{SCALE}")
+SHOTS.mkdir(exist_ok=True)
+
+
+def until(test, what, seconds=3):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = test()
+        if result:
+            return result
+        time.sleep(0.02)
+    raise AssertionError(what)
+
+
+def pid():
+    match = re.search(rb"namespace: rotulus-shelf, pid: (\d+)", ctl("layers"))
+    return int(match[1]) if match else None
+
+
+def badge():
+    pixels = subprocess.check_output(["grim", "-g", f"{W-38},{H-144} 12x12", "-t", "ppm", "-"])
+    data = pixels.split(b"\n", 3)[3]
+    return sum(r < 40 and 100 < g < 170 and b > 220 for r, g, b in zip(data[::3], data[1::3], data[2::3])) > 15
+
+
+def shot(name):
+    subprocess.check_call(["grim", SHOTS / (name + ".png")])
+
+
+def snip(geometry):
+    return json.loads(rot("snip", "--json", "--geometry", geometry))
+
+
+def clear():
+    rot("recent", "clear")
+    until(lambda: not pid(), "shelf did not exit")
+    time.sleep(0.4)
+
+
+def move(p, x, y):
+    p.position(x, y)
+    time.sleep(0.12)
+
+
+def click(p, x, y):
+    move(p, x, y)
+    p.event(2, 272, 1)
+    time.sleep(0.07)
+    p.event(2, 272, 0)
+    time.sleep(0.18)
+
+
+def drag(p, single, items):
+    receiver = subprocess.Popen(["./receiver", "one" if single else "all"], stdout=subprocess.PIPE)
+    assert receiver.stdout.readline().strip() == b"READY"
+    move(p, W - 100, H - 80)
+    if single:
+        move(p, W - 112, H - 222)
+    p.event(2, 272, 1)
+    time.sleep(0.08)
+    move(p, W - 128, H - 222 if single else H - 80)
+    move(p, 535, 120)
+    move(p, 560, 125)
+    shot("drag-one" if single else "drag-all")
+    p.event(2, 272, 0)
+    assert receiver.wait(timeout=3) == 0
+    expected = items[-1:] if single else items
+    paths = [Path(item["path"]) for item in expected]
+    raw = Path("received.uris").read_bytes()
+    assert raw.endswith(b"\r\n")
+    assert [Path(unquote(urlparse(line).path)) for line in raw.decode().split("\r\n")[:-1]] == paths
+    for path, item in zip(paths, expected):
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == item["digest"]
+    if single:
+        assert Path("received.png").read_bytes() == paths[0].read_bytes()
+    assert len(recent()) == 3
+    time.sleep(0.45)
+
+
+def check_drag(p):
+    items = [snip(f"{i*140},100 320x240") for i in range(3)]
+    until(badge, "no pile")
+    time.sleep(0.4)
+    rot("shelf")
+    assert ctl("layers").count(b"namespace: rotulus-shelf,") == 1
+    shot("collapsed")
+    move(p, W - 100, H - 80)
+    time.sleep(0.3)
+    shot("expanded")
+    drag(p, True, items)
+    drag(p, False, items)
+    assert all(item["keep_until"] > time.time() * 1000 + 290000 for item in recent())
+    move(p, W - 100, H - 80)
+    click(p, W - 168, H - 136)
+    until(lambda: not pid(), "close")
+    assert len(recent()) == 3
+    shelf = subprocess.Popen(["./rotulus", "shelf"])
+    until(badge, "reopen")
+    rot("shelf", "--hide")
+    assert not badge()
+    shot("hidden")
+    rot("shelf", "--show")
+    until(badge, "show")
+    clear()
+    assert shelf.wait(timeout=2) == 0
+    print("one and three files, PNG bytes, order, protection, close and reopen passed")
+
+
+def check_pixels(p, client):
+    move(p, 50, 60)
+    side = int(320 * SCALE)
+    rows = [expected_doc_row_rgba(1280 - side, y, side) for y in range(720 - side, 720 + 128)]
+    expected = b"".join(rows[:side])
+    source = snip(CORNER)
+    reference = Path(source["path"]).read_bytes()
+    assert decode_png_rgba(Path(source["path"])) == (side, side, expected)
+    for _ in range(20):
+        until(badge, "pile before snip")
+        assert Path(snip(CORNER)["path"]).read_bytes() == reference
+    assert Path(rot("shot", "--geometry", CORNER, "--format", "png")).read_bytes() == reference
+    print("20 overlapping snips and shot pixel exact")
+    Path("patterns").write_bytes(b"".join(b"".join(rows[i : i + side]) for i in range(0, 129, 16)))
+    Path("frames").unlink(missing_ok=True)
+    for how, geom in [("finish", CORNER), ("cancel", CORNER), ("kill", CORNER), ("elsewhere", ELSEWHERE)]:
+        until(badge, "pile before scroll")
+        Path("ready").unlink(missing_ok=True)
+        env = dict(os.environ, CHECK_FRAMES="1") if how == "finish" else None
+        scroll = subprocess.Popen(
+            [
+                "./rotulus",
+                "scroll",
+                "--geometry",
+                geom,
+                "--foreground",
+                "--ready-file",
+                "ready",
+                "--no-overlay",
+                "--json",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+        )
+        until(lambda: Path("ready").exists(), "scroll did not start")
+        assert badge() == (how == "elsewhere"), how
+        if how == "finish":
+            shot("scroll-hidden")
+            for offset in range(16, 129, 16):
+                client.stdin.write(f"VIEW 0 {offset}\n".encode())
+                client.stdin.flush()
+                assert client.stdout.readline()
+                time.sleep(0.09)
+            scroll.send_signal(signal.SIGUSR1)
+            assert scroll.wait(timeout=5) == 0
+            frames = Path("frames").stat().st_size
+            assert frames >= 5
+            print(f"{frames} scroll frames checked before stitching")
+        else:
+            scroll.send_signal(signal.SIGKILL if how == "kill" else signal.SIGTERM)
+            assert scroll.wait(timeout=3) == (-9 if how == "kill" else 130)
+        until(badge, "pile did not return after " + how)
+    print("finish, cancel, killed scroll and non-intersecting scroll passed")
+    clear()
+    Path("ready").unlink(missing_ok=True)
+    scroll = subprocess.Popen(
+        ["./rotulus", "scroll", "--geometry", CORNER, "--foreground", "--ready-file", "ready", "--no-overlay"]
+    )
+    until(lambda: Path("ready").exists(), "scroll before shelf")
+    snip(ELSEWHERE)
+    time.sleep(0.5)
+    assert not badge()
+    scroll.kill()
+    scroll.wait(timeout=3)
+    until(badge, "pending snip after scroll")
+    print("new shelf waited for a running scroll")
+    clear()
+
+
+def check_failure():
+    snip(ELSEWHERE)
+    owner = until(pid, "shelf for timeout")
+    until(badge, "pile before stall")
+    os.kill(owner, signal.SIGSTOP)
+    start = time.monotonic()
+    snip(ELSEWHERE)
+    stalled = (time.monotonic() - start) * 1000
+    waited = int(Path("wait").read_text()) / 1e6
+    assert 140 <= waited <= 153, waited
+    assert stalled < 260, stalled
+    start = time.monotonic()
+    app = subprocess.Popen(
+        ["./rotulus", "shot", "--geometry", ELSEWHERE, "--format", "png"], stdout=subprocess.PIPE
+    )
+    time.sleep(0.03)
+    os.kill(owner, signal.SIGKILL)
+    assert app.wait(timeout=2) == 0
+    killed = (time.monotonic() - start) * 1000
+    assert killed < 150, killed
+    print(
+        f"shelf wait {waited:.2f} ms, whole command with stopped shelf {stalled:.1f} ms, killed in flight {killed:.1f} ms"
+    )
+    clear()
+
+
+def check_idle():
+    owner = until(pid, "shelf for idle")
+    time.sleep(0.8)
+    proc = Path(f"/proc/{owner}")
+    before = sum(map(int, (proc / "stat").read_text().split()[13:15]))
+    usage = (proc / "smaps_rollup").read_text()
+    rss = re.search(r"Rss:\s+(\d+)", usage)[1]
+    private = sum(int(i) for i in re.findall(r"Private_(?:Dirty|Clean):\s+(\d+)", usage))
+    switches = lambda: int(re.search(r"\nvoluntary_ctxt_switches:\s+(\d+)", (proc / "status").read_text())[1])
+    first = switches()
+    time.sleep(1)
+    after = sum(map(int, (proc / "stat").read_text().split()[13:15]))
+    print(
+        f"RSS {rss} KiB private {private} KiB, idle {after-before} ticks, {switches()-first} voluntary switches/s"
+    )
+    assert before == after and switches() == first
+
+
+def check_large(p):
+    from snip import wait_for_selector
+
+    ctl("eval", f'hl.monitor({{output="WAYLAND-1",mode="2560x1440@60",position="0x0",scale={SCALE}}})')
+    time.sleep(0.6)
+    p.desktop = int(2560 / SCALE), int(1440 / SCALE)
+    p.region = 80, 60, int(1920 / SCALE), int(1080 / SCALE)
+    client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert client.stdout.readline().startswith(b"READY 2560 1440 ")
+    time.sleep(0.8)
+    timings = []
+    for i in range(5):
+        clear()
+        Path("drawn").unlink(missing_ok=True)
+        app = subprocess.Popen(["./rotulus", "snip"], stdout=subprocess.PIPE)
+        wait_for_selector(app, b"rotulus-select")
+        start = p.drag()
+        assert app.wait(timeout=4) == 0
+        until(lambda: Path("drawn").exists() and Path("drawn").stat().st_size, "thumbnail")
+        timings.append(round((int(Path("drawn").read_text().splitlines()[0]) - start) / 1e6, 1))
+    print(f"scale {SCALE} cold release to drawn 1080p thumbnail ms {timings}")
+    check_idle()
+    if SCALE == 1.25:
+        ctl("eval", 'hl.monitor({output="second",mode="2560x1440@165",position="2048x0",scale=1})')
+        ctl("output", "create", "headless", "second")
+        time.sleep(0.6)
+        print([line for line in ctl("monitors").decode().splitlines() if "2560x" in line or "scale:" in line])
+
+        def on_second():
+            return (
+                b"namespace: rotulus-shelf,"
+                in ctl("layers").partition(b"Monitor second:")[2].split(b"Monitor ")[0]
+            )
+
+        snip("2160,60 320x320")
+        until(on_second, "pile did not follow the capture")
+        ctl("dispatch", 'hl.dsp.dpms({action="disable",monitor="second"})')
+        time.sleep(0.4)
+        assert b"dpmsStatus: 0" in ctl("monitors")
+        p.desktop = 4608, 1440
+        p.region = 80, 60, 320, 240
+        app = subprocess.Popen(["./rotulus", "snip"], stdout=subprocess.PIPE)
+        wait_for_selector(app, b"rotulus-select")
+        start = p.drag()
+        assert app.wait(timeout=3) == 0
+        print(f"sleeping second output, release to snip {(time.monotonic_ns()-start)/1e6:.1f} ms")
+        until(lambda: pid() and not on_second(), "shelf did not move to awake output")
+        ctl("output", "remove", "second")
+        time.sleep(0.4)
+    client.communicate(b"QUIT\n", timeout=3)
+    clear()
+
+
+def main():
+    clear()
+    assert rot("config", "get", "shelf.enabled") == "true"
+    assert rot("config", "get", "shelf.corner") == "bottom-right"
+    for key in ["corner", "enabled"]:
+        assert (
+            subprocess.run(
+                ["./rotulus", "config", "set", "shelf." + key, "bad"], capture_output=True
+            ).returncode
+            == 2
+        )
+    client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert client.stdout.readline().startswith(b"READY")
+    time.sleep(0.4)
+    p = Drag(W, H)
+    assert ctl("eval", "hl.config({animations={enabled=true}})").strip() == b"ok"
+    check_drag(p)
+    check_pixels(p, client)
+    check_failure()
+    client.communicate(b"QUIT\n", timeout=3)
+    check_large(p)
+
+
+if __name__ == "__main__":
+    main()

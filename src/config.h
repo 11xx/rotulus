@@ -22,6 +22,8 @@ typedef struct rot_config {
     bool select_slurp;
     rot_copy_mode snip_copy;
     bool snip_notify;
+    bool shelf_enabled;
+    char shelf_corner[13];
     char text_languages[1024];
     char text_provider[258];
     bool text_ask_download;

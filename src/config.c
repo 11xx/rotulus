@@ -25,6 +25,8 @@ rot_config rot_config_default(void) {
         .marks = true,
         .snip_copy = ROT_COPY_IMAGE,
         .snip_notify = true,
+        .shelf_enabled = true,
+        .shelf_corner = "bottom-right",
         .text_ask_download = true,
         .max_age_hours = 24,
         .max_mb = 500,
@@ -293,6 +295,24 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     }
     if (strcmp(section, "output") == 0) {
         return apply_output_kv(cfg, key, val, err_buf, err_cap);
+    }
+    if (!strcmp(section, "shelf")) {
+        if (!strcmp(key, "enabled")) {
+            if (!parse_bool_val(val, &cfg->shelf_enabled)) {
+                set_err(err_buf, err_cap, "invalid shelf.enabled (true or false)", val);
+                return false;
+            }
+            return true;
+        }
+        if (!strcmp(key, "corner")) {
+            if (strcmp(val, "bottom-right") && strcmp(val, "bottom-left") && strcmp(val, "top-right") &&
+                strcmp(val, "top-left")) {
+                set_err(err_buf, err_cap, "invalid shelf.corner", val);
+                return false;
+            }
+            memcpy(cfg->shelf_corner, val, strlen(val) + 1);
+            return true;
+        }
     }
     if (!strcmp(section, "text")) {
         if (!strcmp(key, "languages")) {

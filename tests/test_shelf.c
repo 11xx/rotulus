@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "shelf_socket.h"
+#include "shelf_layout.h"
 
 static void messages(void) {
     int fds[2];
@@ -75,7 +76,37 @@ static void states(void) {
     assert(!chdir(dir) && !unlink("rotulus-shelf-test.sock.lock") && !chdir("../..") && !rmdir(dir));
 }
 
+static void layout(void) {
+    rot_item items[14] = {0};
+    json_t *record = json_pack("{s:i,s:i}", "width", 640, "height", 360);
+    for (size_t i = 0; i < 14; i++) {
+        items[i].record = record;
+    }
+    const char *corners[] = {"top-left", "bottom-left", "top-right", "bottom-right"};
+    for (size_t i = 0; i < 4; i++) {
+        rot_shelf_model model = {.items = items, .count = 14};
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &model, 1280, 720, corners[i]);
+        size_t idx = 0;
+        assert(!l.rows && rot_shelf_hit(&l, l.pile.x + 40, l.pile.y + 40, &idx) == ROT_SHELF_PILE);
+        assert(rot_shelf_hit(&l, 0, 0, &idx) == ROT_SHELF_NONE);
+        model.expanded = true;
+        model.first = 13;
+        rot_shelf_arrange(&l, &model, 1024, 576, corners[i]);
+        assert(l.rows == 3 && l.first == 11 && l.selected == 11);
+        assert(rot_shelf_hit(&l, l.cards[2].x + 20, l.cards[2].y + 20, &idx) == ROT_SHELF_CARD && idx == 13);
+        assert(rot_shelf_hit(&l, l.close.x + 10, l.close.y + 10, &idx) == ROT_SHELF_CLOSE);
+        assert(l.bar.x >= 0 && l.bar.x + l.bar.w <= l.width);
+        for (size_t j = 0; j < l.actions; j++) {
+            rot_shelf_control c = l.controls[j];
+            assert(rot_shelf_hit(&l, c.box.x + 5, c.box.y + 5, &idx) == c.action);
+        }
+    }
+    json_decref(record);
+}
+
 int main(void) {
+    layout();
     messages();
     states();
     puts("shelf tests passed");

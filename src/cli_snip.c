@@ -12,6 +12,7 @@
 #include "cli_text.h"
 #include "clipboard.h"
 #include "selector.h"
+#include "shelf.h"
 #include "shelf_socket.h"
 #include "wayland_capture_internal.h"
 
@@ -137,7 +138,7 @@ static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, r
     }
 }
 
-static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *item) {
+static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *item, rot_image *preview) {
     rot_wl_capture *wl = NULL;
     if (rot_wl_open(&wl) != ROT_OK) {
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
@@ -176,6 +177,9 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
             st = ROT_ERR_OVERFLOW;
         } else if (rot_store_begin(cfg, &src, &origin, false, &store, item)) {
             rot_store_finish(&store, cfg, item, true);
+            if (cfg->shelf_enabled && shelf < 0) {
+                rot_shelf_thumbnail(src, preview);
+            }
         } else if (rot_store_fallback(&src, &origin, false, item)) {
             rc = 4;
         } else {
@@ -202,11 +206,16 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
     }
     rot_sig_install();
     rot_item item = {0};
-    int rc = capture(opts, cfg, &item);
+    rot_image preview = {0};
+    int rc = capture(opts, cfg, &item, &preview);
     rot_sig_close();
     if (!item.record) {
         return rc;
     }
+    if (item.id[0] && cfg->shelf_enabled) {
+        rot_shelf_publish(opts, cfg, item.id, preview);
+    }
+    rot_image_free(&preview);
     if (!opts->text) {
         (void)rot_clipboard_copy(&item, mode, true);
     }

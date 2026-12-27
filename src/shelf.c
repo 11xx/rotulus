@@ -1,0 +1,424 @@
+#define _GNU_SOURCE
+#include "shelf.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/pidfd.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <linux/input-event-codes.h>
+
+#include "session.h"
+#include "shelf_drag.h"
+#include "shelf_draw.h"
+
+typedef struct shelf {
+    rot_config cfg;
+    const char *config_path;
+    rot_shelf_bus bus;
+    rot_shelf_layer layer;
+    rot_shelf_view pile;
+    rot_shelf_images images;
+    rot_shelf_layout layout;
+    rot_shelf_model model;
+    rot_item *items;
+    rot_shelf_action hover, pressed;
+    int press_x, press_y, pointer_x, pointer_y;
+    int64_t collapse, expiry;
+    bool dirty, dragging, done;
+    pid_t child;
+    int child_fd, scroll_fd;
+} shelf;
+
+static void free_items(shelf *s) {
+    for (size_t i = 0; i < s->model.count; i++) {
+        json_decref(s->items[i].record);
+    }
+    free(s->items);
+    s->items = NULL;
+    s->model = (rot_shelf_model){0};
+}
+
+static bool refresh(shelf *s) {
+    rot_store store = {0};
+    if (!rot_store_open(&store, &s->cfg)) {
+        return false;
+    }
+    rot_item *items = calloc(store.count, sizeof *items);
+    if (store.count && !items) {
+        rot_store_close(&store);
+        return false;
+    }
+    size_t n = 0;
+    int64_t age = (int64_t)s->cfg.max_age_hours * 3600000;
+    s->expiry = INT64_MAX;
+    for (size_t i = 0; i < store.count; i++) {
+        rot_item item = store.items[i];
+        if (item.hidden) {
+            continue;
+        }
+        items[n++] = item;
+        json_incref(item.record);
+        int64_t created = json_integer_value(json_object_get(item.record, "created_at"));
+        if (created < INT64_MAX - age && created + age < s->expiry) {
+            s->expiry = created + age;
+        }
+    }
+    rot_store_close(&store);
+    bool expanded = s->model.expanded;
+    free_items(s);
+    s->items = items;
+    s->model = (rot_shelf_model){.items = items, .count = n, .expanded = expanded};
+    s->pressed = ROT_SHELF_NONE;
+    s->dirty = true;
+    s->bus.refresh = false;
+    s->bus.snip = false;
+    return true;
+}
+
+static bool choose_output(shelf *s, ush_layer_output_info *out) {
+    const char *names = rot_item_string(s->items, "outputs");
+    rot_rect r = {0};
+    rot_cli_parse_geometry(rot_item_string(s->items, "geometry"), &r);
+    uint64_t best = 0;
+    bool found = false;
+    for (size_t i = 0; i < ush_layer_output_count(s->layer.host); i++) {
+        ush_layer_output_info o;
+        if (!ush_layer_output_info_at(s->layer.host, i, &o) || o.logical_w < 196 || o.logical_h < 176 ||
+            o.logical_w > INT_MAX || o.logical_h > INT_MAX) {
+            continue;
+        }
+        int64_t x = (int64_t)r.x - o.logical_x, y = (int64_t)r.y - o.logical_y;
+        int64_t w = (x + r.width < o.logical_w ? x + r.width : o.logical_w) - (x > 0 ? x : 0);
+        int64_t h = (y + r.height < o.logical_h ? y + r.height : o.logical_h) - (y > 0 ? y : 0);
+        uint64_t area = w > 0 && h > 0 ? (uint64_t)w * (uint64_t)h : 0;
+        size_t len = strlen(o.name);
+        if (len && !strncmp(names, o.name, len) && names[len] == '@' && !area) {
+            area = 1;
+        }
+        if (!found || area > best) {
+            best = area;
+            *out = o;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static bool same_output(const ush_layer_output_info *a, const ush_layer_output_info *b) {
+    return !strcmp(a->name, b->name) && a->logical_x == b->logical_x && a->logical_y == b->logical_y &&
+           a->logical_w == b->logical_w && a->logical_h == b->logical_h;
+}
+
+static bool arrange(shelf *s) {
+    ush_layer_output_info output = {0};
+    if (!choose_output(s, &output)) {
+        return false;
+    }
+    rot_shelf_view *v = &s->pile;
+    if (v->target.surface && (!same_output(&v->output, &output) || ush_layer_surface_is_closed(v->target.surface))) {
+        if (!ush_layer_surface_is_closed(v->target.surface)) {
+            rot_shelf_clear(&s->layer, &v, 1, &s->bus);
+        }
+        rot_shelf_view_close(v);
+        for (size_t i = 0; i < sizeof s->images.slots / sizeof *s->images.slots; i++) {
+            s->images.slots[i].uploaded = false;
+        }
+        s->model.expanded = false;
+        s->dirty = true;
+    }
+    if (!s->dirty && v->target.surface) {
+        return true;
+    }
+    const char *corner = s->cfg.shelf_corner;
+    rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, corner);
+    s->model.selected = s->layout.selected;
+    s->model.first = s->layout.first;
+    int w = s->layout.width, h = s->layout.height;
+    int left = strstr(corner, "-left") ? 0 : (int)output.logical_w - w;
+    int top = !strncmp(corner, "top-", 4) ? 0 : (int)output.logical_h - h;
+    if (!v->target.surface) {
+        ush_layer_rect bounds = {.x = left, .y = top, .width = w, .height = h};
+        return rot_shelf_view_open(&s->layer, v, &output, bounds, "rotulus-shelf");
+    }
+    v->left = left;
+    v->top = top;
+    return ush_layer_surface_request_geometry(v->target.surface, left, top, (uint32_t)w, (uint32_t)h) == USH_OK;
+}
+
+static void drag_event(void *data, ush_layer_drag_event event) {
+    shelf *s = data;
+    if (event == USH_LAYER_DRAG_FINISHED || event == USH_LAYER_DRAG_CANCELLED) {
+        s->dragging = false;
+        s->collapse = rot_shelf_now() + 250;
+    }
+}
+
+static void run_action(shelf *s, rot_shelf_action action) {
+    if (action == ROT_SHELF_CLOSE) {
+        s->done = true;
+        return;
+    }
+    if (s->child || s->layout.selected >= s->model.count) {
+        return;
+    }
+    const rot_item *item = &s->items[s->layout.selected];
+    const char *op = action == ROT_SHELF_COPY     ? "copy"
+                     : action == ROT_SHELF_SAVE   ? "save"
+                     : action == ROT_SHELF_REMOVE ? "remove"
+                                                  : NULL;
+    if (!op) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/proc/self/exe", "rotulus", "recent", op, item->id, s->config_path ? "--config" : NULL, s->config_path,
+              (char *)NULL);
+        _exit(2);
+    }
+    if (pid > 0) {
+        s->child = pid;
+        s->child_fd = pidfd_open(pid, 0);
+    }
+}
+
+static void pointer(void *data, const ush_layer_pointer_event *ev) {
+    shelf *s = data;
+    if (!s->pile.drawn || ev->surface != s->pile.target.surface || s->dragging || !s->model.count) {
+        return;
+    }
+    if (ev->kind == USH_LAYER_POINTER_LEAVE) {
+        s->collapse = rot_shelf_now() + 300;
+        s->hover = ROT_SHELF_NONE;
+        s->pressed = ROT_SHELF_NONE;
+        s->dirty = true;
+        return;
+    }
+    s->collapse = 0;
+    if (ev->kind == USH_LAYER_POINTER_ENTER) {
+        ush_layer_set_cursor_shape(s->layer.host, ev->serial, USH_LAYER_CURSOR_GRAB);
+        s->model.expanded = true;
+        s->dirty = true;
+    }
+    /* A button carries the last motion coordinates, even if expansion moved the surface. */
+    if (ev->kind == USH_LAYER_POINTER_ENTER || ev->kind == USH_LAYER_POINTER_MOTION) {
+        s->pointer_x = s->pile.left + (int)floor(ev->x);
+        s->pointer_y = s->pile.top + (int)floor(ev->y);
+    }
+    int x = s->pointer_x - s->pile.left, y = s->pointer_y - s->pile.top;
+    size_t idx = s->layout.selected;
+    rot_shelf_action hit = rot_shelf_hit(&s->layout, x, y, &idx);
+    if (ev->kind == USH_LAYER_POINTER_AXIS) {
+        if (ev->axis_value > 0 && s->model.first + s->layout.rows < s->model.count) {
+            s->model.first++;
+        } else if (ev->axis_value < 0 && s->model.first) {
+            s->model.first--;
+        }
+        s->dirty = true;
+        return;
+    }
+    if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
+        if (ev->pressed) {
+            s->pressed = hit;
+            s->press_x = s->pointer_x;
+            s->press_y = s->pointer_y;
+        } else {
+            if (hit == s->pressed) {
+                run_action(s, hit);
+            }
+            s->pressed = ROT_SHELF_NONE;
+        }
+    }
+    if (s->pressed == ROT_SHELF_PILE || s->pressed == ROT_SHELF_CARD) {
+        if (ev->kind == USH_LAYER_POINTER_MOTION &&
+            (abs(s->pointer_x - s->press_x) >= 5 || abs(s->pointer_y - s->press_y) >= 5)) {
+            bool all = s->pressed == ROT_SHELF_PILE;
+            uint32_t scale = ush_layer_surface_scale_num(ev->surface);
+            s->dragging =
+                rot_shelf_drag(s->layer.host, scale, &s->images, &s->cfg, all ? s->items : &s->items[s->model.selected],
+                               all ? s->model.count : 1, drag_event, s);
+            s->pressed = ROT_SHELF_NONE;
+        }
+        return;
+    }
+    if (s->hover != hit || s->model.selected != idx) {
+        s->hover = hit;
+        s->model.selected = idx;
+        s->dirty = true;
+    }
+}
+
+static bool render(shelf *s) {
+    rot_shelf_view *v = &s->pile;
+    bool covered = v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout);
+    if (!covered && !arrange(s)) {
+        return false;
+    }
+    covered |= rot_shelf_overlap(&s->bus, v, &s->layout);
+    bool ok = rot_shelf_clear(&s->layer, &v, covered ? 1 : 0, &s->bus);
+    if (!covered && (!v->drawn || s->dirty || ush_layer_surface_is_dirty(v->target.surface))) {
+        s->dirty = false;
+        if (!rot_shelf_draw(v, &s->layout, &s->model, &s->images, s->hover)) {
+            return false;
+        }
+    }
+    rot_shelf_reply(&s->bus, ok);
+    return true;
+}
+
+static int deadline(int timeout, int64_t remaining) {
+    int ms = remaining < 0 ? 0 : remaining > INT_MAX ? INT_MAX : (int)remaining;
+    return timeout < 0 || ms < timeout ? ms : timeout;
+}
+
+static int timeout_ms(const shelf *s) {
+    int ms = -1;
+    if (s->collapse) {
+        ms = deadline(ms, s->collapse - rot_shelf_now());
+    }
+    if (s->model.count) {
+        ms = deadline(ms, s->expiry - rot_session_now_ms());
+    }
+    return ms;
+}
+
+static bool wait_events(shelf *s) {
+    ush_layer *host = s->layer.host;
+    ush_status status = ush_layer_prepare_read(host);
+    if (status == USH_ERR_BUSY) {
+        return ush_layer_dispatch(host) == USH_OK;
+    }
+    if (status != USH_OK) {
+        return false;
+    }
+    status = ush_layer_flush(host);
+    enum { DISPLAY, DRAG, IMAGE, CHILD, EXISTING, BUS };
+    struct pollfd fds[BUS + 1 + ROT_SHELF_CLIENTS] = {
+        [DISPLAY] = {.fd = ush_layer_display_fd(host), .events = POLLIN | (status == USH_ERR_BUSY ? POLLOUT : 0)},
+        [DRAG] = {.fd = ush_layer_drag_fd(host), .events = POLLIN},
+        [IMAGE] = {.fd = s->images.ready, .events = POLLIN},
+        [EXISTING] = {.fd = s->scroll_fd, .events = POLLIN},
+        [CHILD] = {.fd = s->child_fd, .events = POLLIN},
+    };
+    rot_shelf_prepare(&s->bus, fds + BUS);
+    int n = status == USH_ERR_IO ? -1 : poll(fds, sizeof fds / sizeof *fds, timeout_ms(s));
+    if (n < 0 || fds[DISPLAY].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        bool retry = n < 0 && status != USH_ERR_IO && errno == EINTR;
+        ush_layer_cancel_read(host);
+        return retry;
+    }
+    if (fds[DISPLAY].revents & POLLIN) {
+        if (ush_layer_read_events(host) != USH_OK) {
+            return false;
+        }
+    } else {
+        ush_layer_cancel_read(host);
+    }
+    if (fds[IMAGE].revents) {
+        rot_shelf_images_finish(&s->images);
+        s->dirty = true;
+    }
+    if (fds[EXISTING].revents) {
+        close(s->scroll_fd);
+        s->scroll_fd = -1;
+        s->bus.existing_scroll = (rot_rect){0};
+        s->bus.refresh = true;
+    }
+    if (fds[CHILD].revents) {
+        waitpid(s->child, NULL, 0);
+        close(s->child_fd);
+        s->child_fd = -1;
+        s->child = 0;
+    }
+    rot_shelf_dispatch(&s->bus, fds + BUS);
+    return ush_layer_dispatch(host) == USH_OK;
+}
+
+static int loop(shelf *s) {
+    ush_layer_set_pointer_callback(s->layer.host, pointer, s);
+    while (!s->done) {
+        if (s->collapse && rot_shelf_now() >= s->collapse) {
+            s->collapse = 0;
+            s->model.expanded = false;
+            s->dirty = true;
+        }
+        if ((s->bus.refresh || (s->model.count && rot_session_now_ms() >= s->expiry)) && !refresh(s)) {
+            return 2;
+        }
+        if (!s->model.count) {
+            if (!ush_layer_drag_pending(s->layer.host)) {
+                break;
+            }
+        } else if (!render(s)) {
+            return 2;
+        }
+        if (!wait_events(s)) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview) {
+    shelf s = {.cfg = *cfg, .config_path = opts->config_path, .child_fd = -1, .scroll_fd = -1};
+    if (!rot_shelf_listen(&s.bus)) {
+        return rot_shelf_notify(id ? ROT_SHELF_SNIP : ROT_SHELF_SHOW) ? 0 : 2;
+    }
+    /* A scroll can predate this listener, so its process is the only live end of that capture. */
+    rot_session_info info = {0};
+    if (rot_session_read_at(NULL, &info) == ROT_SESSION_OK && (s.scroll_fd = pidfd_open(info.pid, 0)) >= 0) {
+        if (!info.has_geometry || !rot_cli_parse_geometry(info.geometry, &s.bus.existing_scroll)) {
+            s.bus.existing_scroll = (rot_rect){.x = INT_MIN, .y = INT_MIN, .width = UINT32_MAX, .height = UINT32_MAX};
+        }
+    }
+    s.bus.snip = id != NULL;
+    rot_shelf_images_init(&s.images);
+    if (id && preview.rgba) {
+        rot_shelf_thumb *first = &s.images.slots[0];
+        first->image = preview;
+        memcpy(first->id, id, sizeof first->id);
+        first->used = ++s.images.generation;
+    }
+    int rc = rot_shelf_layer_open(&s.layer) ? loop(&s) : 2;
+    if (s.pile.drawn && !ush_layer_surface_is_closed(s.pile.target.surface)) {
+        s.pile.drawn = false;
+        s.pile.target.captured = true;
+        rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.pile.target, 1);
+    }
+    rot_shelf_disconnect(&s.bus);
+    rot_shelf_release(s.child_fd);
+    rot_shelf_release(s.scroll_fd);
+    rot_shelf_images_close(&s.images);
+    free_items(&s);
+    rot_shelf_view_close(&s.pile);
+    rot_shelf_layer_close(&s.layer);
+    return rc;
+}
+
+void rot_shelf_publish(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview) {
+    if (rot_shelf_notify(ROT_SHELF_SNIP) || fork() != 0) {
+        return;
+    }
+    setsid();
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) {
+        _exit(2);
+    }
+    close_range(3, UINT_MAX, 0);
+    _exit(serve(opts, cfg, id, preview));
+}
+
+int rot_cmd_shelf(const rot_cli_opts *opts, const rot_config *cfg) {
+    if (opts->hide || opts->show) {
+        return rot_shelf_notify(opts->hide ? ROT_SHELF_HIDE : ROT_SHELF_SHOW) ? 0 : 2;
+    }
+    return serve(opts, cfg, NULL, (rot_image){0});
+}

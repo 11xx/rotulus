@@ -105,9 +105,10 @@ CLI_UNIT_SRCS = providers/provider_client.c providers/wire.c \
 	src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
 	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
 SELECT_PROTO = build/proto/presentation-time.o build/proto/cursor-shape-v1.o build/proto/tablet-v2.o
-CLI_SRCS = $(CLI_UNIT_SRCS) src/shelf_socket.c src/shelf_layer.c src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
+SHELF_SRCS = $(wildcard src/shelf*.c)
+CLI_SRCS = $(CLI_UNIT_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = src/shelf_socket.h src/shelf_layer.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
+CLI_HDRS = $(wildcard src/shelf*.h) providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -433,10 +434,10 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c
 build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h Makefile | build/lib
-	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) -o $@
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) -o $@.asan
+	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@.asan
 
 .PHONY: shelf-test
 shelf-test: build/test_shelf
@@ -444,3 +445,22 @@ shelf-test: build/test_shelf
 	./build/test_shelf.asan
 
 check: shelf-test
+
+UMBER_SHELL_SOURCE ?= $(HOME)/code/umber-shell
+build/shelf:
+	mkdir -p $@/tests
+
+build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c | build/shelf
+	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+
+build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c Makefile | build/shelf
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) tests/e2e/shelf_probe.c $(SELECT_PROTO) build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread \
+		-Wl,--wrap=rot_page_add,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_frame
+
+.PHONY: shelf-e2e
+shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
+	cp build/e2e/scroll_client build/shelf/
+	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py build/shelf/tests/
+	NESTED_TIMEOUT=150 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
+	NESTED_TIMEOUT=150 NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
