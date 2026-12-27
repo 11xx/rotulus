@@ -17,7 +17,10 @@ if mode in ("status", "enable"):
     assert sys.argv[2] == "text-recognition/1"
     enabled = home / sys.argv[3]
     if mode == "enable":
-        print(json.dumps(dict(stage="download", done=42, total=42, license="MIT")), flush=True)
+        if os.getenv("TEXT_LARGE"):
+            print(json.dumps(dict(stage="download", done=12000000, total=38962707, license="MIT")), flush=True)
+        else:
+            print(json.dumps(dict(stage="download", done=42, total=42, license="MIT")), flush=True)
         if os.getenv("TEXT_DELAY"):
             time.sleep(.8)
         enabled.touch()

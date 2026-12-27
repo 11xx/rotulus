@@ -55,11 +55,36 @@ bool rot_text_choose(json_t *catalog, const char *pin, json_t *languages, provid
     return found;
 }
 
+static json_int_t rounded(json_int_t bytes, json_int_t unit) {
+    return bytes / unit + (bytes % unit >= (unit + 1) / 2);
+}
+
+bool rot_text_download(const json_t *total, const json_t *done, char *out, size_t capacity) {
+    static const char *const units[] = {"bytes", "kB", "MB", "GB"};
+    json_int_t bytes = json_integer_value(total);
+    json_int_t unit = 1;
+    size_t i = 0;
+    while (i + 1 < sizeof units / sizeof *units && bytes >= unit * 1000) {
+        unit *= 1000;
+        i++;
+    }
+    json_int_t size = rounded(bytes, unit);
+    int n;
+    if (done) {
+        n = snprintf(out, capacity, "%" JSON_INTEGER_FORMAT "%s%" JSON_INTEGER_FORMAT " %s",
+                     rounded(json_integer_value(done), unit), i ? " of " : "/", size, units[i]);
+    } else {
+        n = snprintf(out, capacity, "%" JSON_INTEGER_FORMAT " %s", size, units[i]);
+    }
+    return n > 0 && (size_t)n < capacity;
+}
+
 static void progress(void *user, const json_t *params) {
     (void)user;
-    fprintf(stderr, "rotulus: %s %" JSON_INTEGER_FORMAT "/%" JSON_INTEGER_FORMAT " bytes (%s)\n",
-            field(params, "stage"), json_integer_value(json_object_get(params, "done")),
-            json_integer_value(json_object_get(params, "total")), field(params, "license"));
+    char amount[64];
+    if (rot_text_download(json_object_get(params, "total"), json_object_get(params, "done"), amount, sizeof amount)) {
+        fprintf(stderr, "rotulus: %s %s (%s)\n", field(params, "stage"), amount, field(params, "license"));
+    }
 }
 
 static json_t *request(provider_choice choice, provider_mode mode, json_t *params, provider_progress callback,
@@ -109,8 +134,9 @@ static json_t *request(provider_choice choice, provider_mode mode, json_t *param
 
 static void print_terms(FILE *out, json_t *offer) {
     json_t *size = json_object_get(offer, "download_bytes");
-    if (size) {
-        fprintf(out, "%" JSON_INTEGER_FORMAT " bytes", json_integer_value(size));
+    char amount[64];
+    if (size && rot_text_download(size, NULL, amount, sizeof amount)) {
+        fputs(amount, out);
     } else {
         fputs("size unknown", out);
     }

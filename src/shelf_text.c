@@ -37,11 +37,8 @@ const char *rot_shelf_text_label(const rot_shelf_text *text) {
 static void update(void *user, const json_t *params) {
     int fd = *(int *)user;
     rot_shelf_text_notice note = {.state = ROT_TEXT_BUSY};
-    json_int_t done = json_integer_value(json_object_get(params, "done"));
-    json_int_t total = json_integer_value(json_object_get(params, "total"));
-    int n = snprintf(note.terms, sizeof note.terms,
-                     "Download   %" JSON_INTEGER_FORMAT " / %" JSON_INTEGER_FORMAT " bytes", done, total);
-    if (n > 0 && (size_t)n < sizeof note.terms) {
+    if (rot_text_download(json_object_get(params, "total"), json_object_get(params, "done"), note.terms,
+                          sizeof note.terms)) {
         send(fd, &note, sizeof note, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 }
@@ -58,8 +55,13 @@ static bool describe(provider_choice choice, rot_shelf_text_notice *note) {
     if (n <= 0 || (size_t)n >= sizeof note->pin) {
         return false;
     }
-    n = snprintf(note->terms, sizeof note->terms, "%" JSON_INTEGER_FORMAT " bytes, %s", json_integer_value(size),
-                 license);
+    char amount[64];
+    if (!rot_text_download(size, NULL, amount, sizeof amount) || strlen(license) >= sizeof note->license) {
+        return false;
+    }
+    note->bytes = json_integer_value(size);
+    memcpy(note->license, license, strlen(license) + 1);
+    n = snprintf(note->terms, sizeof note->terms, "%s, %s", amount, license);
     return n > 0 && (size_t)n < sizeof note->terms;
 }
 
@@ -77,7 +79,7 @@ static bool probe_or_enable(const rot_config *cfg, const rot_shelf_text *text, i
         } else if (cfg->text_ask_download && describe(choice, note)) {
             if (!*text->pending) {
                 note->state = ROT_TEXT_OFFER;
-            } else if (!strcmp(note->pin, text->notice.pin) && !strcmp(note->terms, text->notice.terms)) {
+            } else if (rot_shelf_same_offer(note, &text->notice)) {
                 ok = rot_text_enable(choice, update, &fd);
             }
         }

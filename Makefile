@@ -435,7 +435,7 @@ provider-install:
 endif
 
 SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c
-build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h src/shelf_layout.h src/store.h Makefile | build/lib
+build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h src/shelf_layout.h src/shelf_text.h src/store.h Makefile | build/lib
 	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@.asan
 

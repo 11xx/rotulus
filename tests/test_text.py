@@ -126,6 +126,11 @@ def test(home):
                   file=picture.name, path=str(picture), bytes=picture.stat().st_size, format="png",
                   width=1, height=1, digest=hashlib.sha256(picture.read_bytes()).hexdigest())
     (item / "item.json").write_text(json.dumps(record))
+    locked = home / "locked"
+    locked.mkdir(mode=0o500)
+    run("config", "set", "output.directory", str(locked))
+    assert "recent save failed" in run("recent", "save", ident, code=2).stderr
+    assert not list(locked.iterdir()) and "saved_path" not in json.loads((item / "item.json").read_text())
     original = run("text", "--json")
     assert "low-confidence" in original.stderr and json.loads(original.stdout)["provider"]["variant"] == "book"
     saved, = item.glob("text-*.json")
@@ -148,6 +153,18 @@ def test(home):
         assert not run("text", source, "--provider", "hostile/bad", code=2).stdout
     for sig in (signal.SIGINT, signal.SIGTERM):
         cancel(home, source, sig)
+
+    sizes = [(0, "0 bytes"), (999, "999 bytes"), (1000, "1 kB"), (38962707, "39 MB"),
+             (2100000000, "2 GB"), (2**63 - 1, "9223372037 GB")]
+    add("sizes", [offer(f"v{i}", []) | dict(download_bytes=size) for i, (size, _) in enumerate(sizes)])
+    plain = [line for line in run("text", "--providers").stdout.splitlines() if "sizes/v" in line]
+    providers = json.loads(run("text", "--providers", "--json").stdout)["providers"]
+    rows = next(p["offers"] for p in providers if p["id"] == "sizes")
+    for i, (size, label) in enumerate(sizes):
+        assert f", {label}, MIT," in plain[i] and rows[i]["download_bytes"] == size
+    enabled = run("text", "--enable", "sizes/v3", TEXT_LARGE="1").stderr
+    assert "39 MB, MIT" in enabled.splitlines()[0] and "download 12 of 39 MB (MIT)" in enabled
+    (directory / "sizes.json").unlink()
 
 
 def cancel(home, source, sig):

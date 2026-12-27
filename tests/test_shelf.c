@@ -2,11 +2,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "shelf_socket.h"
 #include "shelf_layout.h"
+#include "shelf_text.h"
 
 static void messages(void) {
     int fds[2];
@@ -123,7 +125,72 @@ static void buttons(void) {
     }
 }
 
+static void consent(void) {
+    rot_shelf_text_notice shown = {
+        .bytes = 38962707,
+        .pin = "local/book",
+        .license = "MIT",
+        .terms = "39 MB, MIT",
+    };
+    rot_shelf_text_notice next = shown;
+    next.bytes++;
+    assert(!rot_shelf_same_offer(&shown, &next));
+    next = shown;
+    next.license[0] = 'X';
+    assert(!rot_shelf_same_offer(&shown, &next));
+    next = shown;
+    next.pin[6] = 'x';
+    assert(!rot_shelf_same_offer(&shown, &next));
+    next = shown;
+    next.terms[0] = 0;
+    assert(rot_shelf_same_offer(&shown, &next));
+}
+
+static void results(void) {
+    static const struct {
+        rot_shelf_action action;
+        bool success;
+        const char *label;
+    } cases[] = {
+        {.action = ROT_SHELF_COPY, .success = true, .label = "Copied"},
+        {.action = ROT_SHELF_COPY, .label = "Could not copy"},
+        {.action = ROT_SHELF_SAVE, .success = true, .label = "Saved"},
+        {.action = ROT_SHELF_SAVE, .label = "Could not save"},
+        {.action = ROT_SHELF_REMOVE, .success = true},
+        {.action = ROT_SHELF_REMOVE, .label = "Could not remove"},
+    };
+    json_t *record = json_pack("{s:i,s:i,s:s}", "width", 640, "height", 360, "kind", "snip");
+    rot_item items[] = {{.id = "a", .record = record}, {.id = "b", .record = record}};
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        rot_shelf_result result = {.action = cases[i].action, .id = "a"};
+        rot_shelf_finish(&result, cases[i].success, 100);
+        if (!cases[i].label) {
+            assert(!result.label && !result.expires);
+            continue;
+        }
+        assert(result.expires == 1600 && !strcmp(result.label, cases[i].label));
+        rot_shelf_model model = {.items = items, .count = 2, .expanded = true, .text = "Copy text", .result = &result};
+        for (size_t j = 0; j < 2; j++) {
+            model.selected = j;
+            rot_shelf_layout l;
+            rot_shelf_arrange(&l, &model, 1024, 576, "bottom-right");
+            assert(l.bar.x >= 0);
+            bool found = false;
+            for (size_t k = 0; k < l.actions; k++) {
+                if (!strcmp(l.controls[k].label, cases[i].label)) {
+                    assert(l.controls[k].action == cases[i].action);
+                    found = true;
+                }
+            }
+            assert(found == (j == 0));
+        }
+    }
+    json_decref(record);
+}
+
 int main(void) {
+    consent();
+    results();
     buttons();
     layout();
     messages();

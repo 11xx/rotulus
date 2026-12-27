@@ -1,6 +1,7 @@
 #ifndef ROT_SHELF_TEXT_H
 #define ROT_SHELF_TEXT_H
 
+#include <string.h>
 #include <sys/types.h>
 
 #include "store.h"
@@ -17,9 +18,15 @@ typedef enum rot_shelf_text_state {
 
 typedef struct rot_shelf_text_notice {
     rot_shelf_text_state state;
+    json_int_t bytes;
     char pin[258];
+    char license[96];
     char terms[96];
 } rot_shelf_text_notice;
+
+static inline bool rot_shelf_same_offer(const rot_shelf_text_notice *a, const rot_shelf_text_notice *b) {
+    return a->bytes == b->bytes && !strcmp(a->pin, b->pin) && !strcmp(a->license, b->license);
+}
 
 typedef struct rot_shelf_text {
     int fd;

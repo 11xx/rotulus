@@ -35,13 +35,23 @@ typedef struct rot_shelf_layout {
     size_t rows, actions, first, selected;
 } rot_shelf_layout;
 
+typedef struct rot_shelf_result {
+    rot_shelf_action action;
+    char id[ROT_ID_LEN + 1];
+    const char *label;
+    int width;
+    int64_t expires;
+} rot_shelf_result;
+
 typedef struct rot_shelf_model {
     const rot_item *items;
+    const rot_shelf_result *result;
     size_t count, first, selected;
     bool expanded;
     const char *text, *terms;
 } rot_shelf_model;
 
+void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,
                        const char *corner);

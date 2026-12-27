@@ -56,6 +56,17 @@ ush_status __wrap_ush_layer_cpu_target_draw(ush_layer_cpu_target *target, const 
                 assert(log);
                 fprintf(log, "%ld%09ld\n", ts.tv_sec, ts.tv_nsec);
                 fclose(log);
+                if (getenv("CHECK_LABELS")) {
+                    FILE *labels = fopen("labels.new", "w");
+                    assert(labels);
+                    for (uint32_t j = 0; j < frame->count; j++) {
+                        const umber_command *cmd = &frame->commands[j];
+                        if (cmd->kind == UMBER_TEXT) {
+                            fprintf(labels, "%.*s\n", (int)cmd->length, cmd->text);
+                        }
+                    }
+                    assert(!fclose(labels) && !rename("labels.new", "labels"));
+                }
                 break;
             }
         }

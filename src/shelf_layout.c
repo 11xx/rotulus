@@ -10,8 +10,24 @@ static rot_shelf_box place(int x, int y, int w, int h, int width, int height, bo
     return (rot_shelf_box){.x = left ? x : width - x - w, .y = top ? y : height - y - h, .w = w, .h = h};
 }
 
+void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
+    result->width = 0;
+    if (result->action == ROT_SHELF_COPY) {
+        result->label = success ? "Copied" : "Could not copy";
+    } else if (result->action == ROT_SHELF_SAVE) {
+        result->label = success ? "Saved" : "Could not save";
+        result->width = success ? 0 : 120;
+    } else if (result->action == ROT_SHELF_REMOVE && !success) {
+        result->label = "Could not remove";
+        result->width = 138;
+    } else {
+        result->label = NULL;
+    }
+    result->expires = result->label ? now + 1500 : 0;
+}
+
 static void actions(rot_shelf_layout *l, bool left, bool snip, const rot_shelf_model *m) {
-    static const rot_shelf_control buttons[] = {
+    rot_shelf_control buttons[] = {
         {.action = ROT_SHELF_START_SCROLL, .label = "Scroll", .box.w = 68},
         {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 115},
         {.action = ROT_SHELF_SAVE, .label = "Save", .box.w = 62},
@@ -20,6 +36,13 @@ static void actions(rot_shelf_layout *l, bool left, bool snip, const rot_shelf_m
     rot_shelf_box card = l->cards[l->selected - l->first];
     int width = m->text ? 110 : 10;
     for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
+        const rot_shelf_result *r = m->result;
+        if (r && r->label && r->action == buttons[i].action && !strcmp(r->id, m->items[l->selected].id)) {
+            buttons[i].label = r->label;
+            if (r->width) {
+                buttons[i].box.w = r->width;
+            }
+        }
         width += buttons[i].box.w;
     }
     int x = left ? 204 : l->width - 204 - width;

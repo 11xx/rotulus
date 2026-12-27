@@ -33,6 +33,7 @@ typedef struct shelf {
     rot_shelf_images images;
     rot_shelf_layout layout;
     rot_shelf_model model;
+    rot_shelf_result result;
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
@@ -144,6 +145,7 @@ static bool arrange(shelf *s) {
         return true;
     }
     const char *corner = s->cfg.shelf_corner;
+    s->model.result = &s->result;
     s->model.text = rot_shelf_text_label(&s->text);
     s->model.terms = s->text.notice.terms;
     rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, corner);
@@ -192,6 +194,9 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     if (!op && !scroll) {
         return;
     }
+    s->result = (rot_shelf_result){.action = action};
+    memcpy(s->result.id, item->id, sizeof item->id);
+    s->dirty = true;
     pid_t pid = fork();
     if (pid == 0) {
         if (scroll) {
@@ -206,6 +211,8 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     if (pid > 0) {
         s->child = pid;
         s->child_fd = pidfd_open(pid, 0);
+    } else {
+        rot_shelf_finish(&s->result, false, rot_shelf_now());
     }
 }
 
@@ -329,6 +336,9 @@ static int timeout_ms(const shelf *s) {
     if (s->button.expires) {
         ms = deadline(ms, s->button.expires - rot_shelf_now());
     }
+    if (s->result.expires) {
+        ms = deadline(ms, s->result.expires - rot_shelf_now());
+    }
     if (s->collapse) {
         ms = deadline(ms, s->collapse - rot_shelf_now());
     }
@@ -386,7 +396,13 @@ static bool wait_events(shelf *s) {
         s->bus.refresh = true;
     }
     if (fds[CHILD].revents) {
-        waitpid(s->child, NULL, 0);
+        int code;
+        pid_t pid;
+        do {
+            pid = waitpid(s->child, &code, 0);
+        } while (pid < 0 && errno == EINTR);
+        rot_shelf_finish(&s->result, pid > 0 && WIFEXITED(code) && WEXITSTATUS(code) == 0, rot_shelf_now());
+        s->dirty = true;
         close(s->child_fd);
         s->child_fd = -1;
         s->child = 0;
@@ -398,6 +414,10 @@ static bool wait_events(shelf *s) {
 static int loop(shelf *s) {
     ush_layer_set_pointer_callback(s->layer.host, pointer, s);
     while (!s->done) {
+        if (s->result.expires && rot_shelf_now() >= s->result.expires) {
+            s->result = (rot_shelf_result){0};
+            s->dirty = true;
+        }
         if (s->collapse && rot_shelf_now() >= s->collapse) {
             s->collapse = 0;
             s->model.expanded = false;
