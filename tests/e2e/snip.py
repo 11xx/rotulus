@@ -100,7 +100,8 @@ def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"se
     p.stdin.close()
     wait_for_selector(p, namespace)
     if cancel:
-        subprocess.run(["wtype", "-k", "Escape"], check=True)
+        # The seat has no keyboard until wtype adds one, so let the client bind it before the press.
+        subprocess.run(["wtype", "-s", "100", "-k", "Escape"], check=True)
         assert p.wait(timeout=4) == 130
         return
     libc = ctypes.CDLL(None)
