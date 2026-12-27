@@ -105,7 +105,7 @@ CLI_HDRS = src/config.h src/session.h src/overlay.h src/overlay_geom.h src/scree
 
 PUBLIC_HDRS := $(wildcard include/rotulus/*.h)
 
-.PHONY: all check engine-test fmt-test stream-test scenes scenes-random e2e core-test sanitized corpus lib-abi-test install clean
+.PHONY: all check engine-test fmt-test stream-test scenes scenes-random scenes-joins e2e core-test sanitized corpus lib-abi-test install clean
 
 all: build/rotulus build/librotulus.a build/rotulus.pc
 
@@ -134,6 +134,9 @@ build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRC
 
 scenes: build/scenes/runner
 	./build/scenes/runner
+
+scenes-joins: build/scenes/runner
+	./build/scenes/runner --joins
 
 scenes-random: build/scenes/runner
 	./build/scenes/runner --random 0 --seconds 30 --seed 1
@@ -335,7 +338,7 @@ lib-abi-test: build/librotulus.a build/rotulus.pc $(PROTO_HDRS) $(PROTO_OBJS) $(
 	./build/abi/headless_check; \
 	echo "lib-abi-test: OK"
 
-check: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sanitized engine-test lib-abi-test corpus
+check: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sanitized engine-test lib-abi-test corpus scenes-joins
 
 install: WERROR =
 install: build/rotulus build/librotulus.a build/rotulus.pc

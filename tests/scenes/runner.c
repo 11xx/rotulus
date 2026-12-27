@@ -20,6 +20,37 @@ enum {
     MAX_FAIL_PRINT_PER_WORKER = 15,
 };
 
+typedef enum fail_class {
+    FAIL_FALSE_JOIN = 0,
+    FAIL_PARTS,
+    FAIL_PLACE,
+    FAIL_LOST,
+    FAIL_DIFF,
+    FAIL_SEEN,
+    FAIL_OTHER,
+    FAIL_CLASS_COUNT,
+} fail_class;
+
+static const struct {
+    const char *marker;
+    const char *label;
+} FAIL_CLASSES[FAIL_CLASS_COUNT] = {
+    [FAIL_FALSE_JOIN] = {"[false joins ", "false joins"},
+    [FAIL_PARTS] = {"[parts ", "part count"},
+    [FAIL_PLACE] = {"[place err ", "placement"},
+    [FAIL_LOST] = {"[lost ", "lost"},
+    [FAIL_DIFF] = {"[diff ", "pixel diff"},
+    [FAIL_SEEN] = {"[seen ", "seen share"},
+    [FAIL_OTHER] = {"", "other"},
+};
+
+typedef struct random_totals {
+    uint64_t ran;
+    uint64_t passed;
+    uint64_t failed;
+    uint64_t classes[FAIL_CLASS_COUNT];
+} random_totals;
+
 typedef struct child_job {
     pid_t pid;
     int fd;
@@ -225,7 +256,45 @@ static bool run_random_case_isolated(uint64_t case_seed, const char *spill_dir, 
     return false;
 }
 
-static void random_worker_main(int worker_id, uint64_t count, uint64_t base_seed, double deadline,
+static fail_class classify_failure(const char *line) {
+    for (size_t c = 0U; c < FAIL_OTHER; ++c) {
+        if (strstr(line, FAIL_CLASSES[c].marker) != NULL) {
+            return (fail_class)c;
+        }
+    }
+    return FAIL_OTHER;
+}
+
+/* Random scenes whose repeating content draws a careless matcher onto a copy one or more periods away. */
+static const uint64_t JOIN_SEEDS[] = {
+    UINT64_C(0xd17f5e658d235eba), UINT64_C(0x31caf5a75fef4f7e), UINT64_C(0x75fd996b6e08263b),
+    UINT64_C(0x95d7c7c2cbf89bec), UINT64_C(0x0b6fc53b25a580c6), UINT64_C(0xf6a30abe993ec95a),
+    UINT64_C(0x3997936d77055085), UINT64_C(0xb9a5ff76f0de74b0), UINT64_C(0xf924ea4da1920a66),
+    UINT64_C(0x24e6aff2eeea5d80), UINT64_C(0xd16521f3d3cc9dbe), UINT64_C(0x6414a1e8e9c1eeb7),
+    UINT64_C(0x0f6f9d4f46ddcb92), UINT64_C(0x6cc960a7ea97a108), UINT64_C(0x4cfd76585a50e09a),
+    UINT64_C(0x92c20fb126f883a0), UINT64_C(0xf5d469ac65aa8727), UINT64_C(0xdea22876e077d4a7),
+    UINT64_C(0x632950f036898631), UINT64_C(0xffd7d5679d74a0b6), UINT64_C(0xe17ce533c6f507b2),
+    UINT64_C(0x79e93832a87c1bc8), UINT64_C(0xc3f953443f19b86f), UINT64_C(0x88976fa110b628f8),
+};
+
+static int run_join_seeds(const char *spill_dir) {
+    size_t count = sizeof JOIN_SEEDS / sizeof *JOIN_SEEDS;
+    size_t wrong = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        char line[832];
+        if (!run_random_case_isolated(JOIN_SEEDS[i], spill_dir, NULL, line, sizeof line)) {
+            fail_class cls = classify_failure(line);
+            if (cls == FAIL_FALSE_JOIN || cls == FAIL_OTHER) {
+                puts(line);
+                wrong += 1U;
+            }
+        }
+    }
+    printf("scenes-joins: %zu of %zu scenes without a wrong join\n", count - wrong, count);
+    return wrong > 0U ? 1 : 0;
+}
+
+static void random_worker_main(int worker_id, uint64_t count, uint64_t base_seed, double deadline, bool all_failures,
                                const char *spill_dir, const char *pictures_dir, int out_fd) {
     FILE *out = fdopen(out_fd, "w");
     if (out == NULL) {
@@ -236,6 +305,7 @@ static void random_worker_main(int worker_id, uint64_t count, uint64_t base_seed
     uint64_t passed = 0;
     uint64_t failed = 0;
     int printed_fails = 0;
+    uint64_t class_counts[FAIL_CLASS_COUNT] = {0};
 
     for (uint64_t idx = (uint64_t)worker_id; count == 0U || idx < count; idx += MAX_WORKERS) {
         if (deadline > 0.0 && now_s() >= deadline) {
@@ -249,15 +319,22 @@ static void random_worker_main(int worker_id, uint64_t count, uint64_t base_seed
             passed += 1U;
         } else {
             failed += 1U;
-            if (printed_fails < MAX_FAIL_PRINT_PER_WORKER) {
+            fail_class cls = classify_failure(fail_line);
+            class_counts[cls] += 1U;
+            /* A wrong join puts rows where they do not belong, so it is never cut from the report. */
+            if (all_failures || cls == FAIL_FALSE_JOIN || printed_fails < MAX_FAIL_PRINT_PER_WORKER) {
                 fprintf(out, "%s\n", fail_line);
                 fflush(out);
                 printed_fails += 1;
             }
         }
     }
-    fprintf(out, "DONE %llu %llu %llu\n", (unsigned long long)ran, (unsigned long long)passed,
+    fprintf(out, "DONE %llu %llu %llu", (unsigned long long)ran, (unsigned long long)passed,
             (unsigned long long)failed);
+    for (size_t c = 0U; c < FAIL_CLASS_COUNT; ++c) {
+        fprintf(out, " %llu", (unsigned long long)class_counts[c]);
+    }
+    fputc('\n', out);
     fclose(out);
     _exit(0);
 }
@@ -282,18 +359,35 @@ static void cleanup_random_workers(pid_t pids[MAX_WORKERS], int fds[MAX_WORKERS]
     }
 }
 
-static void consume_worker_lines(char *buf, size_t *blen, uint64_t *tot_ran, uint64_t *tot_pass, uint64_t *tot_fail) {
+static bool parse_worker_totals(const char *line, random_totals *totals) {
+    static const char PREFIX[] = "DONE";
+    if (strncmp(line, PREFIX, sizeof PREFIX - 1U) != 0) {
+        return false;
+    }
+    uint64_t values[3U + FAIL_CLASS_COUNT] = {0};
+    const char *at = line + sizeof PREFIX - 1U;
+    for (size_t i = 0U; i < sizeof values / sizeof *values; ++i) {
+        char *end = NULL;
+        values[i] = strtoull(at, &end, 10);
+        if (end == at) {
+            return false;
+        }
+        at = end;
+    }
+    totals->ran += values[0];
+    totals->passed += values[1];
+    totals->failed += values[2];
+    for (size_t c = 0U; c < FAIL_CLASS_COUNT; ++c) {
+        totals->classes[c] += values[3U + c];
+    }
+    return true;
+}
+
+static void consume_worker_lines(char *buf, size_t *blen, random_totals *totals) {
     char *nl = NULL;
     while ((nl = strchr(buf, '\n')) != NULL) {
         *nl = '\0';
-        unsigned long long rr = 0;
-        unsigned long long pp = 0;
-        unsigned long long ff = 0;
-        if (sscanf(buf, "DONE %llu %llu %llu", &rr, &pp, &ff) == 3) {
-            *tot_ran += rr;
-            *tot_pass += pp;
-            *tot_fail += ff;
-        } else {
+        if (!parse_worker_totals(buf, totals)) {
             puts(buf);
         }
         size_t rem = *blen - (size_t)(nl - buf + 1);
@@ -303,8 +397,8 @@ static void consume_worker_lines(char *buf, size_t *blen, uint64_t *tot_ran, uin
     }
 }
 
-static int run_random_parallel(uint64_t count, uint64_t base_seed, double seconds, const char *spill_dir,
-                               const char *pictures_dir) {
+static int run_random_parallel(uint64_t count, uint64_t base_seed, double seconds, bool all_failures,
+                               const char *spill_dir, const char *pictures_dir) {
     double t0 = now_s();
     double deadline = seconds > 0.0 ? t0 + seconds : 0.0;
     pid_t pids[MAX_WORKERS] = {-1, -1, -1, -1};
@@ -330,16 +424,14 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
                 close(fds[k]);
             }
             close(pfd[0]);
-            random_worker_main(w, count, base_seed, deadline, spill_dir, pictures_dir, pfd[1]);
+            random_worker_main(w, count, base_seed, deadline, all_failures, spill_dir, pictures_dir, pfd[1]);
         }
         close(pfd[1]);
         pids[w] = pid;
         fds[w] = pfd[0];
     }
 
-    uint64_t tot_ran = 0;
-    uint64_t tot_pass = 0;
-    uint64_t tot_fail = 0;
+    random_totals totals = {0};
     int open_fds = MAX_WORKERS;
     while (open_fds > 0) {
         struct pollfd pfds[MAX_WORKERS];
@@ -368,7 +460,7 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
             }
             blens[w] += (size_t)r;
             bufs[w][blens[w]] = '\0';
-            consume_worker_lines(bufs[w], &blens[w], &tot_ran, &tot_pass, &tot_fail);
+            consume_worker_lines(bufs[w], &blens[w], &totals);
         }
     }
 
@@ -387,9 +479,16 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
     }
     double elapsed = now_s() - t0;
     printf("random summary: %llu passed, %llu failed of %llu cases in %.2fs (%.1f cases/s, 4 workers, seed=%llu)\n",
-           (unsigned long long)tot_pass, (unsigned long long)tot_fail, (unsigned long long)tot_ran, elapsed,
-           elapsed > 0.0 ? (double)tot_ran / elapsed : 0.0, (unsigned long long)base_seed);
-    return (tot_fail > 0U || crashed > 0 || tot_ran == 0U) ? 1 : 0;
+           (unsigned long long)totals.passed, (unsigned long long)totals.failed, (unsigned long long)totals.ran,
+           elapsed, elapsed > 0.0 ? (double)totals.ran / elapsed : 0.0, (unsigned long long)base_seed);
+    if (totals.failed > 0U) {
+        fputs("failures by kind:", stdout);
+        for (size_t c = 0U; c < FAIL_CLASS_COUNT; ++c) {
+            printf("%s %s %llu", c > 0U ? "," : "", FAIL_CLASSES[c].label, (unsigned long long)totals.classes[c]);
+        }
+        putchar('\n');
+    }
+    return (totals.failed > 0U || crashed > 0 || totals.ran == 0U) ? 1 : 0;
 }
 
 static bool spawn_scene_child(const char *self_path, const char *scene_name, const char *spill_dir,
@@ -577,10 +676,12 @@ int main(int argc, char **argv) {
     const char *spill_dir = spill_buf;
     bool gen_only = false;
     bool random_mode = false;
+    bool joins_mode = false;
     bool replay_mode = false;
     uint64_t random_count = 0;
     uint64_t seed = 1U;
     double seconds = 0.0;
+    bool all_failures = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--list") == 0) {
@@ -602,6 +703,10 @@ int main(int argc, char **argv) {
             i += 1;
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc && parse_u64(argv[i + 1], &seed)) {
             i += 1;
+        } else if (strcmp(argv[i], "--joins") == 0) {
+            joins_mode = true;
+        } else if (strcmp(argv[i], "--all-failures") == 0) {
+            all_failures = true;
         } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc && parse_double_val(argv[i + 1], &seconds)) {
             i += 1;
         } else if (strcmp(argv[i], "--replay-seed") == 0 && i + 1 < argc && parse_u64(argv[i + 1], &seed)) {
@@ -609,8 +714,8 @@ int main(int argc, char **argv) {
             i += 1;
         } else {
             fprintf(stderr,
-                    "usage: %s [--list] [--gen-only] [--scene NAME] [--random N --seed S --seconds T] "
-                    "[--replay-seed S] [--pictures DIR] [--spill-dir DIR]\n",
+                    "usage: %s [--list] [--gen-only] [--scene NAME] [--random N --seed S --seconds T [--all-failures]] "
+                    "[--replay-seed S] [--joins] [--pictures DIR] [--spill-dir DIR]\n",
                     argv[0]);
             return 2;
         }
@@ -622,8 +727,11 @@ int main(int argc, char **argv) {
     if (replay_mode) {
         return run_replay_seed(seed, spill_dir, pictures_dir);
     }
+    if (joins_mode) {
+        return run_join_seeds(spill_dir);
+    }
     if (random_mode) {
-        return run_random_parallel(random_count, seed, seconds, spill_dir, pictures_dir);
+        return run_random_parallel(random_count, seed, seconds, all_failures, spill_dir, pictures_dir);
     }
     if (scene_name != NULL) {
         return run_single_scene(scene_name, spill_dir, pictures_dir);
