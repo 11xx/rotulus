@@ -322,7 +322,13 @@ def check_button(p):
     def area():
         return subprocess.check_output(["grim", "-g", "256,368 96x44", "-t", "ppm", "-"])
 
-    visible = area()
+    # The tail of the compositor's fade is one level away from the final picture for several frames.
+    def settled():
+        before = area()
+        time.sleep(0.4)
+        return before if area() == before else None
+
+    visible = until(settled, "button did not settle")
     rot("shelf", "--hide")
     background = area()
     assert background != visible
