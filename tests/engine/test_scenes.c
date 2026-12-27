@@ -21,6 +21,7 @@ typedef enum mock_mode {
     MOCK_ORACLE = 0,
     MOCK_ORACLE_BLEND,
     MOCK_FALSE_JOIN,
+    MOCK_JOIN_WITH_LOSS,
     MOCK_BAD_PIXEL,
     MOCK_BAD_ALPHA,
     MOCK_BAD_MARK,
@@ -248,7 +249,7 @@ static rot_status mock_add(rot_page *page, const rot_frame *frame, rot_page_step
     size_t i = m->frame_idx++;
     sc_step_truth st = sc_scene_step(m->oracle_sc, i);
 
-    if (m->mode == MOCK_DROP_FRAMES && i >= 2U && i < 6U) {
+    if ((m->mode == MOCK_DROP_FRAMES && i >= 2U && i < 6U) || (m->mode == MOCK_JOIN_WITH_LOSS && i == 3U)) {
         *out = (rot_page_step){.event = ROT_PAGE_LOST, .part = 0U, .x = 0, .y = 0, .exact = false};
         return ROT_OK;
     }
@@ -274,7 +275,7 @@ static rot_status mock_add(rot_page *page, const rot_frame *frame, rot_page_step
     }
     uint32_t part_idx = 0U;
     rot_page_event ev = ROT_PAGE_FOLLOWED;
-    if (m->mode == MOCK_FALSE_JOIN) {
+    if (m->mode == MOCK_FALSE_JOIN || m->mode == MOCK_JOIN_WITH_LOSS) {
         if (m->part_count == 0U) {
             m->part_count = 1U;
             m->parts[0].truth_group = st.truth_group;
@@ -611,6 +612,63 @@ static void test_oracle_random_scenes(void) {
     }
 }
 
+static void test_short_join_credit(void) {
+    sc_spec spec = {
+        .name = "short_join",
+        .summary = "short overlap with a lost frame",
+        .seed = 88,
+        .doc_kind = SC_DOC_ARTICLE,
+        .doc_w = 240,
+        .doc_h = 1200,
+        .view_w = 240,
+        .view_h = 240,
+        .path_kind = SC_PATH_CUSTOM,
+        .req =
+            {
+                .expected_parts = 3U,
+                .expected_breaks = 2U,
+                .max_lost_frames = 1U,
+                .require_exact_pixels = true,
+            },
+    };
+    sc_step_truth steps[] = {
+        {.y = 0.0, .truth_group = 0U},   {.y = 216.0, .truth_group = 1U}, {.y = 0.0, .truth_group = 0U},
+        {.y = 800.0, .truth_group = 2U}, {.y = 820.0, .truth_group = 2U},
+    };
+    sc_scene *sc = NULL;
+    mock_cfg mc = {.mode = MOCK_JOIN_WITH_LOSS};
+    sc_run_opts opts = {.ops = &MOCK_OPS, .ops_ctx = &mc, .ignore_rss_limit = true};
+    for (size_t count = 4U; count <= 5U; ++count) {
+        assert(sc_scene_open_custom(&spec, steps, count, false, &sc));
+        mc.borrowed_sc = sc;
+        mc.spec = sc_scene_spec(sc);
+        sc_result res = sc_run_scene_open(sc, &opts);
+        sc_scene_close(sc);
+        if (count == 4U) {
+            assert(!res.passed && res.good_joins == 1U && res.false_joins == 0U);
+            assert(strstr(res.reason, "parts ") != NULL);
+        } else {
+            assert(!res.passed && res.good_joins == 1U && res.false_joins > 0U);
+        }
+    }
+
+    spec.req.expected_parts = 2U;
+    spec.req.expected_breaks = 1U;
+    for (size_t rows = 14U; rows <= 15U; ++rows) {
+        steps[1].y = (double)(spec.view_h - rows);
+        assert(sc_scene_open_custom(&spec, steps, 2U, false, &sc));
+        mc.borrowed_sc = sc;
+        mc.spec = sc_scene_spec(sc);
+        sc_result res = sc_run_scene_open(sc, &opts);
+        sc_scene_close(sc);
+        if (rows == 14U) {
+            assert(!res.passed && res.false_joins > 0U);
+        } else {
+            assert(res.passed && res.good_joins == 1U);
+        }
+    }
+}
+
 static void test_scorer_failures_and_diagnostics(void) {
     static const char *const FJ_SCENES[] = {
         "14_jump_no_overlap",   "18_unrelated_pages",  "26b_ambig_chat_jump",
@@ -766,6 +824,7 @@ int main(void) {
     test_glyphs_and_million();
     test_specs_and_oracle_all();
     test_oracle_random_scenes();
+    test_short_join_credit();
     test_scorer_failures_and_diagnostics();
     test_random_consistency_and_pointer_rules();
     test_linked_page_smoke();

@@ -41,6 +41,7 @@ typedef struct part_track {
 
 typedef struct step_tracker {
     part_track parts[MAX_TRACKED_PARTS];
+    part_track **placed;
     size_t count;
     bool has_prev;
     uint32_t prev_part;
@@ -106,13 +107,14 @@ double sc_peak_rss_mb(void) {
 }
 
 /* Computes percentage of frame idx overlapping any earlier frame on the same document. */
-static double compute_prev_overlap_pct(const sc_scene *sc, size_t idx) {
+static double compute_prev_overlap_pct(const sc_scene *sc, size_t idx, const step_tracker *tr, const part_track *pt) {
     if (idx == 0U) {
         return 0.0;
     }
     const sc_spec *sp = sc_scene_spec(sc);
     sc_step_truth cur = sc_scene_step(sc, idx);
-    uint32_t step = (sp->view_w > 640U || sp->view_h > 640U) ? 8U : 4U;
+    /* Diagnostics can sample. Join credit requires counting every overlapping pixel. */
+    uint32_t step = tr != NULL ? 1U : (sp->view_w > 640U || sp->view_h > 640U) ? 8U : 4U;
     uint64_t hit = 0;
     uint64_t tot = 0;
     size_t start = idx > 128U ? idx - 128U : 0U;
@@ -122,6 +124,9 @@ static double compute_prev_overlap_pct(const sc_scene *sc, size_t idx) {
             double gx = cur.x + (double)px;
             tot += 1U;
             for (size_t j = idx; j-- > start;) {
+                if (tr != NULL && tr->placed[j] != pt) {
+                    continue;
+                }
                 sc_step_truth prev = sc_scene_step(sc, j);
                 if (prev.doc_index == cur.doc_index && gx >= prev.x && gx < prev.x + (double)sp->view_w &&
                     gy >= prev.y && gy < prev.y + (double)sp->view_h) {
@@ -148,7 +153,7 @@ static void note_first_wrong(step_tracker *tr, const sc_scene *sc, size_t idx, d
         .reported_y = step.y,
         .reported_part = step.part,
         .event = step.event,
-        .overlap_prev_pct = compute_prev_overlap_pct(sc, idx),
+        .overlap_prev_pct = compute_prev_overlap_pct(sc, idx, NULL, NULL),
         .why = why,
     };
 }
@@ -203,7 +208,12 @@ static void expand_track_bounds(part_track *pt, const sc_spec *sp, sc_step_truth
     }
 }
 
-static void absorb_track(part_track *keep, part_track *drop) {
+static void absorb_track(step_tracker *tr, part_track *keep, part_track *drop, size_t idx) {
+    for (size_t i = 0; i < idx; ++i) {
+        if (tr->placed[i] == drop) {
+            tr->placed[i] = keep;
+        }
+    }
     drop->absorbed = true;
     if (keep == NULL) {
         return;
@@ -291,7 +301,7 @@ static void record_join_absorptions(step_tracker *tr, const sc_scene *sc, size_t
     if (tr->has_prev && tr->prev_part > step.part) {
         part_track *old = find_track(tr, tr->prev_part);
         if (old != NULL && !old->absorbed) {
-            absorb_track(keep, old);
+            absorb_track(tr, keep, old, idx);
             if (old->truth_group != st.truth_group || old->doc_index != st.doc_index) {
                 tr->false_joins += 1U;
                 note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
@@ -304,7 +314,7 @@ static void record_join_absorptions(step_tracker *tr, const sc_scene *sc, size_t
             continue;
         }
         if (frame_overlaps_track(sp, st, other)) {
-            absorb_track(keep, other);
+            absorb_track(tr, keep, other, idx);
             if (other->truth_group != st.truth_group || other->doc_index != st.doc_index) {
                 tr->false_joins += 1U;
                 note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
@@ -327,10 +337,19 @@ static void record_placed_step(step_tracker *tr, const sc_scene *sc, size_t idx,
         /* A short overlap does not demand a join, but one placed right on shared content is no mistake. */
         bool good_join = st.doc_index == pt->doc_index && st.truth_group != pt->truth_group &&
                          err <= sp->req.max_place_err_px + 1e-9 &&
-                         compute_prev_overlap_pct(sc, idx) >= MIN_JOIN_OVERLAP_PCT;
+                         compute_prev_overlap_pct(sc, idx, tr, pt) >= MIN_JOIN_OVERLAP_PCT;
         if (good_join) {
             pt->truth_group = st.truth_group;
-            tr->good_joins += 1U;
+            bool revisit = false;
+            for (size_t i = 0; i < idx; ++i) {
+                if (tr->placed[i] == pt && sc_scene_step(sc, i).truth_group == st.truth_group) {
+                    revisit = true;
+                    break;
+                }
+            }
+            if (!revisit) {
+                tr->good_joins += 1U;
+            }
         } else if (st.truth_group != pt->truth_group || st.doc_index != pt->doc_index) {
             tr->false_joins += 1U;
             note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
@@ -903,6 +922,9 @@ static bool feed_frames(sc_scene *sc, const sc_spec *sp, const sc_page_ops *ops,
             return false;
         }
         record_step(tracker, sc, i, sc_scene_step(sc, i), step);
+        if (step.event != ROT_PAGE_LOST) {
+            tracker->placed[i] = find_track(tracker, step.part);
+        }
     }
     res->avg_ms = nframes > 0U ? sum_add_ms / (double)nframes : 0.0;
     return true;
@@ -964,9 +986,10 @@ sc_result sc_run_scene_open(sc_scene *sc, const sc_run_opts *opts) {
     uint8_t *frame_buf = malloc(stride * spec->view_h);
     rot_page *page = NULL;
     sc_video_pipe *vpipe = NULL;
+    step_tracker tracker = {.placed = calloc(nframes, sizeof *tracker.placed)};
     rot_page_config pcfg = {.memory_bytes = 0, .spill_dir = opts != NULL ? opts->spill_dir : NULL};
 
-    if (frame_buf == NULL || ops->open(ops_ctx, &pcfg, &page) != ROT_OK) {
+    if (tracker.placed == NULL || frame_buf == NULL || ops->open(ops_ctx, &pcfg, &page) != ROT_OK) {
         snprintf(res.reason, sizeof res.reason, "failed to allocate frame or open page");
         goto cleanup;
     }
@@ -976,7 +999,6 @@ sc_result sc_run_scene_open(sc_scene *sc, const sc_run_opts *opts) {
         goto cleanup;
     }
 
-    step_tracker tracker = {0};
     if (!feed_frames(sc, spec, ops, page, vpipe, frame_buf, stride, &tracker, &res)) {
         res.first_wrong = tracker.first_wrong;
         goto cleanup;
@@ -994,6 +1016,7 @@ sc_result sc_run_scene_open(sc_scene *sc, const sc_run_opts *opts) {
     finish_and_score(sc, spec, ops, page, &tracker, opts, &res);
 
 cleanup:
+    free(tracker.placed);
     if (vpipe != NULL) {
         sc_video_pipe_close(vpipe);
     }
