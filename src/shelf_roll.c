@@ -76,7 +76,9 @@ static void slip(rot_canvas *c, rot_shelf_box b) {
 
 static void actions(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
-    slip(c, l->bar);
+    if (l->actions) {
+        slip(c, l->bar);
+    }
     for (size_t i = 0; i < l->actions; i++) {
         rot_shelf_control a = l->controls[i];
         rot_shelf_box b = a.box;

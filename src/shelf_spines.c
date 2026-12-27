@@ -30,9 +30,11 @@ static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
     int total = (int)l->actions * 50;
     l->bar = beside(b, l->left, 0, total);
     if (m->terms && *m->terms) {
-        l->bar.h -= 24;
-        l->terms = rot_area(l->bar.x, b.y + l->bar.h, total, 24);
-        b.h -= 24;
+        /* Clear of the neighbouring cards, whose stripes reach further out. */
+        int inset = 162 - b.w;
+        l->terms = beside(b, l->left, inset, total - inset < 170 ? 170 : total - inset);
+        l->terms.y += b.h;
+        l->terms.h = 24;
     }
     l->wide = focus(l, m);
     rot_shelf_motion empty = {0};
@@ -71,10 +73,10 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->pile[0] = rot_place(l, x, 24, w, 100);
     l->pile[1] = rot_place(l, x + w, 24, stripes, 100);
     l->badge = rot_place(l, x, 24, m->count < 10 ? 32 : m->count < 100 ? 40 : 58, 34);
+    if (!l->actions && m->motion) {
+        *m->motion = (rot_shelf_motion){0};
+    }
     if (!l->rows) {
-        if (m->motion) {
-            *m->motion = (rot_shelf_motion){0};
-        }
         return;
     }
     l->close = rot_place(l, x + w + stripes, 94, 30, 30);
@@ -84,7 +86,9 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
         b->w += l->first + i == l->selected ? 0 : 12;
         b->x = l->left ? x : l->width - x - b->w;
     }
-    accordion(l, m);
+    if (l->actions) {
+        accordion(l, m);
+    }
 }
 
 static uint32_t paint(uint32_t rgb) {

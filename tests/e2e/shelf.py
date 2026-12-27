@@ -156,6 +156,59 @@ def wait_label(text):
     until(lambda: labels.exists() and text in labels.read_text().splitlines(), f"missing label {text}")
 
 
+def shown():
+    return Path("labels").read_text().splitlines()
+
+
+def open_card(p):
+    # The pile opens with every picture closed until the pointer reaches one.
+    move(p, W - 100, H - HANDLE)
+    time.sleep(0.3)
+    if "CHECK_LABELS" in os.environ:
+        assert not {"Copy picture", "Save", "Remove"} & set(shown())
+    move(p, W - 112, H - ROW)
+
+
+def paste_png():
+    return subprocess.check_output(["wl-paste", "-n", "-t", "image/png"])
+
+
+def check_removal(p):
+    move(p, 50, 50)
+    items = [snip(f"{40+i*60},40 320x320") for i in range(4)]
+    pictures = [Path(item["path"]).read_bytes() for item in items]
+    until(badge, "pile for removal")
+    copy, remove = (202, 302) if SPINES else (410, 248)
+    second = H - ROW - GAP
+    move(p, W - 100, H - 80)
+    move(p, W - 112, second)
+    move(p, W - remove, second)
+    # A double click takes one picture, and the next older one opens in its place.
+    for _ in range(2):
+        p.event(2, 272, 1)
+        time.sleep(0.03)
+        p.event(2, 272, 0)
+        time.sleep(0.09)
+    time.sleep(0.6)
+    assert [item["id"] for item in recent()] == [items[i]["id"] for i in (3, 1, 0)]
+    shot("removed-second")
+    click(p, W - copy, second)
+    assert paste_png() == pictures[1]
+    # Removing the oldest leaves nothing beneath the pointer, so nothing opens.
+    move(p, W - 112, second - GAP)
+    os.environ["CHECK_LABELS"] = "1"
+    click(p, W - remove, second - GAP)
+    until(lambda: len(recent()) == 2, "oldest removed")
+    time.sleep(0.4)
+    shot("removed-oldest")
+    move(p, W - 112, second)
+    click(p, W - copy, second)
+    assert paste_png() == pictures[1]
+    del os.environ["CHECK_LABELS"]
+    clear()
+    print("one picture for each click, the next one opens in its place, nothing opens without the pointer")
+
+
 def check_plain_shot(p):
     os.environ["CHECK_LABELS"] = "1"
     move(p, 50, 50)
@@ -166,7 +219,7 @@ def check_plain_shot(p):
         if restart:
             shelf = subprocess.Popen(["./rotulus", "shelf"])
         until(badge, "plain shot in pile")
-        move(p, W - 100, H - 80)
+        open_card(p)
         wait_label("Copy picture")
         shot("plain")
         assert "Scroll" not in Path("labels").read_text().splitlines()
@@ -236,7 +289,11 @@ def check_card_actions(p):
     print("copy picture, save and remove from card passed")
 
 
+OFFER = "Needs a one-time 39 MB download"
+
+
 def check_text(p):
+    enable = 202 if SPINES else 530
     home = Path.home()
     os.environ["XDG_AI_HOME"] = "/run/nested/ai"
     directory = Path("/run/nested/ai/providers")
@@ -260,9 +317,10 @@ def check_text(p):
     calls = home / "calls"
     os.environ.update(TEXT_DELAY="1", TEXT_LARGE="1", CHECK_LABELS="1")
     rot("config", "set", "text.ask_download", "false")
+    move(p, 50, 50)
     snip(ELSEWHERE)
     until(badge, "pile for text")
-    move(p, W - 100, H - 80)
+    open_card(p)
     until(lambda: calls.exists() and "status" in calls.read_text(), "checking provider")
     time.sleep(0.3)
     shot("download-disabled")
@@ -276,21 +334,27 @@ def check_text(p):
         Path("labels").unlink(missing_ok=True)
         snip(ELSEWHERE)
         until(badge, "pile for changed offer")
-        move(p, W - 100, H - 80)
-        wait_label("39 MB, MIT")
+        open_card(p)
+        time.sleep(0.5)
+        assert OFFER not in shown()
+        move(p, W - enable, H - ROW)
+        wait_label(OFFER)
         (directory / "local.json").write_text(json.dumps(manifest | dict(offers=[offer | change])))
-        click(p, W - (202 if SPINES else 530), H - ROW)
+        click(p, W - enable, H - ROW)
         wait_label("Try again")
         assert "enable" not in calls.read_text()
         clear()
         (directory / "local.json").write_text(json.dumps(manifest))
     snip(ELSEWHERE)
     until(badge, "pile for download")
-    move(p, W - 100, H - 80)
+    open_card(p)
     time.sleep(0.5)
-    wait_label("39 MB, MIT")
+    assert OFFER not in shown()
+    shot("download-quiet")
+    move(p, W - enable, H - ROW)
+    wait_label(OFFER)
     shot("download-offer")
-    click(p, W - (202 if SPINES else 530), H - ROW)
+    click(p, W - enable, H - ROW)
     until(lambda: "enable" in calls.read_text(), "download button")
     wait_label("12 of 39 MB")
     shot("downloading")
@@ -307,11 +371,11 @@ def check_text(p):
     assert paste() == "猫\n고양이"
     move(p, 40, 40)
     time.sleep(0.5)
-    move(p, W - 100, H - 80)
-    time.sleep(0.5)
+    open_card(p)
+    time.sleep(0.4)
     shot("text-ready")
     subprocess.run(["wl-copy", "other"], check=True)
-    click(p, W - (202 if SPINES else 530), H - ROW)
+    click(p, W - enable, H - ROW)
     until(lambda: paste() == "猫\n고양이", "copy ready text")
     assert calls.read_text().count("enable") == 1 and calls.read_text().count("serve") == 1
     clear()
@@ -698,6 +762,7 @@ def main():
     check_drag(p)
     check_plain_shot(p)
     check_card_actions(p)
+    check_removal(p)
     check_button(p)
     if SCALE == 2:
         corners(p)

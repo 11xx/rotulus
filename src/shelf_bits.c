@@ -96,7 +96,9 @@ static void draw(rot_canvas *c) {
         plate(c, l->terms, 2);
         rot_label(c, l->terms, c->m->terms, 18, 400, 0, black);
     }
-    plate(c, l->bar, 2);
+    if (l->actions) {
+        plate(c, l->bar, 2);
+    }
     for (size_t i = 0; i < l->actions; i++) {
         rot_shelf_control a = l->controls[i];
         bool on = c->hover == a.action;

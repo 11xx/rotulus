@@ -41,8 +41,8 @@ typedef struct shelf {
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
-    int64_t collapse, expiry;
-    bool dirty, dragging, done;
+    int64_t collapse, expiry, removed;
+    bool aim, dirty, dragging, done;
     pid_t child;
     int child_fd, scroll_fd;
 } shelf;
@@ -87,22 +87,17 @@ static bool refresh(shelf *s) {
         }
     }
     rot_store_close(&store);
-    bool expanded = s->model.expanded;
-    size_t selected = 0, first = 0;
-    if (expanded && s->model.count) {
-        for (size_t i = 0; i < n; i++) {
-            if (!strcmp(items[i].id, s->items[s->model.selected].id)) {
-                selected = i;
-                size_t row = s->model.selected - s->layout.first;
-                first = i > row ? i - row : 0;
-                break;
-            }
-        }
-    }
+    rot_shelf_model model = s->model;
+    rot_shelf_follow(&model, items, n);
     free_items(s);
     s->items = items;
-    s->model = (rot_shelf_model){
-        .skin = s->layer.skin, .items = items, .count = n, .expanded = expanded, .selected = selected, .first = first};
+    s->model = (rot_shelf_model){.skin = s->layer.skin,
+                                 .items = items,
+                                 .count = n,
+                                 .expanded = model.expanded,
+                                 .selected = model.selected,
+                                 .first = model.first};
+    s->aim = model.expanded;
     s->pressed = ROT_SHELF_NONE;
     s->dirty = true;
     s->bus.refresh = false;
@@ -145,6 +140,14 @@ static bool same_output(const ush_layer_output_info *a, const ush_layer_output_i
            a->logical_w == b->logical_w && a->logical_h == b->logical_h;
 }
 
+/* Rows can move beneath a resting pointer. */
+static void aim(shelf *s, int left, int top) {
+    if (!s->collapse && !s->dragging) {
+        s->model.selected = s->layout.selected;
+        s->hover = rot_shelf_hit(&s->layout, s->pointer_x - left, s->pointer_y - top, &s->model.selected);
+    }
+}
+
 static bool arrange(shelf *s) {
     ush_layer_output_info output = {0};
     if (!choose_output(s, &output)) {
@@ -171,19 +174,27 @@ static bool arrange(shelf *s) {
     s->model.colour_rgba = s->cfg.shelf_colour_rgba;
     s->model.motion = &s->motion;
     s->model.now = rot_shelf_now();
-    s->model.hover = s->hover;
     s->model.text_reporting = s->text.notice.state >= ROT_TEXT_BUSY;
     s->model.pressed = s->pressed;
     s->model.departure = s->cfg.shelf_hint ? s->hint.departure : 1;
     s->model.result = &s->result;
     s->model.text = rot_shelf_text_label(&s->text);
-    s->model.terms = s->text.notice.terms;
-    rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, corner);
+    int w = 0, h = 0, left = 0, top = 0;
+    for (int pass = s->aim && v->target.surface ? 0 : 1; pass < 2; pass++) {
+        s->model.hover = s->hover;
+        s->model.terms = rot_shelf_text_terms(&s->text.notice, s->hover);
+        rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, corner);
+        w = s->layout.width;
+        h = s->layout.height;
+        left = strstr(corner, "-left") ? 0 : (int)output.logical_w - w;
+        top = !strncmp(corner, "top-", 4) ? 0 : (int)output.logical_h - h;
+        if (!pass) {
+            aim(s, left, top);
+        }
+    }
+    s->aim = false;
     s->model.selected = s->layout.selected;
     s->model.first = s->layout.first;
-    int w = s->layout.width, h = s->layout.height;
-    int left = strstr(corner, "-left") ? 0 : (int)output.logical_w - w;
-    int top = !strncmp(corner, "top-", 4) ? 0 : (int)output.logical_h - h;
     if (!v->target.surface) {
         ush_layer_rect bounds = {.x = left, .y = top, .width = w, .height = h};
         return rot_shelf_view_open(&s->layer, v, &output, bounds, "rotulus-shelf");
@@ -206,7 +217,9 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
         s->done = true;
         return;
     }
-    if (s->child || selected >= s->model.count) {
+    /* The second press of a double click must not reach the picture that has just moved into place. */
+    bool again = action == ROT_SHELF_REMOVE && rot_shelf_now() < s->removed + 400;
+    if (s->child || again || selected >= s->model.count) {
         return;
     }
     const rot_item *item = &s->items[selected];
@@ -273,6 +286,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     s->collapse = 0;
     if (ev->kind == USH_LAYER_POINTER_ENTER) {
         ush_layer_set_cursor_shape(s->layer.host, ev->serial, USH_LAYER_CURSOR_GRAB);
+        s->aim = !s->model.expanded;
         s->model.expanded = true;
         s->dirty = true;
     }
@@ -290,12 +304,14 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         } else if (ev->axis_value < 0 && s->model.first) {
             s->model.first--;
         }
+        s->aim = true;
         s->dirty = true;
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
         s->dirty = true;
         if (ev->pressed) {
+            s->model.selected = idx;
             s->pressed = hit;
             s->press_x = s->pointer_x;
             s->press_y = s->pointer_y;
@@ -456,6 +472,7 @@ static bool wait_events(shelf *s) {
     }
     if (fds[TEXT].revents) {
         rot_shelf_text_receive(&s->text);
+        s->aim = s->model.expanded;
         s->dirty = true;
     }
     if (fds[IMAGE].revents) {
@@ -474,7 +491,11 @@ static bool wait_events(shelf *s) {
         do {
             pid = waitpid(s->child, &code, 0);
         } while (pid < 0 && errno == EINTR);
-        rot_shelf_finish(&s->result, pid > 0 && WIFEXITED(code) && WEXITSTATUS(code) == 0, rot_shelf_now());
+        bool done = pid > 0 && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+        if (done && s->result.action == ROT_SHELF_REMOVE) {
+            s->removed = rot_shelf_now();
+        }
+        rot_shelf_finish(&s->result, done, rot_shelf_now());
         s->dirty = true;
         close(s->child_fd);
         s->child_fd = -1;
@@ -498,6 +519,8 @@ static int loop(shelf *s) {
         if (s->collapse && rot_shelf_now() >= s->collapse) {
             s->collapse = 0;
             s->model.expanded = false;
+            s->model.selected = ROT_SHELF_NO_ROW;
+            s->model.first = 0;
             if (s->text.fd < 0 && !*s->text.pending) {
                 s->text.notice = (rot_shelf_text_notice){0};
             }
@@ -529,7 +552,12 @@ static int loop(shelf *s) {
 }
 
 static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview) {
-    shelf s = {.cfg = *cfg, .config_path = opts->config_path, .child_fd = -1, .scroll_fd = -1, .text.fd = -1};
+    shelf s = {.cfg = *cfg,
+               .config_path = opts->config_path,
+               .child_fd = -1,
+               .scroll_fd = -1,
+               .text.fd = -1,
+               .model.selected = ROT_SHELF_NO_ROW};
     if (!rot_shelf_listen(&s.bus)) {
         return rot_shelf_notify(id ? ROT_SHELF_SNIP : ROT_SHELF_SHOW) ? 0 : 2;
     }

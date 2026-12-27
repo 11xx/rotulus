@@ -98,6 +98,7 @@ static void layout(void) {
         assert(rot_shelf_hit(&l, 0, 0, &idx) == ROT_SHELF_NONE);
         model.expanded = true;
         model.first = 13;
+        model.selected = 11;
         rot_shelf_arrange(&l, &model, 1024, 576, corners[i]);
         assert(l.rows == 3 && l.first == 11 && l.selected == 11);
         assert(rot_shelf_hit(&l, l.cards[2].x + 20, l.cards[2].y + 20, &idx) == ROT_SHELF_CARD && idx == 13);
@@ -134,7 +135,7 @@ static void consent(void) {
         .bytes = 38962707,
         .pin = "local/book",
         .license = "MIT",
-        .terms = "39 MB, MIT",
+        .terms = "Needs a one-time 39 MB download",
     };
     rot_shelf_text_notice next = shown;
     next.bytes++;
@@ -148,6 +149,47 @@ static void consent(void) {
     next = shown;
     next.terms[0] = 0;
     assert(rot_shelf_same_offer(&shown, &next));
+    shown.state = ROT_TEXT_OFFER;
+    assert(!rot_shelf_text_terms(&shown, ROT_SHELF_CARD) && !rot_shelf_text_terms(&shown, ROT_SHELF_COPY));
+    assert(!strcmp(rot_shelf_text_terms(&shown, ROT_SHELF_TEXT), shown.terms));
+    shown.state = ROT_TEXT_BUSY;
+    assert(!strcmp(rot_shelf_text_terms(&shown, ROT_SHELF_NONE), shown.terms));
+}
+
+static void follow_one(size_t selected, size_t first, const char *ids, size_t want, size_t want_first) {
+    rot_item old[6] = {0}, now[7] = {0};
+    for (size_t i = 0; i < 6; i++) {
+        old[i].id[0] = (char)('a' + i);
+    }
+    size_t count = strlen(ids);
+    for (size_t i = 0; i < count; i++) {
+        now[i].id[0] = ids[i];
+        if (ids[i] == 'z') {
+            now[i].record = json_pack("{s:s}", "replaces", "c");
+        }
+    }
+    rot_shelf_model m = {.items = old, .count = 6, .selected = selected, .first = first};
+    rot_shelf_follow(&m, now, count);
+    assert(m.items == now && m.count == count && m.selected == want && m.first == want_first);
+    for (size_t i = 0; i < count; i++) {
+        json_decref(now[i].record);
+    }
+}
+
+static void following(void) {
+    const size_t none = ROT_SHELF_NO_ROW;
+    follow_one(2, 1, "abcdef", 2, 1);
+    follow_one(2, 1, "nabcdef", 3, 2);
+    follow_one(2, 1, "abdef", 2, 1);
+    follow_one(0, 0, "bcdef", 0, 0);
+    follow_one(5, 3, "abcde", none, 3);
+    follow_one(5, 0, "abcde", none, 0);
+    follow_one(2, 1, "zabdef", 0, 0);
+    follow_one(none, 0, "nabcdef", none, 0);
+    follow_one(none, 2, "nabcdef", none, 3);
+    follow_one(none, 2, "abdef", none, 2);
+    follow_one(none, 4, "ab", none, 1);
+    follow_one(1, 0, "", none, 0);
 }
 
 static void results(void) {
@@ -291,8 +333,11 @@ static void geometry(const rot_shelf_layout *l, const rot_shelf_model *m) {
 static void bounds(const rot_skin *skin, rot_item *items) {
     const char *corners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
     const int outputs[][2] = {{196, 176}, {320, 240}, {500, 290}, {640, 360}, {1024, 576}, {1280, 720}, {2560, 1440}};
-    rot_shelf_model m = {
-        .skin = skin, .items = items, .expanded = true, .text = "Enable text", .terms = "39 MB, Apache-2.0"};
+    rot_shelf_model m = {.skin = skin,
+                         .items = items,
+                         .expanded = true,
+                         .text = "Enable text",
+                         .terms = "Needs a one-time 39 MB download"};
     for (size_t i = 0; i < 4; i++) {
         for (size_t j = 0; j < sizeof outputs / sizeof *outputs; j++) {
             int w = outputs[j][0], h = outputs[j][1];
@@ -304,6 +349,14 @@ static void bounds(const rot_skin *skin, rot_item *items) {
                     assert(l.width <= w && l.height <= h);
                     assert((l.rows > 0) == (w >= 500 && h >= skin->start + 100 + skin->tail));
                     geometry(&l, &m);
+                    rot_shelf_layout open = l;
+                    m.selected = ROT_SHELF_NO_ROW;
+                    rot_shelf_arrange(&l, &m, w, h, corners[i]);
+                    assert(l.selected == ROT_SHELF_NO_ROW && !l.actions && !l.bar.w && !l.terms.w);
+                    assert(l.rows == open.rows && l.first == open.first && l.height == open.height);
+                    for (size_t k = 0; k < l.rows; k++) {
+                        check_box(&l, l.cards[k], ROT_SHELF_CARD, l.first + k);
+                    }
                 }
             }
         }
@@ -344,7 +397,7 @@ static void labels(const rot_skin *skin, rot_item *items) {
                          .items = items,
                          .expanded = true,
                          .text = "Enable text",
-                         .terms = "9223372036 GB, Apache-2.0 OR MIT OR BSD-3-Clause",
+                         .terms = "Needs a one-time 9223372036 GB download",
                          .result = &result,
                          .count = 100};
     rot_shelf_layout l;
@@ -565,6 +618,7 @@ int main(void) {
     extraction();
     palette();
     consent();
+    following();
     results();
     buttons();
     layout();

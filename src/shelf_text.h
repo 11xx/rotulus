@@ -4,7 +4,7 @@
 #include <string.h>
 #include <sys/types.h>
 
-#include "store.h"
+#include "shelf_layout.h"
 
 typedef enum rot_shelf_text_state {
     ROT_TEXT_UNKNOWN,
@@ -26,6 +26,11 @@ typedef struct rot_shelf_text_notice {
 
 static inline bool rot_shelf_same_offer(const rot_shelf_text_notice *a, const rot_shelf_text_notice *b) {
     return a->bytes == b->bytes && !strcmp(a->pin, b->pin) && !strcmp(a->license, b->license);
+}
+
+/* The offer shows only while the pointer is on its button, progress for as long as it lasts. */
+static inline const char *rot_shelf_text_terms(const rot_shelf_text_notice *notice, rot_shelf_action hover) {
+    return notice->state == ROT_TEXT_BUSY || hover == ROT_SHELF_TEXT ? notice->terms : NULL;
 }
 
 typedef struct rot_shelf_text {

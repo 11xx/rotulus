@@ -59,6 +59,34 @@ void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
     result->expires = result->label ? now + 1500 : 0;
 }
 
+static size_t follow(const rot_shelf_model *old, size_t i, const rot_item *items, size_t count) {
+    for (size_t gone = i; i < old->count; i++) {
+        for (size_t j = 0; j < count; j++) {
+            const char *id = old->items[i].id;
+            const char *replaced = json_string_value(json_object_get(items[j].record, "replaces"));
+            if (!strcmp(items[j].id, id) || (i == gone && replaced && !strcmp(replaced, id))) {
+                return j;
+            }
+        }
+    }
+    return ROT_SHELF_NO_ROW;
+}
+
+void rot_shelf_follow(rot_shelf_model *m, const rot_item *items, size_t count) {
+    size_t selected = follow(m, m->selected, items, count);
+    size_t first = follow(m, m->first, items, count);
+    if (selected != ROT_SHELF_NO_ROW && m->selected >= m->first) {
+        size_t row = m->selected - m->first;
+        first = selected > row ? selected - row : 0;
+    } else if (!m->first) {
+        first = 0;
+    }
+    m->items = items;
+    m->count = count;
+    m->selected = selected;
+    m->first = first != ROT_SHELF_NO_ROW ? first : count ? count - 1 : 0;
+}
+
 static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
     const rot_skin *skin = l->skin;
     const rot_item *item = &m->items[l->selected];
@@ -136,14 +164,14 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     l->width = minimum(width, l->rows ? 720 : s->closed);
     l->height = minimum(height, l->rows ? used - s->gap + s->tail : 176);
     l->first = first;
-    l->selected = m->selected >= first && m->selected - first < l->rows ? m->selected : first;
+    l->selected = m->selected >= first && m->selected - first < l->rows ? m->selected : ROT_SHELF_NO_ROW;
     int y = s->start;
     for (size_t i = 0; i < l->rows; i++) {
         rot_shelf_box b = shape(&m->items[first + i], s->card_width, available);
         l->cards[i] = rot_place(l, s->center - b.w / 2, y, b.w, b.h);
         y += b.h + s->gap;
     }
-    if (l->rows) {
+    if (l->selected != ROT_SHELF_NO_ROW) {
         actions(l, m);
     }
     s->layout(l, m);

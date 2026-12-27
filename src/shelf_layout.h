@@ -4,6 +4,8 @@
 #include "store.h"
 
 enum { ROT_SHELF_ROWS = 8 };
+/* No picture is open: the pointer has not reached one. */
+#define ROT_SHELF_NO_ROW SIZE_MAX
 
 typedef enum rot_shelf_action {
     ROT_SHELF_NONE,
@@ -78,6 +80,9 @@ void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,
                        const char *corner);
+/* Carry the open row and the scroll position over to a changed list. A picture that left is followed by its
+ * replacement, or by the next older one, which takes its place on screen. */
+void rot_shelf_follow(rot_shelf_model *model, const rot_item *items, size_t count);
 rot_shelf_action rot_shelf_hit(const rot_shelf_layout *layout, int x, int y, size_t *index);
 
 #endif

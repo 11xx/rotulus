@@ -61,7 +61,7 @@ static bool describe(provider_choice choice, rot_shelf_text_notice *note) {
     }
     note->bytes = json_integer_value(size);
     memcpy(note->license, license, strlen(license) + 1);
-    n = snprintf(note->terms, sizeof note->terms, "%s, %s", amount, license);
+    n = snprintf(note->terms, sizeof note->terms, "Needs a one-time %s download", amount);
     return n > 0 && (size_t)n < sizeof note->terms;
 }
 
@@ -138,6 +138,7 @@ void rot_shelf_text_start(rot_shelf_text *text, const rot_config *cfg) {
         text->pid = pid;
         if (*text->pending) {
             text->notice.state = ROT_TEXT_BUSY;
+            text->notice.terms[0] = 0;
         }
     }
     text->pending[0] = 0;
