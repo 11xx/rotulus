@@ -19,17 +19,17 @@ typedef struct picture {
     char path[PATH_MAX];
     char digest[65];
     char cache[PATH_MAX];
-    int fd;
     uint32_t width, height;
 } picture;
 
+/* Providers open the file by name, so protect it from pruning while they read. */
 static bool recent_path(const rot_config *cfg, const char *id, char path[PATH_MAX]) {
     rot_store store = {0};
     if (!rot_store_open(&store, cfg)) {
         return false;
     }
-    const rot_item *item = rot_store_find(&store, id);
-    bool found = item != NULL;
+    rot_item *item = rot_store_find(&store, id);
+    bool found = item && rot_store_update(&store, item, "keep_until", json_integer(store.now + ROT_KEEP_MS));
     if (found) {
         memcpy(path, item->path, strlen(item->path) + 1);
     }
@@ -39,32 +39,24 @@ static bool recent_path(const rot_config *cfg, const char *id, char path[PATH_MA
 
 static bool open_picture(const rot_config *cfg, const rot_item *snip, const char *arg, picture *pic) {
     const char *name = arg ? arg : "last";
-    char file[PATH_MAX];
     bool recent = !strcmp(name, "last") || (strlen(name) == ROT_ID_LEN && strspn(name, "0123456789") == ROT_ID_LEN);
     if (snip) {
         recent = *snip->id != 0;
-        memcpy(file, snip->path, strlen(snip->path) + 1);
-    } else if (recent) {
-        if (!recent_path(cfg, name, file)) {
+        name = snip->id;
+    }
+    if (recent) {
+        if (!recent_path(cfg, name, pic->path)) {
             return false;
         }
-    } else if (!realpath(name, file)) {
+        memcpy(pic->cache, pic->path, strlen(pic->path) + 1);
+        *strrchr(pic->cache, '/') = 0;
+    } else if (!realpath(snip ? snip->path : name, pic->path)) {
         return false;
     }
 
-    /* An open descriptor keeps a pruned capture readable across the provider call. */
-    pic->fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     struct stat st;
-    if (pic->fd < 0 || fstat(pic->fd, &st) || !S_ISREG(st.st_mode)) {
+    if (stat(pic->path, &st) || !S_ISREG(st.st_mode)) {
         return false;
-    }
-    int n = snprintf(pic->path, sizeof pic->path, "/proc/%ld/fd/%d", (long)getpid(), pic->fd);
-    if (n <= 0 || (size_t)n >= sizeof pic->path) {
-        return false;
-    }
-    if (recent) {
-        *strrchr(file, '/') = 0;
-        memcpy(pic->cache, file, strlen(file) + 1);
     }
     png_image png = {.version = PNG_IMAGE_VERSION};
     bool ok = png_image_begin_read_from_file(&png, pic->path) != 0;
@@ -195,15 +187,12 @@ static bool run(const rot_cli_opts *opts, const rot_config *cfg, const rot_item 
         }
         return rot_text_enable(choice);
     }
-    picture pic = {.fd = -1};
+    picture pic = {0};
     json_t *result = NULL;
     if (open_picture(cfg, snip, opts->positional, &pic)) {
         result = recognize(&pic, choice, languages);
     } else {
         fprintf(stderr, "rotulus: cannot read PNG input\n");
-    }
-    if (pic.fd >= 0) {
-        close(pic.fd);
     }
     bool ok = result && !rot_sig_cancel_requested() && output(opts, result);
     json_decref(result);

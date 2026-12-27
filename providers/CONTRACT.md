@@ -67,6 +67,7 @@ Never retry automatically.
 {"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"Cancelled","data":{"reason":"cancelled"}}}
 ```
 
+Prefer a regular file whose name ends in `.png`, since some tools check it.
 Keep input bytes stable until completion. Verify the file SHA-256 (lowercase
 hex) before recognition. `languages` lists required BCP 47 tags. Match tags
 case insensitively and exactly, without silently dropping a script subtag.

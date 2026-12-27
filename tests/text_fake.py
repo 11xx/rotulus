@@ -28,6 +28,7 @@ if mode in ("status", "enable"):
 request = json.loads(sys.stdin.readline())
 args = request["params"]
 image = args["input"]
+assert image["path"].endswith(".png")
 data = Path(image["path"]).read_bytes()
 assert image["media_type"] == "image/png" and image["sha256"] == hashlib.sha256(data).hexdigest()
 width, height = struct.unpack(">II", data[16:24])
