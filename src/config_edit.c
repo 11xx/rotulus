@@ -182,7 +182,7 @@ static bool rewrite(FILE *in, FILE *out, const setting *field, const char *value
     return (!in || !ferror(in)) && !ferror(out);
 }
 
-static bool replace_file(const char *path, const setting *field, const char *value) {
+static bool replace_file(const char *path, const setting *field, const char *value, rot_config *updated) {
     char tmp[4096];
     int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
     if (n < 0 || (size_t)n >= sizeof tmp) {
@@ -215,6 +215,7 @@ static bool replace_file(const char *path, const setting *field, const char *val
         ok = false;
     }
     if (ok && rename(tmp, path) == 0) {
+        *updated = check;
         goto done;
     }
     ok = false;
@@ -227,7 +228,7 @@ done:
     return ok;
 }
 
-bool rot_config_set(const char *override, const char *key, const char *value) {
+bool rot_config_set(const char *override, const char *key, const char *value, rot_config *updated) {
     const setting *field = lookup(key);
     if (!field || strpbrk(value, "\r\n") || (!field->quoted && strpbrk(value, "#\"'\\"))) {
         return false;
@@ -256,7 +257,7 @@ bool rot_config_set(const char *override, const char *key, const char *value) {
     if (dir < 0) {
         return false;
     }
-    bool ok = flock(dir, LOCK_EX) == 0 && replace_file(resolved, field, value);
+    bool ok = flock(dir, LOCK_EX) == 0 && replace_file(resolved, field, value, updated);
     close(dir);
     return ok;
 }

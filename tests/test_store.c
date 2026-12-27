@@ -25,6 +25,7 @@ typedef enum fault {
     AFTER_PUBLISH,
     DISK_FULL,
     FOREIGN_OWNER,
+    VANISH,
 } fault;
 
 static fault failure;
@@ -39,6 +40,10 @@ int64_t __wrap_rot_session_now_ms(void) {
 int __real_lstat(const char *path, struct stat *st);
 int __wrap_lstat(const char *path, struct stat *st);
 int __wrap_lstat(const char *path, struct stat *st) {
+    if (failure == VANISH && strstr(path, "/text.json")) {
+        assert(!unlink(path));
+        failure = NORMAL;
+    }
     int rc = __real_lstat(path, st);
     if (!rc && failure == FOREIGN_OWNER && strstr(path, "/recent")) {
         st->st_uid++;
@@ -78,15 +83,15 @@ int __wrap_renameat2(int a, const char *src, int b, const char *dest, unsigned f
     return rc;
 }
 
-int __real_json_object_to_fd(int fd, json_object *obj, int flags);
-int __wrap_json_object_to_fd(int fd, json_object *obj, int flags);
-int __wrap_json_object_to_fd(int fd, json_object *obj, int flags) {
+int __real_json_dumpfd(const json_t *obj, int fd, size_t flags);
+int __wrap_json_dumpfd(const json_t *obj, int fd, size_t flags);
+int __wrap_json_dumpfd(const json_t *obj, int fd, size_t flags) {
     if (failure == DISK_FULL) {
         assert(write(fd, "{", 1) == 1);
         errno = ENOSPC;
         return -1;
     }
-    int rc = __real_json_object_to_fd(fd, obj, flags);
+    int rc = __real_json_dumpfd(obj, fd, flags);
     if (!rc && failure == AFTER_JSON) {
         raise(SIGKILL);
     }
@@ -152,7 +157,7 @@ static void test_crashes(rot_config cfg) {
     assert(!publish(&cfg, &failed));
     failure = NORMAL;
     check_items(&cfg, 2);
-    json_object_put(item.record);
+    json_decref(item.record);
     now += 86400000;
     check_items(&cfg, 0);
 }
@@ -165,7 +170,7 @@ static void test_parallel(rot_config cfg) {
         if (!pids[i]) {
             rot_item child = {0};
             assert(publish(&cfg, &child));
-            json_object_put(child.record);
+            json_decref(child.record);
             _exit(0);
         }
     }
@@ -181,7 +186,7 @@ static void test_parallel(rot_config cfg) {
     assert(rot_store_open(&store, &cfg));
     assert(!strcmp(rot_store_find(&store, "last")->id, later.id));
     rot_store_close(&store);
-    json_object_put(later.record);
+    json_decref(later.record);
     now += 86405000;
     check_items(&cfg, 0);
 }
@@ -192,6 +197,44 @@ static void add_extra(const rot_item *item, off_t bytes) {
     assert(n > 0 && (size_t)n < sizeof path);
     int fd = open(path, O_CREAT | O_WRONLY, 0600);
     assert(fd >= 0 && !ftruncate(fd, bytes) && !close(fd));
+}
+
+static void test_recovery(rot_config cfg) {
+    rot_item a = {0}, b = {0}, c = {0};
+    assert(publish(&cfg, &a));
+    add_extra(&a, 1000);
+    failure = VANISH;
+    assert(publish(&cfg, &b));
+    assert(failure == NORMAL);
+    check_items(&cfg, 2);
+
+    int fd = open("rotulus/recent/.sequence", O_WRONLY | O_TRUNC);
+    assert(fd >= 0 && write(fd, "bad", 3) == 3 && !close(fd));
+    assert(publish(&cfg, &c));
+    assert(strcmp(c.id, b.id) > 0);
+    check_items(&cfg, 3);
+
+    char record[200], extra[200], dir[200];
+    int n = snprintf(dir, sizeof dir, "%s/%s", root, a.id);
+    assert(n > 0 && (size_t)n < sizeof dir);
+    n = snprintf(record, sizeof record, "%s/item.json", dir);
+    assert(n > 0 && (size_t)n < sizeof record);
+    n = snprintf(extra, sizeof extra, "%s/text.json", dir);
+    assert(n > 0 && (size_t)n < sizeof extra);
+    FILE *fp = fopen(record, "w");
+    assert(fp);
+    fputs("{\"schema\":\"rotulus/item-2\"}", fp);
+    assert(!fclose(fp));
+    add_extra(&a, 1000000);
+    cfg.max_mb = 1;
+    check_items(&cfg, 1);
+    assert(!access(a.path, F_OK) && access(b.path, F_OK) != 0 && !access(c.path, F_OK));
+    assert(!unlink(a.path) && !unlink(record) && !unlink(extra) && !rmdir(dir));
+    now += 86400000;
+    check_items(&cfg, 0);
+    json_decref(a.record);
+    json_decref(b.record);
+    json_decref(c.record);
 }
 
 static void test_retention(rot_config cfg) {
@@ -207,8 +250,7 @@ static void test_retention(rot_config cfg) {
     now += 3599000;
     rot_store store = {0};
     assert(rot_store_open(&store, &cfg));
-    assert(
-        rot_store_update(&store, rot_store_find(&store, b.id), "keep_until", json_object_new_int64(now + ROT_KEEP_MS)));
+    assert(rot_store_update(&store, rot_store_find(&store, b.id), "keep_until", json_integer(now + ROT_KEEP_MS)));
     rot_store_close(&store);
     assert(publish(&cfg, &c));
     add_extra(&c, 1250000);
@@ -223,9 +265,9 @@ static void test_retention(rot_config cfg) {
     assert(access(b.path, F_OK) != 0 && !access(c.path, F_OK));
     now += 3600000;
     check_items(&cfg, 0);
-    json_object_put(a.record);
-    json_object_put(b.record);
-    json_object_put(c.record);
+    json_decref(a.record);
+    json_decref(b.record);
+    json_decref(c.record);
 }
 
 static void test_oversize(rot_config cfg) {
@@ -249,8 +291,8 @@ static void test_oversize(rot_config cfg) {
     free(pixels);
     assert(item.size > 1000000 && !access(item.path, F_OK) && access(old.path, F_OK) != 0);
     check_items(&cfg, 1);
-    json_object_put(item.record);
-    json_object_put(old.record);
+    json_decref(item.record);
+    json_decref(old.record);
     now += 86400000;
     check_items(&cfg, 0);
 }
@@ -280,19 +322,20 @@ static void test_config(void) {
     assert(!symlink("target", "config"));
     int old = open("target", O_RDONLY);
     assert(old >= 0);
-    assert(rot_config_set("config", "snip.copy", "path"));
+    rot_config updated = {0};
+    assert(rot_config_set("config", "snip.copy", "path", &updated));
     struct stat before = {0}, after = {0};
     assert(!fstat(old, &before) && !stat("target", &after) && before.st_ino != after.st_ino);
     close(old);
     assert(!lstat("config", &after) && S_ISLNK(after.st_mode));
-    assert(rot_config_set("config", "snip.notify", "false"));
-    assert(rot_config_set("config", "recent.max_mb", "4"));
-    assert(rot_config_set("config", "output.directory", "a\"#b\\c"));
-    assert(!rot_config_set("config", "recent.max_mb", "0"));
-    assert(!rot_config_set("config", "recent.max_age_hours", "4294967296"));
-    assert(!rot_config_set("config", "snip.copy", "invalid"));
-    assert(!rot_config_set("config", "snip.notify", "yes"));
-    assert(!rot_config_set("config", "future.value", "1"));
+    assert(rot_config_set("config", "snip.notify", "false", &updated));
+    assert(rot_config_set("config", "recent.max_mb", "4", &updated));
+    assert(rot_config_set("config", "output.directory", "a\"#b\\c", &updated));
+    assert(!rot_config_set("config", "recent.max_mb", "0", &updated));
+    assert(!rot_config_set("config", "recent.max_age_hours", "4294967296", &updated));
+    assert(!rot_config_set("config", "snip.copy", "invalid", &updated));
+    assert(!rot_config_set("config", "snip.notify", "yes", &updated));
+    assert(!rot_config_set("config", "future.value", "1", &updated));
     rot_config cfg = {0};
     char error[128];
     assert(rot_config_load("config", &cfg, error, sizeof error) == ROT_OK);
@@ -319,6 +362,7 @@ int main(void) {
     test_crashes(cfg);
     test_parallel(cfg);
     test_retention(cfg);
+    test_recovery(cfg);
     test_oversize(cfg);
     test_config();
     assert(!unlink("rotulus/recent/.sequence") && !rmdir(root) && !rmdir("rotulus"));

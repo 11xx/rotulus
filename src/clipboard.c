@@ -54,9 +54,27 @@ void rot_notify_snip(void) {
     (void)run_helper(-1, ROT_COPY_NONE, NULL);
 }
 
+static bool offer(const rot_item *item, rot_copy_mode mode) {
+    int fd = -1;
+    if (mode == ROT_COPY_IMAGE) {
+        fd = open(item->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+    }
+    bool ok = run_helper(fd, mode, item->path);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return ok;
+}
+
 bool rot_clipboard_copy(const rot_item *item, rot_copy_mode mode, bool automatic) {
     if (mode == ROT_COPY_NONE) {
         return true;
+    }
+    if (!*item->id) {
+        return offer(item, mode);
     }
     char cache[4096], path[4096];
     if (!rot_cli_resolve_cache_dir(cache, sizeof cache)) {
@@ -83,17 +101,7 @@ bool rot_clipboard_copy(const rot_item *item, rot_copy_mode mode, bool automatic
         ok = true;
         goto done;
     }
-    int fd = -1;
-    if (mode == ROT_COPY_IMAGE) {
-        fd = open(item->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) {
-            goto done;
-        }
-    }
-    ok = run_helper(fd, mode, item->path);
-    if (fd >= 0) {
-        close(fd);
-    }
+    ok = offer(item, mode);
     if (ok && strcmp(last, item->id) < 0) {
         ok = pwrite(lock, item->id, ROT_ID_LEN, 0) == ROT_ID_LEN;
     }

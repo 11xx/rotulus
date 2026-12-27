@@ -14,6 +14,7 @@
 
 #include <openssl/evp.h>
 #include "cli_opts.h"
+#include "cli_output.h"
 #include "cli_signals.h"
 #include "session.h"
 
@@ -50,7 +51,7 @@ static int lock_root(char root[4096]) {
 static bool walk(const char *path, uint64_t *size) {
     struct stat st = {0};
     if (lstat(path, &st) != 0) {
-        return false;
+        return errno == ENOENT;
     }
     if (!S_ISDIR(st.st_mode)) {
         if (!size) {
@@ -92,39 +93,52 @@ static bool valid_id(const char *name) {
 }
 
 const char *rot_item_string(const rot_item *item, const char *key) {
-    json_object *val = json_object_object_get(item->record, key);
-    return json_object_is_type(val, json_type_string) ? json_object_get_string(val) : "";
+    json_t *val = json_object_get(item->record, key);
+    return json_is_string(val) ? json_string_value(val) : "";
 }
 
 static int64_t number(const rot_item *item, const char *key) {
-    return json_object_get_int64(json_object_object_get(item->record, key));
+    return json_integer_value(json_object_get(item->record, key));
 }
 
 static bool read_item(const char *dir, const char *id, rot_item *item) {
     char path[4096];
-    if (!directory_ok(dir, true) || !join(path, dir, "item.json")) {
+    if (!directory_ok(dir, false) || !join(path, dir, "item.json")) {
         return false;
     }
     struct stat st = {0};
     if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) {
         return false;
     }
-    item->record = json_object_from_file(path);
+    item->record = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
     if (!item->record) {
         return false;
+    }
+    const char *schema = rot_item_string(item, "schema");
+    if (!strncmp(schema, "rotulus/item-", 13) && schema[13] &&
+        strspn(schema + 13, "0123456789") == strlen(schema + 13) && strcmp(schema, "rotulus/item-1")) {
+        item->hidden = true;
+        if (!walk(dir, &item->size)) {
+            fprintf(stderr, "rotulus: warning: could not count a newer item\n");
+        }
+        return true;
     }
     const char *file = rot_item_string(item, "file");
     if (strcmp(rot_item_string(item, "schema"), "rotulus/item-1") || strcmp(rot_item_string(item, "id"), id) ||
         strncmp(file, "rotulus-", 8) || strchr(file, '/') || !join(item->path, dir, file) ||
-        lstat(item->path, &st) != 0 || !S_ISREG(st.st_mode) || !walk(dir, &item->size)) {
-        json_object_put(item->record);
+        lstat(item->path, &st) != 0 || !S_ISREG(st.st_mode) || access(item->path, R_OK) != 0 ||
+        st.st_size != number(item, "bytes")) {
+        json_decref(item->record);
         return false;
+    }
+    if (!walk(dir, &item->size)) {
+        fprintf(stderr, "rotulus: warning: could not count all item files\n");
     }
     memcpy(item->id, id, sizeof item->id);
     return true;
 }
 
-static bool write_record(const char *dir, json_object *record) {
+static bool write_record(const char *dir, json_t *record) {
     char path[4096], tmp[4096];
     if (!join(path, dir, "item.json") || !join(tmp, dir, ".item-XXXXXX")) {
         return false;
@@ -133,7 +147,7 @@ static bool write_record(const char *dir, json_object *record) {
     if (fd < 0) {
         return false;
     }
-    bool ok = json_object_to_fd(fd, record, JSON_C_TO_STRING_PLAIN) == 0;
+    bool ok = json_dumpfd(record, fd, JSON_COMPACT) == 0;
     if (close(fd) != 0 || !ok || rename(tmp, path) != 0) {
         unlink(tmp);
         return false;
@@ -141,10 +155,9 @@ static bool write_record(const char *dir, json_object *record) {
     return true;
 }
 
-bool rot_store_update(rot_store *store, rot_item *item, const char *key, json_object *value) {
+bool rot_store_update(rot_store *store, rot_item *item, const char *key, json_t *value) {
     char dir[4096];
-    if (!value || json_object_object_add(item->record, key, value) != 0) {
-        json_object_put(value);
+    if (!value || json_object_set_new(item->record, key, value) != 0) {
         return false;
     }
     return join(dir, store->root, item->id) && write_record(dir, item->record);
@@ -157,7 +170,7 @@ static bool protected_item(const rot_store *store, const rot_item *item) {
 
 bool rot_store_remove(rot_store *store, rot_item *item) {
     if (protected_item(store, item)) {
-        if (!rot_store_update(store, item, "removed", json_object_new_boolean(true))) {
+        if (!rot_store_update(store, item, "removed", json_boolean(true))) {
             return false;
         }
         item->hidden = true;
@@ -212,11 +225,12 @@ static bool scan(rot_store *store) {
         const char *name = entry->d_name;
         char path[4096];
         if (!join(path, store->root, name)) {
-            break;
+            fprintf(stderr, "rotulus: warning: recent entry path too long\n");
+            continue;
         }
         if (!valid_id(name)) {
             if (!recover(path, name)) {
-                break;
+                fprintf(stderr, "rotulus: warning: cannot remove stray recent entry\n");
             }
             continue;
         }
@@ -228,7 +242,10 @@ static bool scan(rot_store *store) {
         rot_item *item = &items[store->count];
         *item = (rot_item){0};
         if (!read_item(path, name, item)) {
-            break;
+            if (!walk(path, NULL)) {
+                fprintf(stderr, "rotulus: warning: cannot discard damaged recent item\n");
+            }
+            continue;
         }
         store->count++;
     }
@@ -249,12 +266,12 @@ static bool prune(rot_store *store, const rot_config *cfg) {
         if (!item->size) {
             continue;
         }
-        item->hidden = number(item, "created_at") <= cutoff || number(item, "removed") != 0;
-        if (item->hidden && !protected_item(store, item)) {
-            if (!rot_store_remove(store, item)) {
-                return false;
+        if (!item->hidden &&
+            (number(item, "created_at") <= cutoff || json_is_true(json_object_get(item->record, "removed")))) {
+            item->hidden = true;
+            if (!protected_item(store, item) && !rot_store_remove(store, item)) {
+                fprintf(stderr, "rotulus: warning: cannot discard expired recent item\n");
             }
-            continue;
         }
         if (!newest && !item->hidden) {
             newest = item;
@@ -269,9 +286,11 @@ static bool prune(rot_store *store, const rot_config *cfg) {
         if (item == newest || item->hidden || protected_item(store, item)) {
             continue;
         }
-        total -= item->size;
-        if (!rot_store_remove(store, item)) {
-            return false;
+        uint64_t size = item->size;
+        if (rot_store_remove(store, item)) {
+            total -= size;
+        } else {
+            fprintf(stderr, "rotulus: warning: cannot prune recent item\n");
         }
     }
     return true;
@@ -279,7 +298,7 @@ static bool prune(rot_store *store, const rot_config *cfg) {
 
 void rot_store_close(rot_store *store) {
     for (size_t i = 0; i < store->count; i++) {
-        json_object_put(store->items[i].record);
+        json_decref(store->items[i].record);
     }
     free(store->items);
     close(store->lock);
@@ -360,24 +379,12 @@ static bool record_picture(rot_item *item, const rot_origin *origin, const rot_r
     if (!digest_file(item->path, digest, &bytes)) {
         return false;
     }
-    json_object *obj = json_object_new_object();
-    item->record = obj;
-    if (!obj) {
-        return false;
-    }
-    json_object_object_add(obj, "schema", json_object_new_string("rotulus/item-1"));
-    json_object_object_add(obj, "id", json_object_new_string(item->id));
-    json_object_object_add(obj, "kind", json_object_new_string(scroll ? "scroll" : "snip"));
-    json_object_object_add(obj, "created_at", json_object_new_int64(now));
-    json_object_object_add(obj, "geometry", json_object_new_string(origin->geometry));
-    json_object_object_add(obj, "outputs", json_object_new_string(origin->outputs));
-    json_object_object_add(obj, "scale", json_object_new_double(origin->scale));
-    json_object_object_add(obj, "width", json_object_new_int64(src->width));
-    json_object_object_add(obj, "height", json_object_new_int64(src->height));
-    json_object_object_add(obj, "format", json_object_new_string("png"));
-    json_object_object_add(obj, "bytes", json_object_new_int64(bytes));
-    json_object_object_add(obj, "digest", json_object_new_string(digest));
-    return true;
+    item->record = json_pack("{s:s,s:s?,s:s,s:I,s:s,s:s,s:f,s:I,s:I,s:s,s:I,s:s}", "schema", "rotulus/item-1", "id",
+                             *item->id ? item->id : NULL, "kind", scroll ? "scroll" : "snip", "created_at",
+                             (json_int_t)now, "geometry", origin->geometry, "outputs", origin->outputs, "scale",
+                             origin->scale, "width", (json_int_t)src->width, "height", (json_int_t)src->height,
+                             "format", "png", "bytes", (json_int_t)bytes, "digest", digest);
+    return item->record != NULL;
 }
 
 /* Reserve capture order before encoding. Wall time may repeat or go backwards. */
@@ -399,19 +406,26 @@ static int begin_stage(char stage[4096], rot_item *item, int64_t *created) {
     int64_t prev = 0;
     ssize_t n = read(seq, &prev, sizeof prev);
     int64_t next = *created * 1000000;
-    bool ok = (n == 0 || n == sizeof prev) && prev >= 0 && prev < INT64_MAX;
-    if (ok && prev >= next) {
+    struct stat st = {0};
+    if (n == sizeof prev && fstat(seq, &st) == 0 && st.st_size == sizeof prev && prev >= next && prev < INT64_MAX) {
         next = prev + 1;
     }
-    ok = ok && pwrite(seq, &next, sizeof next, 0) == sizeof next;
-    if (close(seq) != 0 || !ok) {
-        goto done;
+    bool ok = false;
+    for (; next < INT64_MAX; next++) {
+        if (snprintf(item->id, sizeof item->id, "%019" PRId64, next) != ROT_ID_LEN) {
+            break;
+        }
+        int len = snprintf(stage, 4096, "%s/.pending-%s", root, item->id);
+        if (len < 0 || len >= 4096 || !join(item->path, stage, "picture.png")) {
+            break;
+        }
+        if (!fstatat(lock, item->id, &st, AT_SYMLINK_NOFOLLOW) || !lstat(stage, &st)) {
+            continue;
+        }
+        ok = pwrite(seq, &next, sizeof next, 0) == sizeof next && ftruncate(seq, sizeof next) == 0;
+        break;
     }
-    if (snprintf(item->id, sizeof item->id, "%019" PRId64, next) != ROT_ID_LEN) {
-        goto done;
-    }
-    int len = snprintf(stage, 4096, "%s/.pending-%s", root, item->id);
-    if (len < 0 || len >= 4096 || !join(item->path, stage, "picture.png") || mkdir(stage, 0700) != 0) {
+    if (close(seq) != 0 || !ok || mkdir(stage, 0700) != 0) {
         goto done;
     }
     fd = open(stage, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -459,9 +473,9 @@ static bool admit(rot_store *store, const char *stage, rot_item *item) {
         rename(item->path, picture) != 0 || !join(item->path, dir, file)) {
         return false;
     }
-    json_object_object_add(item->record, "file", json_object_new_string(file));
-    json_object_object_add(item->record, "path", json_object_new_string(item->path));
-    if (!write_record(stage, item->record) || !walk(stage, &item->size) || rot_sig_cancel_requested()) {
+    if (json_object_set_new(item->record, "file", json_string(file)) ||
+        json_object_set_new(item->record, "path", json_string(item->path)) || !write_record(stage, item->record) ||
+        !walk(stage, &item->size) || rot_sig_cancel_requested()) {
         return false;
     }
     return renameat2(AT_FDCWD, stage, AT_FDCWD, dir, RENAME_NOREPLACE) == 0;
@@ -470,6 +484,30 @@ static bool admit(rot_store *store, const char *stage, rot_item *item) {
 static bool cancelled(void *ctx) {
     (void)ctx;
     return rot_sig_cancel_requested();
+}
+
+bool rot_store_fallback(const rot_row_source *src, const rot_origin *origin, bool scroll, rot_item *item) {
+    if (rot_sig_cancel_requested() ||
+        rot_cli_reserve_output_path(NULL, scroll ? "scroll" : "snip", "png", item->path, sizeof item->path) != ROT_OK) {
+        return false;
+    }
+    if (rot_picture_write_cancel(item->path, ROT_FMT_PNG, src, cancelled, NULL) != ROT_OK) {
+        unlink(item->path);
+        return false;
+    }
+    fprintf(stderr, "rotulus: recent store unavailable, saved permanent picture to %s\n", item->path);
+    if (scroll) {
+        return true;
+    }
+    if (!record_picture(item, origin, src, false, rot_session_now_ms())) {
+        return false;
+    }
+    json_object_set_new(item->record, "file", json_string(strrchr(item->path, '/') + 1));
+    json_object_set_new(item->record, "path", json_string(item->path));
+    json_object_set_new(item->record, "saved_path", json_string(item->path));
+    json_object_set_new(item->record, "error",
+                        json_pack("{s:s,s:s}", "code", "io-error", "message", "recent store unavailable"));
+    return true;
 }
 
 bool rot_store_begin(const rot_config *cfg, const rot_row_source *src, const rot_origin *origin, bool scroll,
@@ -490,7 +528,7 @@ bool rot_store_begin(const rot_config *cfg, const rot_row_source *src, const rot
     if (items) {
         store->items = items;
         if (scroll && origin->replaces[0] && rot_store_find(store, origin->replaces)) {
-            json_object_object_add(item.record, "replaces", json_object_new_string(origin->replaces));
+            json_object_set_new(item.record, "replaces", json_string(origin->replaces));
         }
         ok = admit(store, stage, &item);
     }
@@ -501,7 +539,7 @@ bool rot_store_begin(const rot_config *cfg, const rot_row_source *src, const rot
     }
 done:
     if (!ok) {
-        json_object_put(item.record);
+        json_decref(item.record);
         walk(stage, NULL);
     }
     close(fd);
@@ -512,10 +550,12 @@ bool rot_store_finish(rot_store *store, const rot_config *cfg, rot_item *item, b
     const char *replace = rot_item_string(item, "replaces");
     rot_item *old = *replace ? rot_store_find(store, replace) : NULL;
     if (commit && old) {
-        commit = rot_store_remove(store, old);
+        if (!rot_store_remove(store, old)) {
+            fprintf(stderr, "rotulus: warning: cannot retire previous snip\n");
+        }
     }
     if (commit) {
-        json_object_get(item->record);
+        json_incref(item->record);
         store->items[store->count++] = *item;
         qsort(store->items, store->count, sizeof *store->items, newest_first);
         if (!prune(store, cfg)) {

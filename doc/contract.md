@@ -34,13 +34,13 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 
 - `[capture]`: `fps` is an upper frame-rate limit in frames per second (default `60`; `0` captures every compositor redraw). `--fps` overrides it.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
-- `[output]`: `directory` (default `~/Pictures/Screenshots`), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
+- `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
-Use dotted names, for example `rotulus config set snip.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys are ignored when loading and cannot be set through the CLI. An empty `output.directory` means no configured directory.
+Use dotted names, for example `rotulus config set snip.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys produce a warning naming the setting and cannot be set through the CLI. An empty `output.directory` means no configured directory.
 
-**Scrolls are temporary by default.** With neither `-o` nor a configured output directory, a scroll writes a recent PNG regardless of the permanent format setting. Its JSON remains `rotulus/capture-1`. Use `-o` or set `[output] directory` for a permanent scroll. A shot always uses the permanent output rules.
+**Scrolls are temporary by default.** With neither `-o` nor a configured output directory, a scroll writes a recent PNG regardless of the permanent format setting. Its JSON remains `rotulus/capture-1`. Use `-o` or set `[output] directory` for a permanent scroll. With the directory unset, `shot`, `snip --save` and `recent save` use `~/Pictures/Screenshots` for permanent copies. A plain `snip` always uses the recent store.
 
 When `-o` / `--output` is omitted, `shot` and permanent `scroll` claim a timestamped filename (`rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`, with `shot` or `scroll` as the kind and collision suffixes `-2`, `-3`, ... before the extension) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
 
@@ -59,7 +59,7 @@ rotulus scroll --replaces ID [--foreground | --duration SECONDS]
 
 The default selector is slurp. `--boxes` restricts slurp to one logical rectangle per line in the form `X,Y WxH [label]`, read from a file or standard input (`-`). The caller supplies window bounds. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds. The capture stream requires equal scales across a region.
 
-Output discovery starts before selection. Capture starts when slurp exits. The selected area has no stroke or fill. A compositor may fade an earlier selection frame after a quick release. The stream keeps the latest picture after 100 ms without region damage. It limits retries to 2.5 seconds. A continuously changing crop can time out. Direct geometry, monitor and desktop captures use the first frame.
+Output discovery starts before selection. Capture starts when slurp exits. The selected area has no stroke or fill. A compositor may fade an earlier selection frame after a quick release. The stream keeps the latest picture after 100 ms without region damage. If damage continues for one second after selection, it takes the newest available frame. Direct geometry, monitor and desktop captures use the first frame.
 
 By default `wl-copy` owns an `image/png` offer after rotulus exits. `--copy path` offers the temporary path as text. `--copy none` leaves the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. Notifications use `notify-send` when present. `--save` also writes a permanent copy using the configured directory and format.
 
@@ -77,7 +77,9 @@ Each picture occupies one directory under `$XDG_CACHE_HOME/rotulus/recent/` (fal
 
 `last` resolves to the newest live item. `list` prints ID, kind and path newest first. `path` prints the temporary path, `copy` offers the PNG and `save` prints the permanent path. Without `-o`, save uses the configured format and directory. An explicit filename selects its format by extension. Permanent copies must be outside the recent store. `remove` and `clear` discard one or all recent pictures and leave permanent copies alone. JSON mode returns the affected record, or an array for list and clear.
 
-The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
+If recent publication fails, a snip or temporary scroll saves a permanent PNG under `~/Pictures/Screenshots` and exits 4. Standard error and the JSON `error` field explain the fallback. A fallback snip has a null `id` and a `saved_path`. A failed strip or result JSON write also exits 4 and keeps the picture.
+
+The store discards items with unreadable records or missing pictures. Other numbered item schemas remain hidden and count toward the size limit. The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
 
 `scroll --replaces ID` uses the snip's region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the snip. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the snip in place. With a permanent destination, `--replaces` also publishes a recent PNG.
 

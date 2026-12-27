@@ -388,8 +388,14 @@ static rot_status commit_picture(const rot_cli_opts *opts, const rot_config *cfg
             origin.replaces[0] = 0;
         }
         if (!rot_store_begin(cfg, source, &origin, true, &store, item)) {
-            st = ROT_ERR_IO;
-            fprintf(stderr, "rotulus: cannot publish recent scroll\n");
+            if (temporary && rot_store_fallback(source, &origin, true, item)) {
+                res->path = item->path;
+            } else if (temporary) {
+                return rot_sig_cancel_requested() ? ROT_ERR_CANCELLED : ROT_ERR_IO;
+            } else {
+                fprintf(stderr, "rotulus: cannot publish recent scroll, permanent picture retained\n");
+            }
+            note_side_error(res, ROT_ERR_IO, "recent store unavailable, permanent picture retained");
         } else if (temporary) {
             res->path = item->path;
         }
@@ -403,10 +409,15 @@ static rot_status commit_picture(const rot_cli_opts *opts, const rot_config *cfg
     }
     bool cancelled = st == ROT_ERR_CANCELLED || rot_sig_cancel_requested();
     if (item->record) {
+        if (res->error_status != ROT_OK && json_object_del(item->record, "replaces") == 0) {
+            rot_store_update(
+                &store, item, "error",
+                json_pack("{s:s,s:s}", "code", rot_status_name(res->error_status), "message", res->error_message));
+        }
         if (!rot_store_finish(&store, cfg, item, st == ROT_OK && !cancelled)) {
             st = ROT_ERR_IO;
         }
-        json_object_put(item->record);
+        json_decref(item->record);
     }
     return cancelled ? ROT_ERR_CANCELLED : st;
 }

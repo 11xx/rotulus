@@ -45,12 +45,9 @@ int main(int argc, char **argv) {
     bool config = !strcmp(opts.cmd, "config");
     bool recent = !strcmp(opts.cmd, "recent");
     if (config && opts.positional && !strcmp(opts.positional, "set") && opts.argument && opts.value) {
-        if (!rot_config_set(opts.config_path, opts.argument, opts.value)) {
-            fprintf(stderr, "rotulus: could not set %s\n", opts.argument);
-            return 2;
-        }
         rot_config updated = {0};
-        if (load_config_with_overrides(&opts, &updated) != 0) {
+        if (!rot_config_set(opts.config_path, opts.argument, opts.value, &updated)) {
+            fprintf(stderr, "rotulus: could not set %s\n", opts.argument);
             return 2;
         }
         rot_store_sweep(&updated);

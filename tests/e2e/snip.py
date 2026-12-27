@@ -10,7 +10,9 @@ import socket
 import statistics
 import struct
 import subprocess
+import threading
 import time
+import tempfile
 
 from verify import decode_png_rgba, verify_rect_pixels
 
@@ -155,21 +157,141 @@ def check_abort(original):
     assert ready.exists()
     p.terminate()
     assert p.wait(timeout=3) == 130 and recent() == [original]
-    failed = subprocess.run(
-        [
+    for permanent in (False, True):
+        args = [
             "./rotulus",
             "scroll",
             "--replaces",
             "last",
             "--duration",
             "0.1",
+            "--json",
             "--result-json",
             "permanent.png/bad.json",
-        ],
-        capture_output=True,
-    )
-    assert failed.returncode == 2 and recent() == [original]
-    print("snip: cancelled scroll and finalization failure retain original")
+        ]
+        if permanent:
+            args.extend(["-o", "preserved.png", "--format", "png"])
+        failed = subprocess.run(args, capture_output=True)
+        assert failed.returncode == 4 and b"result JSON" in failed.stderr
+        record = json.loads(failed.stdout)
+        assert "result JSON" in record["error"]["message"] and Path(record["path"]).is_file()
+        assert Path(record["path"]).read_bytes() == Path(original["path"]).read_bytes()
+        saved = recent()
+        assert original in saved and all("replaces" not in item for item in saved)
+        assert len(saved) == 2 and saved[0]["kind"] == "scroll"
+        assert saved[0]["path"] != record["path"] if permanent else saved[0]["path"] == record["path"]
+        assert Path(saved[0]["path"]).read_bytes() == Path(original["path"]).read_bytes()
+        rot("recent", "remove", saved[0]["id"])
+    print("snip: cancellation and result failures preserve original and finished pictures")
+
+
+def check_damage(reference):
+    for damage in ("empty", "broken", "absent", "missing", "unreadable", "sequence", "future", "stray"):
+        rot("recent", "clear")
+        item = json.loads(rot("snip", "--geometry", REGION, "--copy", "none", "--json"))
+        path = Path(item["path"])
+        record = path.parent / "item.json"
+        if damage == "empty":
+            record.write_text("{}")
+        elif damage == "broken":
+            record.write_text("{")
+        elif damage == "absent":
+            record.unlink()
+        elif damage == "missing":
+            path.unlink()
+        elif damage == "unreadable":
+            path.chmod(0)
+        elif damage == "sequence":
+            (STORE / ".sequence").write_bytes(b"bad")
+        elif damage == "future":
+            record.write_text('{"schema":"rotulus/item-2"}')
+        else:
+            stray = STORE / ".pending-9999999999999999999"
+            stray.write_text("stray")
+        proc = subprocess.run(
+            ["./rotulus", "snip", "--geometry", REGION, "--copy", "none", "--json"],
+            capture_output=True,
+            check=True,
+        )
+        new = json.loads(proc.stdout)
+        if damage == "stray":
+            assert b"warning" in proc.stderr
+            stray.unlink()
+        assert Path(new["path"]).read_bytes() == reference
+        expected = [new, item] if damage in ("sequence", "stray") else [new]
+        assert recent() == expected, damage
+        if damage == "future":
+            assert path.exists() and json.loads(record.read_text()) == {"schema": "rotulus/item-2"}
+            path.unlink()
+            record.unlink()
+            path.parent.rmdir()
+        elif len(expected) == 1:
+            assert not path.parent.exists()
+    print("snip: damaged entries, sequence recovery, stray warning and future schema passed")
+
+
+def check_fallback(reference):
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        home = Path(tmp)
+        (home / "rotulus").mkdir()
+        (home / "rotulus/recent").symlink_to(home)
+        env = dict(os.environ, HOME=tmp, XDG_CACHE_HOME=tmp)
+        for op in ("snip", "scroll"):
+            extra = (
+                ["--copy", "none"]
+                if op == "snip"
+                else ["--duration", "0.1", "--result-json", str(home / "result.json")]
+            )
+            proc = subprocess.run(
+                ["./rotulus", op, "--geometry", REGION, "--json", *extra], env=env, capture_output=True
+            )
+            assert proc.returncode == 4 and b"permanent picture" in proc.stderr, proc.stderr
+            record = json.loads(proc.stdout)
+            path = Path(record["path"])
+            assert path.parent == home / "Pictures/Screenshots" and path.read_bytes() == reference
+            assert "recent store" in record["error"]["message"]
+            if op == "snip":
+                assert record["id"] is None and record["saved_path"] == str(path)
+            else:
+                assert record == json.loads((home / "result.json").read_text())
+        config = home / "typo.toml"
+        config.write_text("[snip]\ncpoy='image'\n[other]\nfuture=1\n")
+        for args in (["get", "snip.copy"], ["set", "snip.copy", "none"]):
+            proc = subprocess.run(
+                ["./rotulus", "config", "--config", config, *args], capture_output=True, check=True
+            )
+            for key in (b"snip.cpoy", b"other.future"):
+                assert proc.stderr.count(key) == 1, proc.stderr
+    print("snip: permanent fallbacks and unknown key warnings passed")
+
+
+def check_motion(client, pointer):
+    stop = threading.Event()
+    views = []
+
+    def move():
+        while not stop.is_set():
+            y = 16 * (1 + len(views) % 30)
+            client.stdin.write(f"VIEW 0 {y}\n")
+            client.stdin.flush()
+            assert client.stdout.readline()
+            views.append(y)
+
+    worker = threading.Thread(target=move)
+    worker.start()
+    times = []
+    try:
+        for _ in range(5):
+            start = len(views)
+            item, elapsed = select_snip(pointer)
+            assert len(views) - start >= 10 and 950 <= elapsed < 1500, (len(views) - start, elapsed)
+            assert Path(item["path"]).is_file()
+            times.append(round(elapsed, 2))
+    finally:
+        stop.set()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    print("snip: continuous redraw 5/5 release to publication ms", times)
 
 
 def main():
@@ -223,6 +345,8 @@ def main():
     newest = max(results, key=lambda record: record["id"])
     assert subprocess.check_output(["wl-paste", "-n", "-t", "image/png"]) == Path(newest["path"]).read_bytes()
     print("snip: boxes, cancel, screen, monitor and sequential and concurrent clipboard passed")
+    check_damage(reference)
+    check_fallback(reference)
     check_recent(reference)
     original = json.loads(rot("snip", "--geometry", REGION, "--json", "--copy", "path"))
     assert subprocess.check_output(["wl-paste", "-n"]).decode() == original["path"]
@@ -245,6 +369,7 @@ def main():
     before = recent()
     rot("scroll", "--duration", "0.1", "--geometry", REGION, "-o", "explicit.png")
     assert Path("explicit.png").is_file() and recent() == before
+    check_motion(client, pointer)
     client.stdin.write("QUIT\n")
     client.stdin.flush()
     assert client.wait(timeout=3) == 0

@@ -92,22 +92,22 @@ static int select_region(const rot_cli_opts *opts, const rot_wl_capture *wl, rot
 
 /* A compositor can fade a stale layer after slurp exits. Identical frames
  * can repeat mid-fade, so wait for region damage to stop. */
-static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, rot_image *candidate) {
-    enum { QUIET_MS = 100, MAX_WAIT_MS = 2500 };
+static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, rot_image *candidate,
+                                  struct timespec start) {
+    enum { QUIET_MS = 100, MAX_WAIT_MS = 1000 };
     rot_status st = rot_image_alloc(frame->width, frame->height, candidate);
     if (st != ROT_OK) {
         return st;
     }
-    struct timespec start = {0};
-    clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         if (rot_sig_cancel_requested()) {
             return ROT_ERR_CANCELLED;
         }
         struct timespec now = {0};
         clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 > MAX_WAIT_MS) {
-            return ROT_ERR_EMPTY;
+        long remaining = MAX_WAIT_MS - (now.tv_sec - start.tv_sec) * 1000 - (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (remaining <= 0) {
+            return ROT_OK;
         }
         rot_row_source rows = rot_cli_frame_row_source(frame);
         st = rows.read(rows.context, 0, frame->height, candidate->rgba, candidate->stride);
@@ -115,7 +115,7 @@ static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, r
             return st;
         }
         rot_frame next = {0};
-        st = rot_screen_stream_next(stream, QUIET_MS, &next);
+        st = rot_screen_stream_next(stream, remaining < QUIET_MS ? (int)remaining : QUIET_MS, &next);
         if (st == ROT_ERR_EMPTY) {
             *frame = (rot_frame){
                 .pixels = candidate->rgba,
@@ -147,6 +147,8 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
         rot_wl_close(wl);
         return rc;
     }
+    struct timespec start = {0};
+    clock_gettime(CLOCK_MONOTONIC, &start);
     rot_screen_stream *stream = NULL;
     rot_frame frame = {0};
     rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
@@ -155,14 +157,19 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
     }
     rot_image candidate = {0};
     if (st == ROT_OK && !opts->geometry && !opts->monitor && !opts->screen) {
-        st = clean_selection(stream, &frame, &candidate);
+        st = clean_selection(stream, &frame, &candidate, start);
     }
     if (st == ROT_OK && !rot_sig_cancel_requested()) {
         rot_origin origin = {0};
         rot_store store = {0};
         rot_row_source src = rot_cli_frame_row_source(&frame);
-        if (!rot_capture_origin(&origin, wl, scfg.region, rot_screen_stream_scale(stream)) ||
-            !rot_store_begin(cfg, &src, &origin, false, &store, item) || !rot_store_finish(&store, cfg, item, true)) {
+        if (!rot_capture_origin(&origin, wl, scfg.region, rot_screen_stream_scale(stream))) {
+            st = ROT_ERR_OVERFLOW;
+        } else if (rot_store_begin(cfg, &src, &origin, false, &store, item)) {
+            rot_store_finish(&store, cfg, item, true);
+        } else if (rot_store_fallback(&src, &origin, false, item)) {
+            rc = 4;
+        } else {
             st = ROT_ERR_IO;
         }
     }
@@ -188,19 +195,26 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_item item = {0};
     int rc = capture(opts, cfg, &item);
     rot_sig_close();
-    if (rc != 0) {
+    if (!item.record) {
         return rc;
     }
     (void)rot_clipboard_copy(&item, mode, true);
     if (opts->notify_set ? opts->notify : cfg->snip_notify) {
         rot_notify_snip();
     }
-    if (opts->save && !rot_recent_save(cfg, &item, NULL)) {
+    if (opts->save && rc == 0 && !rot_recent_save(cfg, &item, NULL)) {
         fprintf(stderr, "rotulus: permanent save failed, recent snip retained\n");
         rc = 2;
     }
-    puts(opts->print_json ? json_object_to_json_string_ext(item.record, JSON_C_TO_STRING_PLAIN) : item.path);
-    json_object_put(item.record);
+    if (opts->print_json) {
+        if (json_dumpf(item.record, stdout, JSON_COMPACT) != 0) {
+            rc = 2;
+        }
+        putchar('\n');
+    } else {
+        puts(item.path);
+    }
+    json_decref(item.record);
     return fflush(stdout) == 0 && !ferror(stdout) ? rc : 2;
 }
 
@@ -257,7 +271,7 @@ bool rot_matches_snip(const rot_config *cfg, const rot_origin *origin, const rot
     rot_item *item = rot_store_find(&store, origin->replaces);
     bool match = item && origin->outputs[0] && !strcmp(origin->outputs, rot_item_string(item, "outputs")) &&
                  !strcmp(origin->geometry, rot_item_string(item, "geometry")) &&
-                 origin->scale == json_object_get_double(json_object_object_get(item->record, "scale"));
+                 origin->scale == json_number_value(json_object_get(item->record, "scale"));
     char path[4096];
     if (match) {
         memcpy(path, item->path, strlen(item->path) + 1);

@@ -68,7 +68,7 @@ rotulus scroll --strips-dir pages --result-json page.json
 
 Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus `zwlr-layer-shell-v1` for the live border overlay; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. Install `slurp` for interactive selection or supply `--geometry "X,Y WxH"`.
 
-Building `librotulus.a` needs only a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs json-c, OpenSSL libcrypto and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
+Building `librotulus.a` needs only a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs jansson, OpenSSL libcrypto and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
 
 Optional text providers need Jansson, libarchive and OpenSSL via pkg-config, plus Python 3 and jsonschema for their tests (set `ROTULUS_PROVIDERS_REQUIRED=1` to fail if build dependencies are missing).
 

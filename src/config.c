@@ -172,6 +172,11 @@ static bool apply_capture_kv(rot_config *cfg, const char *key, const char *val, 
         }
         return true;
     }
+    if (!strcmp(key, "confidence") || !strcmp(key, "min_shift") || !strcmp(key, "mask_cursor") ||
+        !strcmp(key, "polarity") || !strcmp(key, "storage") || !strcmp(key, "memory_limit_mib")) {
+        return true;
+    }
+    fprintf(stderr, "rotulus: warning: unknown configuration key capture.%s\n", key);
     return true;
 }
 
@@ -197,6 +202,7 @@ static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, 
         }
         return true;
     }
+    fprintf(stderr, "rotulus: warning: unknown configuration key overlay.%s\n", key);
     return true;
 }
 
@@ -267,6 +273,7 @@ static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, c
         }
         return true;
     }
+    fprintf(stderr, "rotulus: warning: unknown configuration key output.%s\n", key);
     return true;
 }
 
@@ -293,6 +300,9 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             set_err(err_buf, err_cap, "invalid snip.notify (true or false)", val);
             return false;
         }
+        if (!strcmp(key, "copy") || !strcmp(key, "notify")) {
+            return true;
+        }
     }
     if (strcmp(section, "recent") == 0) {
         if (strcmp(key, "max_age_hours") == 0 && !parse_limit(val, &cfg->max_age_hours)) {
@@ -303,7 +313,11 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             set_err(err_buf, err_cap, "invalid recent.max_mb (positive integer)", val);
             return false;
         }
+        if (!strcmp(key, "max_mb") || !strcmp(key, "max_age_hours")) {
+            return true;
+        }
     }
+    fprintf(stderr, "rotulus: warning: unknown configuration key %s.%s\n", section, key);
     return true;
 }
 

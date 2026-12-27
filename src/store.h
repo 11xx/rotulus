@@ -1,7 +1,7 @@
 #ifndef ROTULUS_STORE_H
 #define ROTULUS_STORE_H
 
-#include <json-c/json.h>
+#include <jansson.h>
 #include "config.h"
 #include "rotulus/writer.h"
 
@@ -10,7 +10,7 @@ enum { ROT_ID_LEN = 19, ROT_KEEP_MS = 300000 };
 typedef struct rot_item {
     char id[ROT_ID_LEN + 1];
     char path[4096];
-    json_object *record;
+    json_t *record;
     uint64_t size;
     bool hidden;
 } rot_item;
@@ -36,8 +36,9 @@ void rot_store_close(rot_store *store);
 void rot_store_sweep(const rot_config *cfg);
 rot_item *rot_store_find(rot_store *store, const char *id);
 bool rot_store_remove(rot_store *store, rot_item *item);
-bool rot_store_update(rot_store *store, rot_item *item, const char *key, json_object *value);
+bool rot_store_update(rot_store *store, rot_item *item, const char *key, json_t *value);
 const char *rot_item_string(const rot_item *item, const char *key);
+bool rot_store_fallback(const rot_row_source *src, const rot_origin *origin, bool scroll, rot_item *item);
 /* Begin encodes outside the lock, then publishes the complete directory. Finish
  * commits or rolls back admission and releases the store. The caller owns out->record. */
 bool rot_store_begin(const rot_config *cfg, const rot_row_source *src, const rot_origin *origin, bool scroll,

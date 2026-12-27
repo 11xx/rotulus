@@ -40,8 +40,8 @@ static bool save_image(const rot_config *cfg, const rot_item *item, const char *
     rot_image_format fmt = rot_picture_format(target, target ? ROT_FMT_AUTO : cfg->format, &src);
     bool ok = false;
     if (!target) {
-        if (rot_cli_reserve_output_path(cfg->output_dir, "rotulus", fmt == ROT_FMT_PNG ? "png" : "jxl", path, 4096) !=
-            ROT_OK) {
+        if (rot_cli_reserve_output_path(cfg->output_dir, rot_item_string(item, "kind"),
+                                        fmt == ROT_FMT_PNG ? "png" : "jxl", path, 4096) != ROT_OK) {
             goto done;
         }
     } else {
@@ -69,10 +69,10 @@ bool rot_recent_save(const rot_config *cfg, rot_item *item, const char *target) 
         return false;
     }
     rot_item *current = rot_store_find(&store, item->id);
-    bool ok = current && rot_store_update(&store, current, "saved_path", json_object_new_string(resolved));
+    bool ok = current && rot_store_update(&store, current, "saved_path", json_string(resolved));
     if (ok) {
-        json_object_put(item->record);
-        item->record = json_object_get(current->record);
+        json_decref(item->record);
+        item->record = json_incref(current->record);
     }
     rot_store_close(&store);
     return ok;
@@ -95,7 +95,12 @@ static bool list_items(rot_store *store, bool json, bool clear) {
             return false;
         }
         if (json) {
-            printf("%s%s", first ? "" : ",", json_object_to_json_string_ext(item->record, JSON_C_TO_STRING_PLAIN));
+            if (!first) {
+                putchar(',');
+            }
+            if (json_dumpf(item->record, stdout, JSON_COMPACT) != 0) {
+                return false;
+            }
             first = false;
         } else if (!clear) {
             printf("%s\t%s\t%s\n", item->id, rot_item_string(item, "kind"), item->path);
@@ -110,7 +115,7 @@ static bool list_items(rot_store *store, bool json, bool clear) {
 static bool action(rot_store *store, const rot_config *cfg, const rot_cli_opts *opts, rot_item *item) {
     const char *op = opts->positional;
     if (!strcmp(op, "protect")) {
-        return rot_store_update(store, item, "keep_until", json_object_new_int64(store->now + ROT_KEEP_MS));
+        return rot_store_update(store, item, "keep_until", json_integer(store->now + ROT_KEEP_MS));
     }
     if (!strcmp(op, "remove")) {
         return rot_store_remove(store, item);
@@ -148,14 +153,15 @@ int rot_cmd_recent(const rot_cli_opts *opts, const rot_config *cfg) {
     } else {
         rot_item *item = rot_store_find(&store, opts->argument);
         if (item && action(&store, cfg, opts, item)) {
+            ok = true;
             if (opts->print_json) {
-                puts(json_object_to_json_string_ext(item->record, JSON_C_TO_STRING_PLAIN));
+                ok = json_dumpf(item->record, stdout, JSON_COMPACT) == 0;
+                putchar('\n');
             } else if (!strcmp(op, "path")) {
                 puts(item->path);
             } else if (!strcmp(op, "save")) {
                 puts(rot_item_string(item, "saved_path"));
             }
-            ok = true;
         }
     }
     rot_store_close(&store);
