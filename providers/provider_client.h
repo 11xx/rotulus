@@ -1,0 +1,61 @@
+#ifndef PROVIDER_CLIENT_H
+#define PROVIDER_CLIENT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <jansson.h>
+#include <poll.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Each session belongs to one event loop. Catalogs and manifests are owned
+ * JSON references. Choices borrow both objects until open. Strings are UTF-8
+ * and NUL terminated. Progress borrows params during the callback only.
+ * Timeouts are relative milliseconds measured on CLOCK_MONOTONIC. */
+#define PROVIDER_TEXT "text-recognition/1"
+
+typedef struct provider_choice {
+    json_t *manifest;
+    json_t *offer;
+} provider_choice;
+
+json_t *provider_manifest(const char *absolute_path);
+json_t *provider_discover(void);
+bool provider_select(json_t *catalog, const char *method, json_t *languages, json_t *require, const char *optional_pin,
+                     provider_choice *out);
+
+typedef enum provider_mode { PROVIDER_SERVE, PROVIDER_STATUS, PROVIDER_ENABLE } provider_mode;
+typedef enum provider_state {
+    PROVIDER_IDLE,
+    PROVIDER_PENDING,
+    PROVIDER_REPLY,
+    PROVIDER_EOF,
+    PROVIDER_LOST,
+    PROVIDER_INVALID,
+    PROVIDER_TIMEOUT,
+    PROVIDER_CANCELLED,
+} provider_state;
+
+typedef struct provider_session provider_session;
+typedef void (*provider_progress)(void *user, const json_t *params);
+
+/* Status and enable start immediately. Serve starts idle. The callback and
+ * user context must remain valid until close and must not reenter the session. */
+provider_session *provider_open(provider_choice choice, provider_mode mode, int timeout_ms, provider_progress progress,
+                                void *user);
+bool provider_call(provider_session *session, json_t *params, int timeout_ms);
+void provider_cancel(provider_session *session);
+void provider_finish(provider_session *session);
+int provider_prepare_poll(provider_session *session, struct pollfd *fd);
+provider_state provider_step(provider_session *session);
+/* Returns the owned terminal object (including any RPC error), once. */
+json_t *provider_take(provider_session *session);
+void provider_close(provider_session *session);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

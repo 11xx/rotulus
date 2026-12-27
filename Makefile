@@ -354,3 +354,20 @@ install: build/rotulus build/librotulus.a build/rotulus.pc
 
 clean:
 	rm -rf build
+
+.PHONY: providers provider-check provider-test accuracy provider-install
+all: providers
+check: provider-test
+install: provider-install
+
+providers provider-check:
+	$(MAKE) -C providers all
+
+provider-test:
+	$(MAKE) -C providers check
+
+accuracy:
+	$(MAKE) -C providers accuracy
+
+provider-install:
+	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
