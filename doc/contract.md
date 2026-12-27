@@ -34,7 +34,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. Only `config set` can create a missing explicit file.
 
-- `[capture]`: `fps` is an upper frame-rate limit in frames per second (default `60`; `0` captures every compositor redraw). `--fps` overrides it.
+- `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive `snip`, `shot` and `scroll` captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
@@ -126,7 +126,9 @@ Recognition never downloads models. An unready offer produces an enable command 
 
 ## Break Bars (`--marks` / `--no-marks`)
 
-When tracking cannot prove a join and capture continues elsewhere, the finished picture places the new part below the earlier one separated by an opaque break bar sized to the captured output's scale, carrying both plain text and a Data Matrix payload. Passing `--no-marks` or setting `marks = false` omits the bars. `rotulus unmark IMAGE -o OUT` strips verified bars later without re-capturing.
+By default, the finished picture stacks parts that could not be joined, with an opaque break bar between them. The bar scales with the output. It contains a Data Matrix code and, where space permits, a text label. Pictures less than 80 pixels wide use a pattern alone.
+
+Pass `--no-marks` or set `marks = false` to omit the bars. `rotulus unmark IMAGE -o OUT` removes bars whose codes it can verify. It leaves pattern-only bars in place.
 
 ## Global Session Protocol (`rotulus/session-1`)
 
