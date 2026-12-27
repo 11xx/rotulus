@@ -214,6 +214,8 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
     }
     if (item.id[0] && cfg->shelf_enabled) {
         rot_shelf_publish(opts, cfg, item.id, preview);
+    } else if (item.id[0]) {
+        rot_shelf_notify(ROT_SHELF_REFRESH);
     }
     rot_image_free(&preview);
     if (!opts->text) {

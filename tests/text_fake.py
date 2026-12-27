@@ -18,8 +18,12 @@ if mode in ("status", "enable"):
     enabled = home / sys.argv[3]
     if mode == "enable":
         print(json.dumps(dict(stage="download", done=42, total=42, license="MIT")), flush=True)
+        if os.getenv("TEXT_DELAY"):
+            time.sleep(.8)
         enabled.touch()
-    if sys.argv[3] == "book" and not enabled.exists():
+    if os.getenv("TEXT_LIMIT") and sys.argv[3] == "east":
+        print(json.dumps(dict(state="ready", languages=["ja"])))
+    elif sys.argv[3] == "book" and not enabled.exists():
         print(json.dumps(dict(state="not-enabled", reason="missing")))
     else:
         print(json.dumps(dict(state="ready")))

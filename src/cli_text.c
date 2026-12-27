@@ -129,7 +129,8 @@ static bool save_result(const char *path, json_t *result) {
     return true;
 }
 
-static json_t *recognize(const picture *pic, provider_choice choice, json_t *languages) {
+static json_t *recognize(const picture *pic, provider_choice choice, json_t *languages, json_t *catalog,
+                         const char *pin) {
     const char *id = json_string_value(json_object_get(choice.manifest, "id"));
     const char *variant = json_string_value(json_object_get(choice.offer, "variant"));
     json_t *params = json_pack("{s:s,s:{s:s,s:s,s:s},s:O,s:[]}", "variant", variant, "input", "path", pic->path,
@@ -137,6 +138,18 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
     char path[PATH_MAX];
     bool cache = *pic->cache && cache_path(pic, id, variant, languages, path);
     json_t *result = cache ? cached(path, pic, params, id) : NULL;
+    if (!result && catalog) {
+        provider_choice selected = choice;
+        if (!rot_text_ready(catalog, pin, languages, &selected)) {
+            rot_text_enable_hint(choice);
+            json_decref(params);
+            return NULL;
+        }
+        if (selected.offer != choice.offer) {
+            json_decref(params);
+            return recognize(pic, selected, languages, NULL, pin);
+        }
+    }
     if (!result) {
         result = rot_text_read(choice, params);
         if (result && !same_size(pic, result)) {
@@ -185,12 +198,15 @@ static bool run(const rot_cli_opts *opts, const rot_config *cfg, const rot_item 
             fprintf(stderr, "rotulus: network provider requires --provider %s\n", pin);
             return false;
         }
-        return rot_text_enable(choice);
+        if (!*pin && json_array_size(languages)) {
+            rot_text_ready(catalog, pin, languages, &choice);
+        }
+        return rot_text_enable(choice, NULL, NULL);
     }
     picture pic = {0};
     json_t *result = NULL;
     if (open_picture(cfg, snip, opts->positional, &pic)) {
-        result = recognize(&pic, choice, languages);
+        result = recognize(&pic, choice, languages, catalog, pin);
     } else {
         fprintf(stderr, "rotulus: cannot read PNG input\n");
     }

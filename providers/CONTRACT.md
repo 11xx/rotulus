@@ -32,8 +32,12 @@ settings. Automatic selection is local only. Reject unknown manifest versions
 and malformed offers. A manifest may mix methods (name/major) and billing
 strings. Select only free offers of the exact requested method and version.
 The checker skips other methods, non-free offers and offers without PNG input.
-The first matching PNG offer wins, including when it needs enabling. Check
-status separately. For downloadable assets include `license` (SPDX expression)
+The first matching PNG offer selects the provider. Check status separately.
+For an unpinned, nonempty language request, an unready variant yields to the
+first ready free local PNG variant of that same provider covering every
+requested language in both manifest and installed coverage. Otherwise keep
+the original offer. An empty request uses the default variant. A pin fixes
+both provider and variant. For downloadable assets include `license` (SPDX expression)
 and `download_bytes` (cold install). Externally managed assets may omit both.
 
 ## Lifecycle

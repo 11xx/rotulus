@@ -78,11 +78,12 @@ static void card(canvas *c, rot_shelf_images *images, const rot_item *item, rot_
 }
 
 static size_t boxes(const rot_shelf_layout *l, ush_layer_rect *rects) {
-    static_assert(ROT_SHELF_ROWS + 5 <= USH_LAYER_MAX_INPUT_RECTS, "shelf input");
-    rot_shelf_box areas[ROT_SHELF_ROWS + 5] = {l->pile, l->badge, l->hint, l->close, l->bar};
+    static_assert(ROT_SHELF_ROWS + 8 <= USH_LAYER_MAX_INPUT_RECTS, "shelf input");
+    rot_shelf_box areas[ROT_SHELF_ROWS + 8] = {l->pile[0], l->pile[1], l->pile[2], l->badge,
+                                               l->hint,    l->close,   l->bar,     l->terms};
     size_t n = 0;
-    memcpy(areas + 5, l->cards, l->rows * sizeof *l->cards);
-    for (size_t i = 0; i < 5 + l->rows; i++) {
+    memcpy(areas + 8, l->cards, l->rows * sizeof *l->cards);
+    for (size_t i = 0; i < 8 + l->rows; i++) {
         rot_shelf_box b = areas[i];
         if (b.w) {
             rects[n++] = (ush_layer_rect){.x = b.x, .y = b.y, .width = b.w, .height = b.h};
@@ -96,7 +97,7 @@ bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, con
     size_t count = boxes(layout, rects);
     for (size_t i = 0; i < count; i++) {
         ush_layer_rect b = rects[i];
-        int pad = i == 0 ? 28 : 20;
+        int pad = 20;
         int x = b.x < pad ? 0 : b.x - pad, y = b.y < pad ? 0 : b.y - pad;
         int right = b.x + b.width + pad, bottom = b.y + b.height + pad;
         rot_rect area = {
@@ -124,10 +125,7 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     rot_shelf_image(images, c.target, m->items);
     static const float angles[] = {-2, 5, -9};
     for (size_t i = m->count < 3 ? m->count : 3; i-- > 0;) {
-        rot_shelf_box b = l->pile;
-        b.x += i == 2 ? -7 : i == 1 ? 5 : 0;
-        b.y -= (int)i * 4;
-        card(&c, images, &m->items[i], b, angles[i], false);
+        card(&c, images, &m->items[i], l->pile[i], angles[i], false);
     }
     box(&c, l->badge, UMBER_FILL, blue, 16);
     label(&c, l->badge, count, 15, 700);
@@ -137,12 +135,16 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
             return false;
         }
         pill(&c, l->hint);
-        label(&c, l->hint, hint, 13, 500);
+        label(&c, l->hint, m->count == 1 ? "Drag to take this picture" : hint, 13, 500);
         pill(&c, l->close);
         label(&c, l->close, "×", 18, 600);
         for (size_t i = 0; i < l->rows; i++) {
             size_t idx = l->first + i;
             card(&c, images, &m->items[idx], l->cards[i], i % 2 ? -1 : 2, idx == l->selected);
+        }
+        if (l->terms.w) {
+            pill(&c, l->terms);
+            label(&c, l->terms, m->terms, 12, 500);
         }
         pill(&c, l->bar);
         for (size_t i = 0; i < l->actions; i++) {
@@ -174,7 +176,13 @@ bool rot_shelf_button_draw(rot_shelf_view *v) {
     canvas c = {.scale = ush_layer_surface_scale(surface), .target = v->target.cpu};
     rot_shelf_box b = {.x = 10, .y = 10, .w = 92, .h = 38};
     pill(&c, b);
-    label(&c, b, "↓  Scroll", 14, 600);
+    box(&c, (rot_shelf_box){.x = 32, .y = 22, .w = 2, .h = 12}, UMBER_FILL, UINT32_MAX, 1);
+    for (int i = 0; i < 5; i++) {
+        box(&c, (rot_shelf_box){.x = 28 + i, .y = 29 + i, .w = 2, .h = 2}, UMBER_FILL, UINT32_MAX, 1);
+        box(&c, (rot_shelf_box){.x = 36 - i, .y = 29 + i, .w = 2, .h = 2}, UMBER_FILL, UINT32_MAX, 1);
+    }
+    b.x += 9;
+    label(&c, b, "Scroll", 14, 600);
     ush_layer_rect rect = {.x = b.x, .y = b.y, .width = b.w, .height = b.h};
     umber_frame frame = {.commands = c.commands, .count = c.count};
     if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, &rect, 1) != USH_OK ||

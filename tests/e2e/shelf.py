@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import time
 from urllib.parse import unquote, urlparse
@@ -123,6 +124,89 @@ def check_drag(p):
     clear()
     assert shelf.wait(timeout=2) == 0
     print("one and three files, PNG bytes, order, protection, close and reopen passed")
+
+
+def check_card_actions(p):
+    move(p, 50, 50)
+    source = snip(ELSEWHERE)
+    until(badge, "card actions")
+    move(p, W - 100, H - 80)
+    move(p, W - 112, H - 222)
+    click(p, W - 410, H - 222)
+    assert subprocess.check_output(["wl-paste", "-n", "-t", "image/png"]) == Path(source["path"]).read_bytes()
+    click(p, W - 322, H - 222)
+    until(lambda: recent()[0].get("saved_path"), "save from card")
+    assert Path(recent()[0]["saved_path"]).exists()
+    click(p, W - 248, H - 222)
+    until(lambda: not pid(), "remove from card")
+    assert not recent()
+    print("copy picture, save and remove from card passed")
+
+
+def check_text(p):
+    home = Path.home()
+    os.environ["XDG_AI_HOME"] = "/run/nested/ai"
+    directory = Path("/run/nested/ai/providers")
+    directory.mkdir(parents=True, exist_ok=True)
+    program = Path("/run/nested/local")
+    shutil.copyfile("tests/text_fake.py", program)
+    program.chmod(0o700)
+    offer = dict(
+        method="text-recognition/1",
+        variant="book",
+        network="none",
+        billing="free",
+        inputs=["image/png"],
+        languages=["zh"],
+        features=[],
+        download_bytes=42,
+        license="MIT",
+    )
+    manifest = dict(schema="provider/1", id="local", name="Local", argv=[str(program)], offers=[offer])
+    (directory / "local.json").write_text(json.dumps(manifest))
+    calls = home / "calls"
+    os.environ["TEXT_DELAY"] = "1"
+    rot("config", "set", "text.ask_download", "false")
+    snip(ELSEWHERE)
+    until(badge, "pile for text")
+    move(p, W - 100, H - 80)
+    until(lambda: calls.exists() and "status" in calls.read_text(), "checking provider")
+    time.sleep(0.3)
+    shot("download-disabled")
+    click(p, W - 584, H - 222)
+    assert not (home / "book").exists() and "enable" not in calls.read_text()
+    clear()
+    rot("config", "set", "text.ask_download", "true")
+    snip(ELSEWHERE)
+    until(badge, "pile for download")
+    move(p, W - 100, H - 80)
+    time.sleep(0.5)
+    shot("download-offer")
+    click(p, W - 584, H - 222)
+    until(lambda: "enable" in calls.read_text(), "download button")
+    shot("downloading")
+    rot("shelf", "--hide")
+    assert not badge() and not (home / "book").exists()
+    rot("shelf", "--show")
+    until(lambda: "serve" in calls.read_text(), "recognize after enable")
+    time.sleep(0.4)
+    shot("text-copied")
+
+    def paste():
+        return subprocess.check_output(["wl-paste", "-n", "-t", "text"], timeout=3).decode()
+
+    assert paste() == "猫\n고양이"
+    move(p, 40, 40)
+    time.sleep(0.5)
+    move(p, W - 100, H - 80)
+    time.sleep(0.5)
+    shot("text-ready")
+    subprocess.run(["wl-copy", "other"], check=True)
+    click(p, W - 584, H - 222)
+    until(lambda: paste() == "猫\n고양이", "copy ready text")
+    assert calls.read_text().count("enable") == 1 and calls.read_text().count("serve") == 1
+    clear()
+    print("download consent, progress, responsive hide, text copy and cached copy passed")
 
 
 def check_button(p):
@@ -347,10 +431,23 @@ def main():
     time.sleep(0.4)
     p = Drag(W, H)
     assert ctl("eval", "hl.config({animations={enabled=true}})").strip() == b"ok"
+    if SCALE == 2:
+        snip("40,40 200x120")
+        until(badge, "double scale")
+        move(p, W - 100, H - 80)
+        time.sleep(0.5)
+        shot("expanded")
+        assert b"640 290" in ctl("layers")
+        clear()
+        client.communicate(b"QUIT\n", timeout=3)
+        print("double-scale pile and expansion passed")
+        return
     check_drag(p)
+    check_card_actions(p)
     check_button(p)
     check_pixels(p, client)
     check_failure()
+    check_text(p)
     client.communicate(b"QUIT\n", timeout=3)
     check_large(p)
 

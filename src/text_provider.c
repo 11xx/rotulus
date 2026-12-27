@@ -6,6 +6,7 @@
 #include <strings.h>
 
 #include "cli_signals.h"
+#include "wire.h"
 
 enum { CALL_MS = 60000, ENABLE_MS = 30 * 60000 };
 
@@ -61,12 +62,13 @@ static void progress(void *user, const json_t *params) {
             json_integer_value(json_object_get(params, "total")), field(params, "license"));
 }
 
-static json_t *request(provider_choice choice, provider_mode mode, json_t *params) {
+static json_t *request(provider_choice choice, provider_mode mode, json_t *params, provider_progress callback,
+                       void *user) {
     if (rot_sig_cancel_requested()) {
         return NULL;
     }
     bool enable = mode == PROVIDER_ENABLE;
-    provider_session *s = provider_open(choice, mode, enable ? ENABLE_MS : CALL_MS, enable ? progress : NULL, NULL);
+    provider_session *s = provider_open(choice, mode, enable ? ENABLE_MS : CALL_MS, callback, user);
     if (!s) {
         fprintf(stderr, "rotulus: %s\n", provider_problem(s));
         return NULL;
@@ -130,17 +132,17 @@ void rot_text_pin_notice(const char *pin) {
     json_decref(catalog);
 }
 
-static void enable_hint(provider_choice choice) {
+void rot_text_enable_hint(provider_choice choice) {
     fprintf(stderr, "rotulus: text provider not ready, run rotulus text --enable %s%s/%s\n",
             network(choice) ? "--provider " : "", field(choice.manifest, "id"), field(choice.offer, "variant"));
 }
 
-bool rot_text_enable(provider_choice choice) {
+bool rot_text_enable(provider_choice choice, provider_progress callback, void *user) {
     fprintf(stderr, "rotulus: enabling %s/%s (", field(choice.manifest, "id"), field(choice.offer, "variant"));
     print_terms(stderr, choice.offer);
     fputs(")\n", stderr);
     fflush(stderr);
-    json_t *reply = request(choice, PROVIDER_ENABLE, NULL);
+    json_t *reply = request(choice, PROVIDER_ENABLE, NULL, callback ? callback : progress, user);
     bool ok = !strcmp(field(reply, "state"), "ready");
     if (reply) {
         fprintf(stderr, "rotulus: %s%s%s\n", field(reply, "state"), ok ? "" : ", ", field(reply, "reason"));
@@ -149,34 +151,56 @@ bool rot_text_enable(provider_choice choice) {
     return ok;
 }
 
-json_t *rot_text_read(provider_choice choice, json_t *params) {
-    json_t *status = request(choice, PROVIDER_STATUS, NULL);
-    if (!status) {
-        return NULL;
-    }
-    bool ready = !strcmp(field(status, "state"), "ready");
+static bool ready(provider_choice choice, json_t *languages) {
+    json_t *status = request(choice, PROVIDER_STATUS, NULL, NULL, NULL);
     json_t *installed = json_object_get(status, "languages");
+    bool ok = !strcmp(field(status, "state"), "ready") && (!installed || wire_coverage(languages, installed));
+    json_decref(status);
+    return ok;
+}
+
+bool rot_text_ready(json_t *catalog, const char *pin, json_t *languages, provider_choice *choice) {
+    if (ready(*choice, languages)) {
+        return true;
+    }
+    if (*pin || !json_array_size(languages) || rot_sig_cancel_requested()) {
+        return false;
+    }
+    const char *id = field(choice->manifest, "id");
+    json_t *offers = json_object_get(choice->manifest, "offers");
     size_t i;
-    json_t *tag;
-    json_array_foreach(json_object_get(params, "languages"), i, tag) {
-        if (installed && !contains(installed, json_string_value(tag))) {
-            ready = false;
+    json_t *offer;
+    json_array_foreach(offers, i, offer) {
+        if (offer == choice->offer || strcmp(field(offer, "network"), "none")) {
+            continue;
+        }
+        char name[258];
+        int n = snprintf(name, sizeof name, "%s/%s", id, field(offer, "variant"));
+        if (n <= 0 || (size_t)n >= sizeof name) {
+            continue;
+        }
+        provider_choice candidate;
+        json_t *empty = json_array();
+        bool matches = provider_select(catalog, PROVIDER_TEXT, languages, empty, name, &candidate);
+        json_decref(empty);
+        if (matches && ready(candidate, languages)) {
+            *choice = candidate;
+            return true;
         }
     }
-    json_decref(status);
-    if (!ready) {
-        enable_hint(choice);
-        return NULL;
-    }
+    return false;
+}
+
+json_t *rot_text_read(provider_choice choice, json_t *params) {
     if (network(choice)) {
         fprintf(stderr, "rotulus: sending picture to %s\n", field(choice.offer, "network"));
     }
-    json_t *reply = request(choice, PROVIDER_SERVE, params);
+    json_t *reply = request(choice, PROVIDER_SERVE, params, NULL, NULL);
     json_t *result = json_incref(json_object_get(reply, "result"));
     json_t *error = json_object_get(reply, "error");
     if (error) {
         if (!strcmp(field(json_object_get(error, "data"), "reason"), "not-enabled")) {
-            enable_hint(choice);
+            rot_text_enable_hint(choice);
         } else {
             fprintf(stderr, "rotulus: recognition failed (%s)\n", field(error, "message"));
         }
@@ -199,7 +223,7 @@ static json_t *offer_status(provider_choice choice, const char *pin) {
             return json_pack("{s:s,s:s}", "state", "unchecked", "reason", "requires --provider");
         }
     }
-    json_t *status = request(choice, PROVIDER_STATUS, NULL);
+    json_t *status = request(choice, PROVIDER_STATUS, NULL, NULL, NULL);
     return status ? status : json_pack("{s:s,s:s}", "state", "unavailable", "reason", "status failed");
 }
 

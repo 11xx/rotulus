@@ -10,7 +10,7 @@ static rot_shelf_box place(int x, int y, int w, int h, int width, int height, bo
     return (rot_shelf_box){.x = left ? x : width - x - w, .y = top ? y : height - y - h, .w = w, .h = h};
 }
 
-static void actions(rot_shelf_layout *l, bool left, bool snip) {
+static void actions(rot_shelf_layout *l, bool left, bool snip, const rot_shelf_model *m) {
     static const rot_shelf_control buttons[] = {
         {.action = ROT_SHELF_START_SCROLL, .label = "Scroll", .box.w = 68},
         {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 115},
@@ -18,14 +18,25 @@ static void actions(rot_shelf_layout *l, bool left, bool snip) {
         {.action = ROT_SHELF_REMOVE, .label = "Remove", .box.w = 80},
     };
     rot_shelf_box card = l->cards[l->selected - l->first];
-    int width = 10;
+    int width = m->text ? 110 : 10;
     for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
         width += buttons[i].box.w;
     }
     int x = left ? 204 : l->width - 204 - width;
     int y = card.y + (card.h - 42) / 2;
     l->bar = (rot_shelf_box){.x = x, .y = y, .w = width, .h = 42};
+    if (m->terms && *m->terms) {
+        l->terms = (rot_shelf_box){.x = x, .y = y + 46, .w = width, .h = 30};
+    }
     x += 5;
+    if (m->text) {
+        l->controls[l->actions++] = (rot_shelf_control){
+            .action = ROT_SHELF_TEXT,
+            .label = m->text,
+            .box = {.x = x, .y = y + 5, .w = 100, .h = 32},
+        };
+        x += 100;
+    }
     for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
         rot_shelf_control c = buttons[i];
         c.box.x = x;
@@ -48,7 +59,13 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     width = minimum(width, rows ? 700 : 196);
     height = minimum(height, 176 + 114 * (int)rows);
     *l = (rot_shelf_layout){.width = width, .height = height, .rows = rows};
-    l->pile = place(28, 30, 136, 104, width, height, left, top);
+    l->pile[0] = place(28, 30, 136, 104, width, height, left, top);
+    if (m->count > 1) {
+        l->pile[1] = place(23, 34, 136, 104, width, height, left, top);
+    }
+    if (m->count > 2) {
+        l->pile[2] = place(35, 38, 136, 104, width, height, left, top);
+    }
     l->badge = place(16, 120, m->count < 100 ? 32 : 58, 32, width, height, left, top);
     if (!rows) {
         return;
@@ -65,7 +82,7 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         l->cards[i] = place(112 - cw / 2, 172 + (int)i * 114, cw, 100, width, height, left, top);
     }
     const char *kind = json_string_value(json_object_get(m->items[l->selected].record, "kind"));
-    actions(l, left, kind && !strcmp(kind, "snip"));
+    actions(l, left, kind && !strcmp(kind, "snip"), m);
 }
 
 static bool inside(rot_shelf_box b, int x, int y) {
@@ -76,7 +93,12 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
     if (inside(l->close, x, y)) {
         return ROT_SHELF_CLOSE;
     }
-    if (inside(l->pile, x, y) || inside(l->badge, x, y) || inside(l->hint, x, y)) {
+    for (size_t i = 0; i < 3; i++) {
+        if (inside(l->pile[i], x, y)) {
+            return ROT_SHELF_PILE;
+        }
+    }
+    if (inside(l->badge, x, y) || inside(l->hint, x, y)) {
         return ROT_SHELF_PILE;
     }
     for (size_t i = 0; i < l->rows; i++) {

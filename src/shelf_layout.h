@@ -3,7 +3,7 @@
 
 #include "store.h"
 
-enum { ROT_SHELF_ROWS = 10 };
+enum { ROT_SHELF_ROWS = 8 };
 
 typedef enum rot_shelf_action {
     ROT_SHELF_NONE,
@@ -14,6 +14,7 @@ typedef enum rot_shelf_action {
     ROT_SHELF_SAVE,
     ROT_SHELF_REMOVE,
     ROT_SHELF_START_SCROLL,
+    ROT_SHELF_TEXT,
 } rot_shelf_action;
 
 typedef struct rot_shelf_box {
@@ -28,7 +29,7 @@ typedef struct rot_shelf_control {
 
 typedef struct rot_shelf_layout {
     int width, height;
-    rot_shelf_box pile, badge, close, hint, bar;
+    rot_shelf_box pile[3], badge, close, hint, bar, terms;
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[6];
     size_t rows, actions, first, selected;
@@ -38,6 +39,7 @@ typedef struct rot_shelf_model {
     const rot_item *items;
     size_t count, first, selected;
     bool expanded;
+    const char *text, *terms;
 } rot_shelf_model;
 
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);

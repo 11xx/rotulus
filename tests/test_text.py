@@ -86,6 +86,16 @@ def test(home):
     message = run("text", source, code=2).stderr
     assert len(message.splitlines()) == 1 and "rotulus text --enable local/book" in message
     assert not (home / "book").exists() and "away" not in calls.read_text()
+    # The default stays explicit without a language. For a requested language a ready sibling can answer.
+    ready = json.loads(run("text", source, "--lang", "zh", "--json").stdout)
+    assert ready["provider"]["variant"] == "east" and ready["requested"] == ["zh"]
+    assert "enable local/book" in run("text", source, "--lang", "zh", "--provider", "local/book", code=2).stderr
+    run("config", "set", "text.provider", "local/book")
+    assert "enable local/book" in run("text", source, "--lang", "zh", code=2).stderr
+    run("config", "set", "text.provider", "")
+    add("other", [offer("extra", ["zh", "en"])])
+    assert "enable local/book" in run("text", source, "--lang", "zh", code=2, TEXT_LIMIT="1").stderr
+    (directory / "other.json").unlink()
     enabled = run("text", "--enable").stderr
     assert "42 bytes, MIT" in enabled.splitlines()[0] and "download 42/42" in enabled
     run("config", "set", "text.languages", "zh, ja")
@@ -157,7 +167,11 @@ def cancel(home, source, sig):
         assert proc.returncode == 130 and not out and not err, (proc.returncode, out, err)
         for _ in range(100):
             stat = Path(f"/proc/{pid}/stat")
-            if not stat.exists() or stat.read_text().split()[2] == "Z":
+            try:
+                state = stat.read_text().split()[2]
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if state == "Z":
                 return
             time.sleep(.01)
         raise AssertionError("provider still running")

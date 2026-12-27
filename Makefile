@@ -435,7 +435,7 @@ provider-install:
 endif
 
 SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c
-build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h Makefile | build/lib
+build/test_shelf: $(SHELF_UNIT_SRCS) src/shelf_socket.h src/shelf_layout.h src/store.h Makefile | build/lib
 	$(CC) $(CFLAGS_STRICT) $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SHELF_UNIT_SRCS) $(CLI_DEPS) -o $@.asan
 
@@ -461,6 +461,7 @@ build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HD
 .PHONY: shelf-e2e
 shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 	cp build/e2e/scroll_client build/shelf/
-	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py build/shelf/tests/
+	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/text_fake.py build/shelf/tests/
 	NESTED_TIMEOUT=150 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
 	NESTED_TIMEOUT=150 NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf
+	NESTED_TIMEOUT=60 NESTED_SCALE=2 $(NESTED_HYPRLAND) tests/e2e/shelf.sh build/shelf

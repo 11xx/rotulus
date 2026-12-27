@@ -88,7 +88,7 @@ static void layout(void) {
         rot_shelf_layout l;
         rot_shelf_arrange(&l, &model, 1280, 720, corners[i]);
         size_t idx = 0;
-        assert(!l.rows && rot_shelf_hit(&l, l.pile.x + 40, l.pile.y + 40, &idx) == ROT_SHELF_PILE);
+        assert(!l.rows && rot_shelf_hit(&l, l.pile[0].x + 40, l.pile[0].y + 40, &idx) == ROT_SHELF_PILE);
         assert(rot_shelf_hit(&l, 0, 0, &idx) == ROT_SHELF_NONE);
         model.expanded = true;
         model.first = 13;
