@@ -105,7 +105,26 @@ static void layout(void) {
     json_decref(record);
 }
 
+static void buttons(void) {
+    rot_rect output = {.x = -1024, .width = 1024, .height = 576};
+    rot_rect button = {0};
+    assert(!rot_shelf_button_position(output, output, &button));
+    rot_rect crops[] = {
+        {.x = -1024, .y = 100, .width = 320, .height = 180},
+        {.x = -500, .y = 300, .width = 500, .height = 276},
+        {.x = -1024, .width = 400, .height = 576},
+        {.x = -600, .width = 600, .height = 576},
+    };
+    for (size_t i = 0; i < sizeof crops / sizeof *crops; i++) {
+        assert(rot_shelf_button_position(crops[i], output, &button));
+        assert(!rot_shelf_intersects(button, crops[i]));
+        assert(button.x >= output.x && button.y >= 0 && (int64_t)button.x + button.width <= 0 &&
+               (int64_t)button.y + button.height <= output.height);
+    }
+}
+
 int main(void) {
+    buttons();
     layout();
     messages();
     states();

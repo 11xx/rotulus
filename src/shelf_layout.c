@@ -10,22 +10,23 @@ static rot_shelf_box place(int x, int y, int w, int h, int width, int height, bo
     return (rot_shelf_box){.x = left ? x : width - x - w, .y = top ? y : height - y - h, .w = w, .h = h};
 }
 
-static void actions(rot_shelf_layout *l, bool left) {
+static void actions(rot_shelf_layout *l, bool left, bool snip) {
     static const rot_shelf_control buttons[] = {
+        {.action = ROT_SHELF_START_SCROLL, .label = "Scroll", .box.w = 68},
         {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 115},
         {.action = ROT_SHELF_SAVE, .label = "Save", .box.w = 62},
         {.action = ROT_SHELF_REMOVE, .label = "Remove", .box.w = 80},
     };
     rot_shelf_box card = l->cards[l->selected - l->first];
     int width = 10;
-    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
+    for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
         width += buttons[i].box.w;
     }
     int x = left ? 204 : l->width - 204 - width;
     int y = card.y + (card.h - 42) / 2;
     l->bar = (rot_shelf_box){.x = x, .y = y, .w = width, .h = 42};
     x += 5;
-    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
+    for (size_t i = snip ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
         rot_shelf_control c = buttons[i];
         c.box.x = x;
         c.box.y = y + 5;
@@ -63,7 +64,8 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         int cw = w >= h * 1.6 ? 160 : w < h * 0.84 ? 84 : (int)(w * 100 / h);
         l->cards[i] = place(112 - cw / 2, 172 + (int)i * 114, cw, 100, width, height, left, top);
     }
-    actions(l, left);
+    const char *kind = json_string_value(json_object_get(m->items[l->selected].record, "kind"));
+    actions(l, left, kind && !strcmp(kind, "snip"));
 }
 
 static bool inside(rot_shelf_box b, int x, int y) {
@@ -89,4 +91,34 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
         }
     }
     return ROT_SHELF_NONE;
+}
+
+bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out) {
+    enum { W = 112, H = 58 };
+    int64_t left = output.x, top = output.y, right = left + output.width, bottom = top + output.height;
+    if (output.width < W || output.height < H) {
+        return false;
+    }
+    int64_t x = (int64_t)region.x + region.width - W;
+    int64_t y = (int64_t)region.y + region.height;
+    if (x < left) {
+        x = left;
+    } else if (x > right - W) {
+        x = right - W;
+    }
+    if (y > bottom - H) {
+        y = (int64_t)region.y - H;
+        if (y < top) {
+            y = bottom - H;
+            x = (int64_t)region.x + region.width;
+            if (x > right - W) {
+                x = (int64_t)region.x - W;
+            }
+        }
+    }
+    if (x < left || x > right - W || y < top || y > bottom - H || x > INT32_MAX || y > INT32_MAX) {
+        return false;
+    }
+    *out = (rot_rect){.x = (int32_t)x, .y = (int32_t)y, .width = W, .height = H};
+    return true;
 }

@@ -125,6 +125,46 @@ def check_drag(p):
     print("one and three files, PNG bytes, order, protection, close and reopen passed")
 
 
+def check_button(p):
+    move(p, 60, 60)
+    source = snip(ELSEWHERE)
+    until(badge, "pile beside button")
+    time.sleep(0.6)
+    assert b"namespace: rotulus-scroll-button" in ctl("layers")
+    shot("button")
+
+    def area():
+        return subprocess.check_output(["grim", "-g", "256,368 96x44", "-t", "ppm", "-"])
+
+    visible = area()
+    rot("shelf", "--hide")
+    background = area()
+    assert background != visible
+    rot("shelf", "--show")
+    until(lambda: area() == visible, "button after show")
+    side = int(320 * SCALE)
+    x = int(40 * SCALE)
+    Path("patterns").write_bytes(b"".join(expected_doc_row_rgba(x, y, side) for y in range(x, x + side)))
+    click(p, 304, 389)
+    until(
+        lambda: b"capturing" in subprocess.run(["./rotulus", "status"], capture_output=True).stdout,
+        "button click",
+    )
+    assert area() == background
+    rot("finish")
+    until(lambda: recent()[0]["kind"] == "scroll", "scroll publication")
+    (record,) = recent()
+    assert record["replaces"] == source["id"] and record["digest"] == source["digest"]
+    assert record["geometry"] == source["geometry"]
+    shot("replaced")
+    clear()
+    snip(f"0,0 {W}x{H}")
+    until(badge, "pile with no room")
+    assert b"namespace: rotulus-scroll-button" not in ctl("layers")
+    clear()
+    print("Scroll button, clean same-region replacement and no-room fallback passed")
+
+
 def check_pixels(p, client):
     move(p, 50, 60)
     side = int(320 * SCALE)
@@ -308,6 +348,7 @@ def main():
     p = Drag(W, H)
     assert ctl("eval", "hl.config({animations={enabled=true}})").strip() == b"ok"
     check_drag(p)
+    check_button(p)
     check_pixels(p, client)
     check_failure()
     client.communicate(b"QUIT\n", timeout=3)

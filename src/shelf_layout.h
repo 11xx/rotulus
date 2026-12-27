@@ -13,6 +13,7 @@ typedef enum rot_shelf_action {
     ROT_SHELF_COPY,
     ROT_SHELF_SAVE,
     ROT_SHELF_REMOVE,
+    ROT_SHELF_START_SCROLL,
 } rot_shelf_action;
 
 typedef struct rot_shelf_box {
@@ -39,6 +40,7 @@ typedef struct rot_shelf_model {
     bool expanded;
 } rot_shelf_model;
 
+bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,
                        const char *corner);
 rot_shelf_action rot_shelf_hit(const rot_shelf_layout *layout, int x, int y, size_t *index);

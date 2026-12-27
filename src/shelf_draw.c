@@ -1,5 +1,7 @@
 #include "shelf_draw.h"
 
+#include "shelf_button.h"
+
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -155,6 +157,27 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     size_t len = boxes(l, rects);
     umber_frame frame = {.commands = c.commands, .count = c.count};
     if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, rects, (uint32_t)len) != USH_OK ||
+        ush_layer_cpu_target_draw(c.target, &frame) != USH_OK) {
+        return false;
+    }
+    v->drawn = true;
+    v->confirmed = false;
+    ush_layer_surface_clear_dirty(surface);
+    return true;
+}
+
+bool rot_shelf_button_draw(rot_shelf_view *v) {
+    ush_layer_surface *surface = v->target.surface;
+    if (v->drawn && !ush_layer_surface_is_dirty(surface)) {
+        return true;
+    }
+    canvas c = {.scale = ush_layer_surface_scale(surface), .target = v->target.cpu};
+    rot_shelf_box b = {.x = 10, .y = 10, .w = 92, .h = 38};
+    pill(&c, b);
+    label(&c, b, "↓  Scroll", 14, 600);
+    ush_layer_rect rect = {.x = b.x, .y = b.y, .width = b.w, .height = b.h};
+    umber_frame frame = {.commands = c.commands, .count = c.count};
+    if (ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, &rect, 1) != USH_OK ||
         ush_layer_cpu_target_draw(c.target, &frame) != USH_OK) {
         return false;
     }

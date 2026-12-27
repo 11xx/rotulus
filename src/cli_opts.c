@@ -169,6 +169,7 @@ void rot_cli_print_usage(void) {
          "    --copy image|path|none (default image), --no-notify, --save for a permanent copy\n"
          "  rotulus shelf [--hide | --show]  reopen or hide/show the corner pile\n"
          "    Drag the pile for all PNGs, hover to drag one, copy, save, or remove. Close keeps files.\n"
+         "    Scroll starts from the screen now. Its button lasts five seconds beside a snip.\n"
          "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
          "  rotulus recent list|clear or recent path|save|copy|remove|protect ID [--json]\n"
          "    ID accepts last. save accepts -o PATH. protect holds a dropped file for five minutes.\n"
