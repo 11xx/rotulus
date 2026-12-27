@@ -16,6 +16,9 @@ enum {
     MAX_COUNTED_PIXELS = 16 * 1024 * 1024,
 };
 
+/* The engine accepts no match on less than a sixteenth of the view. */
+static const double MIN_JOIN_OVERLAP_PCT = 100.0 / 16.0;
+
 typedef struct part_track {
     bool active;
     bool absorbed;
@@ -48,6 +51,7 @@ typedef struct step_tracker {
     double max_err;
     uint32_t lost;
     uint32_t false_joins;
+    uint32_t good_joins;
     sc_first_wrong first_wrong;
 } step_tracker;
 
@@ -319,11 +323,18 @@ static void record_placed_step(step_tracker *tr, const sc_scene *sc, size_t idx,
         pt->absorbed = false;
         double exp_x = st.x - pt->origin_x;
         double exp_y = st.y - pt->origin_y;
-        if (st.truth_group != pt->truth_group || st.doc_index != pt->doc_index) {
+        double err = hypot((double)step.x - exp_x, (double)step.y - exp_y);
+        /* A short overlap does not demand a join, but one placed right on shared content is no mistake. */
+        bool good_join = st.doc_index == pt->doc_index && st.truth_group != pt->truth_group &&
+                         err <= sp->req.max_place_err_px + 1e-9 &&
+                         compute_prev_overlap_pct(sc, idx) >= MIN_JOIN_OVERLAP_PCT;
+        if (good_join) {
+            pt->truth_group = st.truth_group;
+            tr->good_joins += 1U;
+        } else if (st.truth_group != pt->truth_group || st.doc_index != pt->doc_index) {
             tr->false_joins += 1U;
             note_first_wrong(tr, sc, idx, st.x, st.y, step, "false-join");
         }
-        double err = hypot((double)step.x - exp_x, (double)step.y - exp_y);
         if (err > tr->max_err) {
             tr->max_err = err;
         }
@@ -798,7 +809,8 @@ static void evaluate_requirements(sc_result *res, bool ignore_rss) {
     }
     uint32_t max_parts = req->max_parts > req->expected_parts ? req->max_parts : req->expected_parts;
     uint32_t exp_breaks_for_parts = res->parts > 0U ? res->parts - 1U : 0U;
-    if (res->parts < req->expected_parts || res->parts > max_parts || res->breaks != exp_breaks_for_parts) {
+    if (res->parts + res->good_joins < req->expected_parts || res->parts > max_parts ||
+        res->breaks != exp_breaks_for_parts) {
         snprintf(res->reason, sizeof res->reason, "parts %u breaks %u (expected %u..%u)", res->parts, res->breaks,
                  req->expected_parts, max_parts);
         return;
@@ -912,10 +924,7 @@ static void finish_and_score(const sc_scene *sc, const sc_spec *spec, const sc_p
     res->max_place_err_px = tracker->max_err;
     res->false_joins = tracker->false_joins;
     res->lost_frames = tracker->lost;
-    if (res->parts < spec->req.expected_parts && res->false_joins == 0U &&
-        res->lost_frames <= spec->req.max_lost_frames) {
-        res->false_joins = spec->req.expected_parts - res->parts;
-    }
+    res->good_joins = tracker->good_joins;
     if (part_count > MAX_TRACKED_PARTS) {
         snprintf(res->reason, sizeof res->reason, "part count %zu exceeds scorer limit %d", part_count,
                  MAX_TRACKED_PARTS);

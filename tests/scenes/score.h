@@ -58,6 +58,7 @@ typedef struct sc_result {
     uint64_t seen_pixels;
     uint64_t shown_pixels;
     uint32_t false_joins;
+    uint32_t good_joins;
     uint32_t lost_frames;
     double avg_ms;
     double worst_ms;
