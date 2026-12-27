@@ -22,7 +22,7 @@ typedef struct rot_shelf_box {
 } rot_shelf_box;
 
 typedef struct rot_shelf_control {
-    rot_shelf_box box;
+    rot_shelf_box box, stripe;
     rot_shelf_action action;
     const char *label;
 } rot_shelf_control;
@@ -34,7 +34,7 @@ typedef struct rot_shelf_layout {
     rot_shelf_box pile[3], badge, close, hint, bar, terms;
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[6];
-    size_t rows, actions, first, selected;
+    size_t rows, actions, first, selected, wide;
 } rot_shelf_layout;
 
 typedef struct rot_shelf_result {
@@ -45,7 +45,18 @@ typedef struct rot_shelf_result {
     int64_t expires;
 } rot_shelf_result;
 
+typedef struct rot_shelf_motion {
+    int edge[6], origin[6];
+    size_t actions, wide;
+    int64_t start, next;
+} rot_shelf_motion;
+
 typedef struct rot_shelf_model {
+    uint32_t colour_rgba;
+    rot_shelf_motion *motion;
+    int64_t now;
+    rot_shelf_action hover;
+    bool text_reporting;
     const struct rot_skin *skin;
     rot_shelf_action pressed;
     float departure;

@@ -29,7 +29,7 @@ rot_shelf_box rot_expand(rot_shelf_box b, int d) {
 }
 
 const rot_skin *rot_skin_find(const char *name) {
-    static const rot_skin *const skins[] = {&rot_pills, &rot_bits, &rot_roll};
+    static const rot_skin *const skins[] = {&rot_spines, &rot_bits, &rot_roll};
     for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
         if (!strcmp(name, skins[i]->name)) {
             return skins[i];
@@ -179,7 +179,12 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     return true;
 }
 
-bool rot_shelf_button_draw(rot_shelf_view *v) {
+rot_shelf_box rot_button_box(const rot_skin *skin) {
+    int h = skin->button_height ? skin->button_height : 38;
+    return rot_area(10, 29 - h / 2, 92, h);
+}
+
+bool rot_shelf_button_draw(rot_shelf_view *v, uint32_t colour) {
     ush_layer_surface *surface = v->target.surface;
     if (v->drawn && !ush_layer_surface_is_dirty(surface)) {
         return true;
@@ -187,7 +192,8 @@ bool rot_shelf_button_draw(rot_shelf_view *v) {
     rot_canvas c = {.scale = ush_layer_surface_scale(surface),
                     .core = ush_layer_cpu_target_measure_core(v->target.cpu),
                     .target = v->target.cpu};
-    rot_shelf_box b = {.x = 10, .y = 10, .w = 92, .h = 38};
+    c.colour = colour;
+    rot_shelf_box b = rot_button_box(v->skin);
     v->skin->button(&c, b);
     ush_layer_rect rect = {.x = b.x, .y = b.y, .width = b.w, .height = b.h};
     umber_frame frame = {.commands = c.commands, .count = c.count};

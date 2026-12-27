@@ -2,12 +2,14 @@
 #define ROT_SHELF_BUTTON_H
 
 #include "shelf_layer.h"
+#include "shelf_layout.h"
 #include "store.h"
 
 typedef struct rot_shelf_button {
     rot_shelf_view view;
     char id[ROT_ID_LEN + 1];
-    int64_t expires;
+    int64_t expires, colour_due;
+    uint32_t colour;
     rot_rect region;
     bool pressed;
 } rot_shelf_button;
@@ -15,6 +17,7 @@ typedef struct rot_shelf_button {
 void rot_shelf_button_update(rot_shelf_button *button, const rot_item *item, bool snip);
 bool rot_shelf_button_show(rot_shelf_button *button, rot_shelf_layer *layer, const ush_layer_output_info *output,
                            const rot_shelf_bus *bus);
-bool rot_shelf_button_draw(rot_shelf_view *view);
+rot_shelf_box rot_button_box(const struct rot_skin *skin);
+bool rot_shelf_button_draw(rot_shelf_view *view, uint32_t colour);
 
 #endif

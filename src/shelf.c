@@ -18,6 +18,7 @@
 
 #include "session.h"
 #include "shelf_button.h"
+#include "shelf_colour.h"
 #include "shelf_drag.h"
 #include "shelf_draw.h"
 #include "shelf_skin.h"
@@ -36,6 +37,7 @@ typedef struct shelf {
     rot_shelf_model model;
     rot_shelf_result result;
     rot_shelf_hint hint;
+    rot_shelf_motion motion;
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
@@ -166,6 +168,11 @@ static bool arrange(shelf *s) {
         return true;
     }
     const char *corner = s->cfg.shelf_corner;
+    s->model.colour_rgba = s->cfg.shelf_colour_rgba;
+    s->model.motion = &s->motion;
+    s->model.now = rot_shelf_now();
+    s->model.hover = s->hover;
+    s->model.text_reporting = s->text.notice.state >= ROT_TEXT_BUSY;
     s->model.pressed = s->pressed;
     s->model.departure = s->cfg.shelf_hint ? s->hint.departure : 1;
     s->model.result = &s->result;
@@ -245,7 +252,8 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         if (ev->kind == USH_LAYER_POINTER_ENTER) {
             ush_layer_set_cursor_shape(s->layer.host, ev->serial, USH_LAYER_CURSOR_POINTER);
         } else if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
-            if (!ev->pressed && s->button.pressed && ev->x >= 10 && ev->x < 102 && ev->y >= 10 && ev->y < 48) {
+            rot_shelf_box b = rot_button_box(s->button.view.skin);
+            if (!ev->pressed && s->button.pressed && rot_shelf_inside(b, (int)floor(ev->x), (int)floor(ev->y))) {
                 run_action(s, ROT_SHELF_START_SCROLL, 0);
             }
             s->button.pressed = ev->pressed;
@@ -317,6 +325,33 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     }
 }
 
+static bool button_ready(shelf *s) {
+    rot_shelf_button *b = &s->button;
+    if (b->colour || s->layer.skin != &rot_spines) {
+        return true;
+    }
+    uint32_t rgb = s->cfg.shelf_colour_rgba >> 8;
+    if (!s->cfg.shelf_colour_rgba) {
+        const rot_shelf_images *images = &s->images;
+        for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
+            if (!strcmp(images->slots[i].id, b->id)) {
+                rgb = images->slots[i].colour;
+                break;
+            }
+        }
+        /* Decoding the thumbnail usually takes less than 100 ms. The colour never changes once shown. */
+        if (!rgb && rot_shelf_now() < b->expires - 4800) {
+            b->colour_due = b->expires - 4800;
+            return false;
+        }
+        rgb = rgb ? rgb : ROT_SLATE;
+    }
+    b->colour_due = 0;
+    b->colour = rgb << 8 | 255;
+    b->view.drawn = false;
+    return true;
+}
+
 static bool render(shelf *s) {
     rot_shelf_view *v = &s->pile;
     bool covered = v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout);
@@ -334,6 +369,11 @@ static bool render(shelf *s) {
     if (button && !covered && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
         button = false;
     }
+    if (!button) {
+        s->button.colour_due = 0;
+    } else {
+        button = button_ready(s);
+    }
     rot_shelf_view *clear[2] = {0};
     size_t n = 0;
     if (covered) {
@@ -343,7 +383,7 @@ static bool render(shelf *s) {
         clear[n++] = &s->button.view;
     }
     bool ok = rot_shelf_clear(&s->layer, clear, n, &s->bus);
-    if (button && !rot_shelf_button_draw(&s->button.view)) {
+    if (button && !rot_shelf_button_draw(&s->button.view, s->button.colour >> 8)) {
         return false;
     }
     rot_shelf_reply(&s->bus, ok);
@@ -357,6 +397,12 @@ static int deadline(int timeout, int64_t remaining) {
 
 static int timeout_ms(const shelf *s) {
     int ms = -1;
+    if (s->motion.next) {
+        ms = deadline(ms, s->motion.next - rot_shelf_now());
+    }
+    if (s->button.colour_due) {
+        ms = deadline(ms, s->button.colour_due - rot_shelf_now());
+    }
     if (s->hint.next) {
         ms = deadline(ms, s->hint.next - rot_shelf_now());
     }
@@ -441,6 +487,10 @@ static bool wait_events(shelf *s) {
 static int loop(shelf *s) {
     ush_layer_set_pointer_callback(s->layer.host, pointer, s);
     while (!s->done) {
+        if (s->motion.next && rot_shelf_now() >= s->motion.next) {
+            s->motion.next = 0;
+            s->dirty = true;
+        }
         if (s->result.expires && rot_shelf_now() >= s->result.expires) {
             s->result = (rot_shelf_result){0};
             s->dirty = true;
@@ -495,6 +545,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
     if (id && preview.rgba) {
         rot_shelf_thumb *first = &s.images.slots[0];
         first->image = preview;
+        first->colour = rot_thumbnail_colour(preview);
         memcpy(first->id, id, sizeof first->id);
         first->used = ++s.images.generation;
     }

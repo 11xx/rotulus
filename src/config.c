@@ -29,7 +29,7 @@ rot_config rot_config_default(void) {
         .capture_notify = true,
         .shelf_enabled = true,
         .shelf_hint = true,
-        .shelf_skin = "pills",
+        .shelf_skin = "spines",
         .shelf_corner = "bottom-right",
         .text_ask_download = true,
         .max_age_hours = 24,
@@ -331,8 +331,17 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             }
             return true;
         }
+        if (!strcmp(key, "colour") || !strcmp(key, "color")) {
+            if (!strcmp(val, "auto")) {
+                cfg->shelf_colour_rgba = 0;
+            } else if (*val != '#' || strlen(val) != 7 || !rot_parse_hex_rgba(val, &cfg->shelf_colour_rgba)) {
+                set_err(err_buf, err_cap, "invalid shelf.colour (auto or #RRGGBB)", val);
+                return false;
+            }
+            return true;
+        }
         if (!strcmp(key, "skin")) {
-            if (strcmp(val, "pills") && strcmp(val, "one-bit") && strcmp(val, "roll")) {
+            if (strcmp(val, "spines") && strcmp(val, "one-bit") && strcmp(val, "roll")) {
                 set_err(err_buf, err_cap, "invalid shelf.skin", val);
                 return false;
             }

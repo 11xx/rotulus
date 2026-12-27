@@ -5,6 +5,7 @@
 
 typedef struct rot_canvas {
     float scale;
+    uint32_t colour;
     umber *core;
     ush_layer_cpu_target *target;
     umber_command commands[384];
@@ -20,6 +21,7 @@ typedef struct rot_canvas {
 typedef struct rot_skin {
     const char *name;
     umber_face faces[2];
+    int button_height;
     int fonts, margin, closed, start, gap, center, card_width, tail, bar, inset, bar_height;
     void (*layout)(rot_shelf_layout *, const rot_shelf_model *);
     void (*draw)(rot_canvas *);
@@ -27,7 +29,7 @@ typedef struct rot_skin {
     void (*caption)(rot_canvas *, float);
 } rot_skin;
 
-extern const rot_skin rot_pills, rot_bits, rot_roll;
+extern const rot_skin rot_spines, rot_bits, rot_roll;
 const rot_skin *rot_skin_find(const char *name);
 rot_shelf_box rot_place(const rot_shelf_layout *l, int x, int y, int w, int h);
 rot_shelf_box rot_area(int x, int y, int w, int h);

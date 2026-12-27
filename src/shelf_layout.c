@@ -85,6 +85,9 @@ static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
         total += c.box.w;
         l->controls[l->actions++] = c;
     }
+    if (!skin->bar_height) {
+        return;
+    }
     rot_shelf_box card = l->cards[l->selected - l->first];
     int pad = skin->inset, width = minimum(total + 2 * pad, l->width - skin->bar - 14);
     l->bar = rot_place(l, skin->bar, 0, width, skin->bar_height);
@@ -114,7 +117,7 @@ static rot_shelf_box shape(const rot_item *item, int max_width, int max_height) 
 }
 
 void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width, int height, const char *corner) {
-    const rot_skin *s = m->skin ? m->skin : &rot_pills;
+    const rot_skin *s = m->skin ? m->skin : &rot_spines;
     *l = (rot_shelf_layout){.skin = s, .left = strstr(corner, "-left") != NULL, .top = !strncmp(corner, "top-", 4)};
     size_t first = m->first < m->count ? m->first : 0;
     int used = s->start;
@@ -140,10 +143,10 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         l->cards[i] = rot_place(l, s->center - b.w / 2, y, b.w, b.h);
         y += b.h + s->gap;
     }
-    s->layout(l, m);
     if (l->rows) {
         actions(l, m);
     }
+    s->layout(l, m);
     l->leaving = m->departure > 0;
     if (!l->rows || m->departure >= 1) {
         l->hint = (rot_shelf_box){0};

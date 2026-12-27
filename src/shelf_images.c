@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "shelf.h"
+#include "shelf_colour.h"
 
 /* Limit memory for long scrolls to a row and the visible crop, independent of page length. */
 bool rot_shelf_thumbnail(rot_row_source src, rot_image *out) {
@@ -47,6 +48,7 @@ static void *decode(void *data) {
     if (rot_picture_open(images->file, &pic, &src) == ROT_OK) {
         rot_shelf_thumbnail(src, &images->pending.image);
         rot_picture_close(pic);
+        images->pending.colour = rot_thumbnail_colour(images->pending.image);
     }
     while (eventfd_write(images->ready, 1) && errno == EINTR) {
     }

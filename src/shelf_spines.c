@@ -1,0 +1,235 @@
+#include "shelf_skin.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "shelf_colour.h"
+#include "shelf_fonts.h"
+
+static rot_shelf_box beside(rot_shelf_box b, bool left, int offset, int w) {
+    return rot_area(left ? b.x + b.w + offset : b.x - offset - w, b.y, w, b.h);
+}
+
+static size_t focus(const rot_shelf_layout *l, const rot_shelf_model *m) {
+    const rot_shelf_result *r = m->result;
+    rot_shelf_action action = m->text_reporting ? ROT_SHELF_TEXT : m->hover;
+    if (r && r->label && !strcmp(r->id, m->items[l->selected].id)) {
+        action = r->action;
+    }
+    for (size_t i = 0; i < l->actions; i++) {
+        if (l->controls[i].action == action) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
+    rot_shelf_box b = l->cards[l->selected - l->first];
+    int total = (int)l->actions * 50;
+    l->bar = beside(b, l->left, 0, total);
+    if (m->terms && *m->terms) {
+        l->bar.h -= 24;
+        l->terms = rot_area(l->bar.x, b.y + l->bar.h, total, 24);
+        b.h -= 24;
+    }
+    l->wide = focus(l, m);
+    rot_shelf_motion empty = {0};
+    rot_shelf_motion *motion = m->motion ? m->motion : &empty;
+    if (motion->actions != l->actions) {
+        *motion = (rot_shelf_motion){.actions = l->actions, .wide = l->wide, .start = m->now - 112};
+    } else if (motion->wide != l->wide) {
+        memcpy(motion->origin, motion->edge, sizeof motion->edge);
+        motion->wide = l->wide;
+        motion->start = m->now;
+    }
+    int64_t elapsed = m->now - motion->start;
+    motion->next = elapsed < 112 ? m->now + (elapsed > 96 ? 112 - elapsed : 16) : 0;
+    int x = 0;
+    for (size_t i = 0; i < l->actions; i++) {
+        int zone = (int)(i + 1) * 50;
+        int end = i < l->wide ? (int)(i + 1) * 31 : total - (int)(l->actions - i - 1) * 31;
+        if (motion->next) {
+            end += (motion->origin[i] - end) * (112 - (int)elapsed) / 112;
+            /* Even a reversal mid-glide must expose the entire pointed zone. */
+            if (i < l->wide ? end > zone : end < zone) {
+                end = zone;
+            }
+        }
+        motion->edge[i] = end;
+        l->controls[i].box = beside(b, l->left, zone - 50, 50);
+        l->controls[i].stripe = beside(b, l->left, x, end - x);
+        x = end;
+    }
+}
+
+static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
+    int stripes = 12 * (int)(m->count < 4 ? m->count : 4);
+    int w = l->width < 198 ? l->width - 48 : 150;
+    int x = l->width < 225 ? l->width - w - 48 : 27;
+    l->pile[0] = rot_place(l, x, 24, w, 100);
+    l->pile[1] = rot_place(l, x + w, 24, stripes, 100);
+    l->badge = rot_place(l, x, 24, m->count < 10 ? 32 : m->count < 100 ? 40 : 58, 34);
+    if (!l->rows) {
+        if (m->motion) {
+            *m->motion = (rot_shelf_motion){0};
+        }
+        return;
+    }
+    l->close = rot_place(l, x + w + stripes, 94, 30, 30);
+    l->hint = rot_place(l, x + w + stripes, 24, 152, 30);
+    for (size_t i = 0; i < l->rows; i++) {
+        rot_shelf_box *b = &l->cards[i];
+        b->w += l->first + i == l->selected ? 0 : 12;
+        b->x = l->left ? x : l->width - x - b->w;
+    }
+    accordion(l, m);
+}
+
+static uint32_t paint(uint32_t rgb) {
+    return 0xff000000U | (rgb >> 16) | (rgb & 0xff00) | (rgb & 255) << 16;
+}
+
+static void stroke(rot_canvas *c, int x, int y, int w, int h, int angle, uint32_t ink) {
+    rot_shelf_box box = rot_area(x - w / 2, y - h / 2, w, h);
+    if (angle) {
+        umber_command *turn = rot_put(c, box, UMBER_TURN, 0, 0);
+        turn->p[0] = (float)angle;
+        turn->ref = 1;
+    }
+    rot_put(c, box, UMBER_FILL, ink, 1);
+}
+
+static void icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
+    if (action == ROT_SHELF_COPY) {
+        rot_put(c, rot_area(x - 3, y - 3, 10, 10), UMBER_BORDER, ink, 1)->p[0] = 2 * c->scale;
+        stroke(c, x - 2, y - 6, 10, 2, 0, ink);
+        stroke(c, x - 6, y - 2, 2, 10, 0, ink);
+    } else if (action == ROT_SHELF_TEXT) {
+        stroke(c, x, y, 2, 12, 0, ink);
+        stroke(c, x, y - 5, 12, 2, 0, ink);
+        stroke(c, x, y + 5, 6, 2, 0, ink);
+        for (int i = -5; i <= 5; i += 10) {
+            stroke(c, x + i, y - 4, 2, 4, 0, ink);
+        }
+    } else if (action == ROT_SHELF_START_SCROLL || action == ROT_SHELF_SAVE) {
+        bool save = action == ROT_SHELF_SAVE;
+        stroke(c, x, y - 1, 2, save ? 8 : 12, 0, ink);
+        for (int i = -1; i <= 1; i += 2) {
+            stroke(c, x + 2 * i, y + (save ? 1 : 3), 8, 2, -45 * i, ink);
+        }
+        if (save) {
+            stroke(c, x, y + 6, 14, 2, 0, ink);
+        }
+    } else {
+        stroke(c, x, y, 14, 2, 45, ink);
+        stroke(c, x, y, 14, 2, -45, ink);
+    }
+}
+
+static void stripes(rot_canvas *c, uint32_t colour) {
+    const rot_shelf_layout *l = c->l;
+    for (size_t i = 0; i < l->actions; i++) {
+        rot_shelf_control a = l->controls[i];
+        rot_shelf_box b = a.stripe;
+        uint32_t shade = rot_stripe_shade(colour, i);
+        uint32_t ink = paint(rot_stripe_ink(shade));
+        rot_put(c, b, UMBER_FILL, paint(shade), 0);
+        b.y += c->m->pressed == a.action ? 2 : 0;
+        if (i == l->wide) {
+            icon(c, a.action, b.x + 19, b.y + 21, ink);
+            rot_label(c, rot_area(b.x + 8, b.y + b.h - 40, b.w - 16, 32), a.label, 21, 600, 0, ink);
+            umber_command *word = &c->commands[c->count - 1];
+            word->x = fminf(word->x, roundf((float)(b.x + 14) * c->scale));
+        } else {
+            icon(c, a.action, b.x + b.w / 2, b.y + b.h - 24, ink);
+        }
+    }
+}
+
+static uint32_t dye(rot_canvas *c, size_t i, uint32_t newer) {
+    uint32_t rgb = c->m->colour_rgba;
+    if (rgb) {
+        rgb = rot_derived(rgb >> 8, i);
+    } else {
+        uint32_t ref = rot_shelf_image(c->images, c->target, &c->m->items[i]);
+        rgb = ref ? c->images->slots[ref - 1].colour : ROT_SLATE;
+    }
+    return i ? rot_distinct(rgb, newer) : rgb;
+}
+
+static void draw(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    uint32_t colours[4] = {0};
+    uint32_t rgb = 0;
+    for (size_t i = 0; i < 4 && i < c->m->count; i++) {
+        rgb = dye(c, i, rgb);
+        colours[i] = rgb;
+        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, paint(rgb), 0);
+    }
+    rot_draw_picture(c, 0, l->pile[0], 0, false);
+    rot_put(c, l->badge, UMBER_FILL, paint(ROT_COAL), 0);
+    rot_label(c, l->badge, c->number, 27, 700, 0, UINT32_MAX);
+    if (!l->rows) {
+        return;
+    }
+    for (size_t i = 0; i < l->rows; i++) {
+        size_t index = l->first + i;
+        rgb = index < 4 ? colours[index] : dye(c, index, rgb);
+        rot_shelf_box b = l->cards[i];
+        if (index == l->selected) {
+            stripes(c, rgb);
+        } else {
+            b.w -= 12;
+            b.x += l->left ? 0 : 12;
+            rot_put(c, beside(b, l->left, 0, 12), UMBER_FILL, paint(rgb), 0);
+        }
+        rot_draw_picture(c, index, b, 0, false);
+    }
+    rot_put(c, l->close, UMBER_FILL, paint(ROT_COAL), 0);
+    icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, UINT32_MAX);
+    if (l->terms.w) {
+        rot_put(c, l->terms, UMBER_FILL, paint(ROT_COAL), 0);
+        rot_label(c, l->terms, c->m->terms, 16, 600, 0, UINT32_MAX);
+    }
+}
+
+static void caption(rot_canvas *c, float progress) {
+    rot_shelf_box b = c->l->hint;
+    int folded = (int)roundf((float)b.w * progress);
+    c->clip[0] = (int)roundf((float)(b.x + (c->l->left ? 0 : folded)) * c->scale);
+    c->clip[2] = (int)roundf((float)(b.x + b.w - (c->l->left ? folded : 0)) * c->scale);
+    c->clip[3] = (int)roundf((float)c->l->height * c->scale);
+    snprintf(c->hint, sizeof c->hint, c->m->count == 1 ? "Drag to take this picture" : "Drag to take all %s",
+             c->number);
+    rot_put(c, b, UMBER_FILL, paint(ROT_COAL), 0)->clip = 1;
+    rot_label(c, b, c->hint, 18, 600, 0, UINT32_MAX);
+    c->commands[c->count - 1].clip = 1;
+}
+
+static void button(rot_canvas *c, rot_shelf_box b) {
+    uint32_t ink = paint(rot_stripe_ink(c->colour));
+    rot_put(c, b, UMBER_FILL, paint(c->colour), 0);
+    rot_label(c, rot_area(b.x + 6, b.y, 58, b.h), "Scroll", 21, 600, 0, ink);
+    icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
+}
+
+const rot_skin rot_spines = {
+    .name = "spines",
+    .faces = {{.data = fonts_BarlowCondensed_SemiBold_ttf,
+               .size = sizeof fonts_BarlowCondensed_SemiBold_ttf,
+               .weight = 600},
+              {.data = fonts_BarlowCondensed_Bold_ttf, .size = sizeof fonts_BarlowCondensed_Bold_ttf, .weight = 700}},
+    .fonts = 2,
+    .button_height = 34,
+    .closed = 225,
+    .start = 150,
+    .gap = 18,
+    .card_width = 150,
+    .tail = 26,
+    .layout = layout,
+    .draw = draw,
+    .button = button,
+    .caption = caption,
+};

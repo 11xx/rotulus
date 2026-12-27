@@ -443,7 +443,7 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_pills.c src/shelf_bits.c src/shelf_roll.c
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c
 SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 build/test_shelf: $(SHELF_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a $(USH_ARCHIVES) Makefile
 	$(CC) $(CFLAGS_STRICT) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@

@@ -9,12 +9,13 @@ typedef struct rot_shelf_thumb {
     char id[ROT_ID_LEN + 1];
     uint64_t used;
     rot_image image;
+    uint32_t colour;
     bool uploaded;
     int mono_height[2];
 } rot_shelf_thumb;
 
 typedef struct rot_shelf_images {
-    rot_shelf_thumb slots[ROT_SHELF_ROWS + 3];
+    rot_shelf_thumb slots[ROT_SHELF_ROWS + 4];
     uint64_t generation;
     pthread_t worker;
     int ready;

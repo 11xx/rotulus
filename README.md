@@ -96,4 +96,4 @@ An OCR tool can start reading the pages as soon as `pages/strips.json` appears. 
 
 ## Licence
 
-Rotulus is released into the public domain under the [Unlicense](UNLICENSE). The bundled [IM Fell DW Pica](fonts/IMFellDWPica-OFL.txt) and [Jersey 15](fonts/Jersey15-OFL.txt) fonts use the SIL Open Font License.
+Rotulus is released into the public domain under the [Unlicense](UNLICENSE). The bundled [Barlow Condensed](fonts/BarlowCondensed-OFL.txt), [IM Fell DW Pica](fonts/IMFellDWPica-OFL.txt) and [Jersey 15](fonts/Jersey15-OFL.txt) fonts use the SIL Open Font License.

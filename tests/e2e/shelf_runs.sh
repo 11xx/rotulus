@@ -16,7 +16,7 @@ status=0
 for scale in 1 1.25 2; do
     for part in actions pixels; do
         pids=()
-        for skin in pills one-bit roll; do
+        for skin in spines one-bit roll; do
             if (( ${#pids[@]} )); then sleep 5; fi
             run "$skin" "$scale" "$part" &
             pids+=("$!")

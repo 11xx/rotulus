@@ -7,7 +7,8 @@
 
 void rot_shelf_button_update(rot_shelf_button *button, const rot_item *item, bool snip) {
     if (!item || strcmp(button->id, item->id)) {
-        button->expires = 0;
+        button->expires = button->colour_due = 0;
+        button->colour = 0;
         button->pressed = false;
     }
     if (snip && item && rot_item_can_scroll(item) &&

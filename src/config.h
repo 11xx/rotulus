@@ -26,6 +26,7 @@ typedef struct rot_config {
     rot_copy_mode capture_copy;
     bool capture_notify;
     bool shelf_enabled, shelf_hint;
+    uint32_t shelf_colour_rgba;
     char shelf_skin[16];
     char shelf_corner[13];
     char text_languages[1024];

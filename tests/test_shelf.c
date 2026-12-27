@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "shelf_colour.h"
 #include "shelf_skin.h"
 #include "shelf_draw.h"
 #include "shelf_socket.h"
@@ -378,11 +380,159 @@ static void labels(const rot_skin *skin, rot_item *items) {
                     assert(cmd->x >= 0 && cmd->x + e.width <= c.scale * (float)l.width);
                     n++;
                 }
-                assert(n >= l.actions + 4);
+                if (skin == &rot_spines) {
+                    assert(n == 5 && l.controls[l.wide].action == actions[j]);
+                    assert(!strcmp(l.controls[l.wide].label, result.label));
+                } else {
+                    assert(n >= l.actions + 4);
+                }
             }
         }
     }
     umber_close(core);
+}
+
+static void zones(void) {
+    rot_item item = {0};
+    rot_shelf_motion motion = {0};
+    rot_shelf_model m = {.items = &item, .count = 1, .expanded = true, .motion = &motion};
+    const char *corners[] = {"top-left", "bottom-right"};
+    for (size_t side = 0; side < 2; side++) {
+        for (size_t n = 3; n <= 5; n++) {
+            item.record = json_pack("{s:s}", "kind", n == 5 ? "snip" : "scroll");
+            m.text = n > 3 ? "Copy text" : NULL;
+            m.hover = ROT_SHELF_NONE;
+            rot_shelf_layout l;
+            rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+            assert(l.actions == n && !l.wide && l.bar.w == 50 * (int)n);
+            for (size_t j = 0; j < n; j++) {
+                rot_shelf_box zone = l.controls[j].box;
+                assert(zone.w == 50 && zone.h == 100);
+                assert(zone.x == (l.left ? l.bar.x + 50 * (int)j : l.bar.x + l.bar.w - 50 * (int)(j + 1)));
+                for (int x = zone.x; x < zone.x + zone.w; x++) {
+                    size_t index = SIZE_MAX;
+                    m.hover = rot_shelf_hit(&l, x, zone.y, &index);
+                    assert(m.hover == l.controls[j].action);
+                    for (int frame = 0; frame <= 7; frame++) {
+                        m.now += 16;
+                        rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+                        assert(l.wide == j && l.controls[j].box.x == zone.x);
+                        rot_shelf_box stripe = l.controls[j].stripe;
+                        assert(stripe.x <= zone.x && stripe.x + stripe.w >= zone.x + zone.w);
+                        int total = 0;
+                        for (size_t k = 0; k < n; k++) {
+                            rot_shelf_box b = l.controls[k].stripe;
+                            assert(b.w >= 30 && b.h == zone.h);
+                            assert(b.x == (l.left ? l.bar.x + total : l.bar.x + l.bar.w - total - b.w));
+                            total += b.w;
+                        }
+                        assert(total == l.bar.w);
+                        if (frame == 0 && x == zone.x && j) {
+                            assert(motion.next == m.now + 16);
+                        }
+                    }
+                    assert(!motion.next && l.controls[j].stripe.w == l.bar.w - (int)(n - 1) * 31);
+                }
+            }
+            if (m.text) {
+                m.text_reporting = true;
+                m.text = "Working…";
+                rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+                assert(l.controls[l.wide].action == ROT_SHELF_TEXT);
+                m.text_reporting = false;
+            }
+            json_decref(item.record);
+        }
+    }
+}
+
+static void swatch(rot_image img, int first, int count, uint32_t rgb) {
+    for (int i = first; i < first + count; i++) {
+        uint8_t *p = img.rgba + i * 4;
+        p[0] = (uint8_t)(rgb >> 16);
+        p[1] = (uint8_t)(rgb >> 8);
+        p[2] = (uint8_t)rgb;
+        p[3] = 255;
+    }
+}
+
+static void extraction(void) {
+    rot_image img = {0};
+    assert(rot_image_alloc(40, 25, &img) == ROT_OK);
+    swatch(img, 0, 1000, 0xffffff);
+    for (int row = 2; row < 23; row += 3) {
+        swatch(img, row * 40, 32, 0);
+    }
+    swatch(img, 80, 8, 0x0055ee);
+    uint32_t blue = rot_thumbnail_colour(img);
+    assert((blue & 255) > 180 && (blue >> 16) < 100);
+    swatch(img, 0, 1000, 0x1f2430);
+    swatch(img, 10, 14, 0xe58f6e);
+    swatch(img, 88, 9, 0x7fc1a5);
+    swatch(img, 160, 7, 0x7aa7e0);
+    swatch(img, 201, 110, 0xc6ccd6);
+    uint32_t editor = rot_thumbnail_colour(img);
+    assert((editor >> 16) > 190 && (editor & 255) < 150);
+    for (int i = 0; i < 1000; i++) {
+        swatch(img, i, 1, 0x24564c + (uint32_t)(i / 10) * 0x010101);
+    }
+    rot_oklch photo = rot_to_oklch(rot_thumbnail_colour(img));
+    assert(photo.radians > 2.5f && photo.radians < 3.2f);
+    assert(photo.lightness >= .49f && photo.lightness <= .73f && photo.chroma > .06f);
+    swatch(img, 0, 1000, 0x808080);
+    assert(rot_thumbnail_colour(img) == ROT_SLATE);
+    swatch(img, 0, 1, 0xff0000);
+    assert(rot_thumbnail_colour(img) == ROT_SLATE);
+    swatch(img, 0, 1000, 0xffffff);
+    swatch(img, 0, 200, 0xff0000);
+    uint32_t red = rot_thumbnail_colour(img);
+    assert((red >> 16) > 200 && (red & 255) < 120);
+    rot_image_free(&img);
+}
+
+static double channel(uint32_t byte) {
+    double x = (byte & 255) / 255.;
+    return x <= .04045 ? x / 12.92 : pow((x + .055) / 1.055, 2.4);
+}
+
+static double luminance(uint32_t rgb) {
+    return .05 + .2126 * channel(rgb >> 16) + .7152 * channel(rgb >> 8) + .0722 * channel(rgb);
+}
+
+static double distance(uint32_t first, uint32_t second) {
+    rot_oklch a = rot_to_oklch(first), b = rot_to_oklch(second);
+    return hypot(a.lightness - b.lightness, hypot(a.chroma * cos(a.radians) - b.chroma * cos(b.radians),
+                                                  a.chroma * sin(a.radians) - b.chroma * sin(b.radians)));
+}
+
+static void palette(void) {
+    for (uint32_t r = 0; r <= 255; r += 17) {
+        for (uint32_t g = 0; g <= 255; g += 17) {
+            for (uint32_t b = 0; b <= 255; b += 17) {
+                uint32_t main_colour = r << 16 | g << 8 | b;
+                assert(rot_from_oklch(rot_to_oklch(main_colour)) == main_colour);
+                assert(rot_distinct(main_colour, main_colour) != main_colour);
+                uint32_t previous = main_colour;
+                for (size_t i = 0; i <= 6; i++) {
+                    uint32_t rgb = rot_derived(main_colour, i);
+                    if (i) {
+                        rgb = rot_distinct(rgb, previous);
+                        assert(distance(rgb, previous) >= .06);
+                    } else {
+                        assert(rgb == main_colour);
+                    }
+                    previous = rgb;
+                    for (size_t j = 0; j < 5; j++) {
+                        uint32_t shade = rot_stripe_shade(rgb, j);
+                        double on = luminance(rot_stripe_ink(shade)), background = luminance(shade);
+                        assert(fmax(on / background, background / on) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+    assert(rot_distinct(0x878787, 0x808080) != 0x878787);
+    assert(rot_distinct(0xaaaaaa, 0x808080) == 0xaaaaaa);
 }
 
 static void skins(void) {
@@ -392,7 +542,7 @@ static void skins(void) {
         items[i].record = json_pack("{s:i,s:i,s:s,s:b}", "width", i % 2 ? 320 : 640, "height", i % 2 ? 1800 : 360,
                                     "kind", i % 3 ? "scroll" : "snip", "scrollable", i % 4 != 1);
     }
-    const rot_skin *skins[] = {&rot_pills, &rot_bits, &rot_roll};
+    const rot_skin *skins[] = {&rot_spines, &rot_bits, &rot_roll};
     for (size_t i = 0; i < 3; i++) {
         assert(rot_skin_find(skins[i]->name) == skins[i]);
         bounds(skins[i], items);
@@ -411,6 +561,9 @@ static void skins(void) {
 int main(void) {
     hint_clock();
     skins();
+    zones();
+    extraction();
+    palette();
     consent();
     results();
     buttons();
