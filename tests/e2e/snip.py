@@ -118,6 +118,105 @@ def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"se
     return item, elapsed_ms
 
 
+def check_default(pointer):
+    display = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
+    assert display.parent == Path("/run/nested") and display.is_socket() and "WAYLAND_SOCKET" not in os.environ
+    assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
+    subprocess.run(["wl-copy", "--type", "text/plain"], input=b"nested clipboard", check=True)
+
+    def untouched():
+        assert subprocess.check_output(["wl-paste", "-n"]) == b"nested clipboard"
+
+    untouched()
+    assert rot("config", "get", "capture.copy") == "auto"
+    assert rot("config", "get", "capture.notify") == "false"
+    rot("config", "set", "capture.copy", "auto")
+    rot("config", "set", "capture.notify", "false")
+    assert rot("config", "get", "capture.copy") == "auto"
+    assert rot("config", "get", "capture.notify") == "false"
+    session = Path("/run/nested/rotulus")
+    session.mkdir(mode=0o700, exist_ok=True)
+    stale = dict(schema="rotulus/session-1", pid=os.getpid(), phase="assembling", starttime=0)
+    (session / "session.json").write_text(json.dumps(stale))
+    app = subprocess.Popen(["./rotulus"], stdout=subprocess.PIPE, text=True)
+    wait_for_selector(app, b"selection")
+    pointer.drag()
+    path, _ = app.communicate(timeout=4)
+    assert app.returncode == 0 and not (session / "session.json").exists()
+    (first,) = recent()
+    assert first["path"] == path.strip() and first["geometry"] == REGION
+    reference = Path(first["path"]).read_bytes()
+    untouched()
+    plain = json.loads(rot("shot", "--geometry", REGION, "--json", "--save", "--format", "png"))
+    assert plain["scrollable"] is False and Path(plain["saved_path"]).read_bytes() == reference
+    assert Path(plain["path"]).read_bytes() == reference
+    untouched()
+    desktop = json.loads(rot("--screen", "--save", "--json"))
+    assert (desktop["width"], desktop["height"]) == (1280, 720)
+    assert Path(desktop["saved_path"]).is_file()
+    untouched()
+    rot("config", "set", "shelf.enabled", "false")
+    assert Path(rot("--geometry", REGION)).read_bytes() == reference
+    assert subprocess.check_output(["wl-paste", "-n", "-t", "image/png"]) == reference
+    rot("config", "set", "shelf.enabled", "true")
+    rot("config", "set", "capture.copy", "image")
+    assert rot("config", "get", "capture.copy") == "image"
+    subprocess.run(["wl-copy", "--type", "text/plain"], input=b"nested clipboard", check=True)
+    rot("--geometry", REGION, "--copy", "auto")
+    untouched()
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as helpers:
+        notify = Path(helpers) / "notify-send"
+        notify.write_text('#!/bin/sh\necho "$@" > notification\n')
+        notify.chmod(0o700)
+        missing = subprocess.run(
+            ["./rotulus", "--geometry", REGION, "--notify", "--copy", "image"],
+            env=dict(os.environ, PATH=helpers), capture_output=True, check=True,
+        )
+        assert b"wl-copy not found" in missing.stderr
+        assert Path("notification").read_text().strip() == "--app-name=rotulus Picture captured"
+        Path("notification").unlink()
+        untouched()
+    rot("recent", "clear")
+    print("bare selection, stale session, plain shot, save and automatic clipboard passed")
+
+
+def check_scroll_key(pointer):
+    def start(*extra):
+        ready = Path("ready")
+        ready.unlink(missing_ok=True)
+        p = subprocess.Popen(
+            ["./rotulus", "scroll", "--geometry", REGION, "--foreground", "--no-overlay",
+             "--ready-file", str(ready), *extra],
+            stdout=subprocess.PIPE,
+        )
+        for _ in range(150):
+            if ready.exists():
+                return p
+            assert p.poll() is None
+            time.sleep(0.02)
+        raise AssertionError("scroll did not start")
+
+    scroll = subprocess.Popen(["./rotulus", "scroll", "--foreground"])
+    wait_for_selector(scroll, b"selection")
+    assert rot() == "" and scroll.wait(timeout=4) == 130 and not recent()
+    scroll = start()
+    separate = json.loads(rot("--geometry", REGION, "--json"))
+    assert recent() == [separate] and scroll.poll() is None
+    assert rot() == "" and scroll.wait(timeout=4) == 0
+    result, original = recent()
+    assert result["kind"] == "scroll" and original == separate
+    rot("recent", "clear")
+    private = start("--no-session")
+    app = subprocess.Popen(["./rotulus"], stdout=subprocess.PIPE)
+    wait_for_selector(app, b"selection")
+    pointer.drag()
+    assert app.wait(timeout=4) == 0 and private.poll() is None
+    private.terminate()
+    assert private.wait(timeout=4) == 130 and len(recent()) == 1
+    rot("recent", "clear")
+    print("bare key cancels selection, finishes a global scroll and leaves a private scroll alone")
+
+
 def check_recent(reference):
     assert rot("config", "get", "snip.copy") == "image"
     rot("config", "set", "output.format", "jxl")
@@ -308,6 +407,8 @@ def main():
     assert client.stdout.readline().startswith("READY")
     pointer = Pointer()
     time.sleep(0.25)
+    check_default(pointer)
+    check_scroll_key(pointer)
     first = json.loads(rot("snip", "--geometry", REGION, "--json"))
     path = Path(first["path"])
     assert first["schema"] == "rotulus/item-1" and first["geometry"] == REGION

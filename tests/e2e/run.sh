@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+test "$XDG_RUNTIME_DIR" = /run/nested
+test "$PWD" = /tmp/out
+export XDG_CONFIG_HOME=/run/nested/config XDG_DATA_HOME=/run/nested/data
 
 rotulus=${1:?usage: run.sh ROTULUS SCROLL_CLIENT}
 client=${2:?usage: run.sh ROTULUS SCROLL_CLIENT}
@@ -74,6 +77,30 @@ p1=$!
 p2=$!
 wait "$p1"
 wait "$p2"
+
+# A file capture must leave even an abandoned store entry untouched.
+test -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY##*/}"
+test "$WAYLAND_DISPLAY" = "${WAYLAND_DISPLAY##*/}"
+test -z "${WAYLAND_SOCKET:-}"
+printf 'nested clipboard' | wl-copy --type text/plain
+recent="$XDG_CACHE_HOME/rotulus/recent"
+mkdir -p -m 700 "$recent"
+mkdir "$recent/.discard"
+"$rotulus" shot --geometry "$region" -o "$work/detail.png" --format png \
+    --strips-dir "$work/detail-strips" --result-json "$work/detail.json" --copy none --no-notify >"$work/detail.out"
+test "$(<"$work/detail.out")" = "$work/detail.png"
+cmp "$work/detail.png" "$(<"$work/shot1.out")"
+test -f "$work/detail-strips/strips.json"
+"$rotulus" shot --geometry "$region" --result-json "$work/result-only.json" >"$work/result-only.out"
+"$rotulus" shot --geometry "$region" --strips-dir "$work/strips-only" >"$work/strips-only.out"
+test -f "$work/result-only.json"
+test -f "$work/strips-only/strips.json"
+test "$(ls -A "$recent")" = .discard
+test "$(wl-paste -n)" = 'nested clipboard'
+layers=$(hyprctl layers)
+[[ "$layers" != *rotulus-shelf* && "$layers" != *rotulus-scroll-button* ]]
+rmdir "$recent/.discard"
+echo "e2e: file shots, strips and result JSON left recent pictures, pile and clipboard alone"
 
 # 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL).
 scroll_to 0 0

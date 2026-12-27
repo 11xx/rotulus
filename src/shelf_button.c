@@ -10,7 +10,7 @@ void rot_shelf_button_update(rot_shelf_button *button, const rot_item *item, boo
         button->expires = 0;
         button->pressed = false;
     }
-    if (snip && item && !strcmp(rot_item_string(item, "kind"), "snip") &&
+    if (snip && item && rot_item_can_scroll(item) &&
         rot_cli_parse_geometry(rot_item_string(item, "geometry"), &button->region)) {
         memcpy(button->id, item->id, sizeof item->id);
         button->expires = rot_shelf_now() + 5000;

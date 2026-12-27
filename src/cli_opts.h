@@ -42,6 +42,9 @@ typedef struct rot_cli_opts {
     double duration;
     double fps;
     bool help;
+    bool version;
+    bool finish_if_active;
+    bool recent_capture;
     bool has_duration;
     bool foreground;
     bool no_session;

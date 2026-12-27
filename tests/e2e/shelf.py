@@ -134,6 +134,36 @@ def wait_label(text):
     until(lambda: labels.exists() and text in labels.read_text().splitlines(), f"missing label {text}")
 
 
+def check_plain_shot(p):
+    os.environ["CHECK_LABELS"] = "1"
+    move(p, 50, 50)
+    Path("labels").unlink(missing_ok=True)
+    item = json.loads(rot("shot", "--geometry", ELSEWHERE, "--json"))
+    assert item["scrollable"] is False
+    for restart in (False, True):
+        if restart:
+            shelf = subprocess.Popen(["./rotulus", "shelf"])
+        until(badge, "plain shot in pile")
+        move(p, W - 100, H - 80)
+        wait_label("Copy picture")
+        assert "Scroll" not in Path("labels").read_text().splitlines()
+        assert b"namespace: rotulus-scroll-button" not in ctl("layers")
+        assert recent() == [item]
+        refused = subprocess.run(
+            ["./rotulus", "scroll", "--replaces", "last", "--duration", "0.1"], capture_output=True
+        )
+        assert refused.returncode == 2 and b"--replaces" in refused.stderr
+        click(p, W - 168, H - 136)
+        until(lambda: not pid(), "close plain shot")
+        if restart:
+            assert shelf.wait(timeout=3) == 0
+        Path("labels").unlink()
+        move(p, 50, 50)
+    clear()
+    del os.environ["CHECK_LABELS"]
+    print("plain shot has no Scroll button, card action or replacement after publication and reopen")
+
+
 def check_card_actions(p):
     os.environ["CHECK_LABELS"] = "1"
     move(p, 50, 50)
@@ -547,6 +577,7 @@ def main():
         check_large(p)
         return
     check_drag(p)
+    check_plain_shot(p)
     check_card_actions(p)
     check_button(p)
     check_pixels(p, client)

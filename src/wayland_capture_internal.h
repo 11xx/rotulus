@@ -54,6 +54,8 @@ typedef struct rot_wl_output {
 struct rot_wl_capture {
     struct wl_display *display;
     struct wl_registry *registry;
+    bool has_layer_shell;
+    bool has_presentation;
     struct wl_shm *shm;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct ext_image_copy_capture_manager_v1 *ext_copy_mgr;

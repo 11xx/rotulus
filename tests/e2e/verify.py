@@ -287,6 +287,14 @@ def main() -> int:
         assert (sw, sh) == (reg_w, reg_h), (label, sw, sh)
         verify_rect_pixels(label, srgba, sw, 0, 0, sw, sh, reg_x, reg_y)
 
+    detail = json.loads((run_dir / "detail.json").read_text())
+    assert detail["schema"] == "rotulus/capture-1" and "capture" not in detail
+    assert detail["path"] == "/tmp/out/run/detail.png" and detail["format"] == "png"
+    manifest = json.loads((run_dir / "detail-strips/strips.json").read_text())
+    assert detail["strips"] and detail["strips"] == manifest["strips"]
+    for strip in detail["strips"]:
+        assert Path(strip["path"].replace("/tmp/out/run", str(run_dir))).is_file()
+
     # 3. Vertical scroll, idle CPU, peak RSS, strips.json, and exact stitched JXL pixels.
     metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
     idle_sec = metrics["idle_ticks_1200ms"] / float(metrics["clk_tck"])

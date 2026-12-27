@@ -25,6 +25,8 @@ rot_config rot_config_default(void) {
         .marks = true,
         .snip_copy = ROT_COPY_IMAGE,
         .snip_notify = true,
+        .capture_copy = ROT_COPY_AUTO,
+        .capture_notify = true,
         .shelf_enabled = true,
         .shelf_corner = "bottom-right",
         .text_ask_download = true,
@@ -159,6 +161,20 @@ static void set_err(char *err_buf, size_t err_cap, const char *prefix, const cha
 }
 
 static bool apply_capture_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
+    if (!strcmp(key, "copy")) {
+        if (!rot_parse_copy(val, &cfg->capture_copy)) {
+            set_err(err_buf, err_cap, "invalid capture.copy (auto, image, path or none)", val);
+            return false;
+        }
+        return true;
+    }
+    if (!strcmp(key, "notify")) {
+        if (!parse_bool_val(val, &cfg->capture_notify)) {
+            set_err(err_buf, err_cap, "invalid capture.notify (true or false)", val);
+            return false;
+        }
+        return true;
+    }
     if (strcmp(key, "fps") == 0) {
         errno = 0;
         char *end = NULL;
@@ -212,7 +228,9 @@ static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, 
 }
 
 bool rot_parse_copy(const char *value, rot_copy_mode *out) {
-    if (strcmp(value, "image") == 0) {
+    if (!strcmp(value, "auto")) {
+        *out = ROT_COPY_AUTO;
+    } else if (strcmp(value, "image") == 0) {
         *out = ROT_COPY_IMAGE;
     } else if (strcmp(value, "path") == 0) {
         *out = ROT_COPY_PATH;
@@ -352,7 +370,7 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     }
     if (strcmp(section, "snip") == 0) {
         if (strcmp(key, "copy") == 0 && !rot_parse_copy(val, &cfg->snip_copy)) {
-            set_err(err_buf, err_cap, "invalid snip.copy (image, path or none)", val);
+            set_err(err_buf, err_cap, "invalid snip.copy (auto, image, path or none)", val);
             return false;
         }
         if (strcmp(key, "notify") == 0 && !parse_bool_val(val, &cfg->snip_notify)) {
@@ -455,6 +473,7 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
     char section[64] = "";
     char line[1024];
     bool first_line = true;
+    bool copy_set = false, notify_set = false;
     while (fgets(line, (int)sizeof line, fp) != NULL) {
         size_t raw_len = strlen(line);
         if (raw_len == sizeof line - 1U && line[raw_len - 1U] != '\n') {
@@ -499,6 +518,17 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
         if (!apply_kv(&cfg, section, key, val, err_buf, err_cap)) {
             fclose(fp);
             return ROT_ERR_INVALID_ARG;
+        }
+        if (!strcmp(section, "capture")) {
+            copy_set |= !strcmp(key, "copy");
+            notify_set |= !strcmp(key, "notify");
+        } else if (!strcmp(section, "snip")) {
+            if (!copy_set && !strcmp(key, "copy")) {
+                cfg.capture_copy = cfg.snip_copy;
+            }
+            if (!notify_set && !strcmp(key, "notify")) {
+                cfg.capture_notify = cfg.snip_notify;
+            }
         }
     }
     if (ferror(fp) != 0) {

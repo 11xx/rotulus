@@ -500,7 +500,11 @@ static void bind_output(rot_wl_capture *cap, struct wl_registry *reg, uint32_t n
 
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version) {
     rot_wl_capture *cap = data;
-    if (strcmp(iface, wl_shm_interface.name) == 0) {
+    if (!strcmp(iface, "zwlr_layer_shell_v1")) {
+        cap->has_layer_shell = true;
+    } else if (!strcmp(iface, "wp_presentation")) {
+        cap->has_presentation = true;
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         if (cap->shm != NULL) {
             wl_shm_destroy(cap->shm);
         }

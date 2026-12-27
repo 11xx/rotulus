@@ -2,6 +2,7 @@
 set -euo pipefail
 test "$XDG_RUNTIME_DIR" = /run/nested
 test "$PWD" = /tmp/out
+export XDG_CONFIG_HOME=/run/nested/config XDG_DATA_HOME=/run/nested/data
 export XDG_CACHE_HOME=$PWD/cache
 export ROTULUS_CONFIG=$PWD/snip.toml
 printf '[snip]\nnotify = false\n' >"$ROTULUS_CONFIG"

@@ -348,6 +348,19 @@ static void test_config(void) {
     fclose(fp);
     assert(strstr(buf, "# header\n[snip] # note\n  copy = \"path\"  # tail\nfuture = 8\n"));
     assert(strstr(buf, "[other]\nnext = 123\n"));
+    assert(cfg.capture_copy == ROT_COPY_PATH && !cfg.capture_notify);
+    assert(rot_config_set("config", "capture.copy", "auto", &updated));
+    assert(updated.capture_copy == ROT_COPY_AUTO && !updated.capture_notify);
+    assert(rot_config_set("config", "capture.notify", "true", &updated));
+    assert(updated.capture_copy == ROT_COPY_AUTO && updated.capture_notify);
+    assert(!rot_config_set("config", "capture.copy", "invalid", &updated));
+    assert(!rot_config_set("config", "capture.notify", "yes", &updated));
+    fp = fopen("target", "w");
+    assert(fp);
+    fputs("[capture]\ncopy='none'\nnotify=false\n[snip]\ncopy='image'\nnotify=true\n", fp);
+    assert(!fclose(fp));
+    assert(rot_config_load("config", &cfg, error, sizeof error) == ROT_OK);
+    assert(cfg.capture_copy == ROT_COPY_NONE && !cfg.capture_notify);
     assert(!unlink("config") && !unlink("target"));
 }
 
@@ -358,6 +371,7 @@ int main(void) {
     assert(cwd && !setenv("XDG_CACHE_HOME", cwd, 1));
     rot_config cfg = rot_config_default();
     assert(cfg.snip_copy == ROT_COPY_IMAGE && cfg.snip_notify && cfg.max_mb == 500 && cfg.max_age_hours == 24);
+    assert(cfg.capture_copy == ROT_COPY_AUTO && cfg.capture_notify);
     test_directory(cfg);
     test_crashes(cfg);
     test_parallel(cfg);

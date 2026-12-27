@@ -8,6 +8,7 @@ typedef enum rot_copy_mode {
     ROT_COPY_PATH,
     ROT_COPY_IMAGE,
     ROT_COPY_TEXT,
+    ROT_COPY_AUTO,
 } rot_copy_mode;
 
 typedef struct rot_config {
@@ -22,6 +23,8 @@ typedef struct rot_config {
     bool select_slurp;
     rot_copy_mode snip_copy;
     bool snip_notify;
+    rot_copy_mode capture_copy;
+    bool capture_notify;
     bool shelf_enabled;
     char shelf_corner[13];
     char text_languages[1024];

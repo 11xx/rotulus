@@ -33,7 +33,7 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
         } else if (mode == ROT_COPY_PATH) {
             execlp("wl-copy", "wl-copy", "--type", "text/plain", "--", path, (char *)NULL);
         } else {
-            execlp("notify-send", "notify-send", "--app-name=rotulus", "Snip captured", (char *)NULL);
+            execlp("notify-send", "notify-send", "--app-name=rotulus", "Picture captured", (char *)NULL);
         }
         _exit(errno == ENOENT ? 127 : 126);
     }

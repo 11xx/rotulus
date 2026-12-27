@@ -1,17 +1,20 @@
 # Capture Contract (`rotulus/capture-1`)
 
-This document specifies the CLI, configuration, signal, strip, library, and JSON contract exposed by `rotulus` for external consumers (including OCR and read-aloud pipelines).
+Run `rotulus` and draw a box to take a picture. The picture joins the pile as a temporary PNG. The command prints its path or, with `--json`, its item record. Click **Scroll** to capture more of the page.
+
+**During a global scroll, running `rotulus` finishes it without taking another picture.** This also applies with options such as `--save` or `--json`. Give `--geometry`, `--monitor`, `--screen` or `--boxes` to take a separate picture. A scroll started with `--no-session` is independent.
+
+For compatibility, `rotulus snip` accepts the same capture options and always takes a picture, even during a scroll.
 
 `rotulus --version` prints `rotulus YYYY.MM.DD` and exits without loading configuration. `rotulus --help` lists commands and options.
 
 ## Subcommands
 
-- `snip` selects a region, publishes a temporary PNG and prints its path. `--json` prints its item record.
+- `shot` takes a picture without offering Scroll. It never finishes a scroll. See [file output](#configuration-and-output-naming) for destinations and formats.
 - `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
 - `shelf` opens the corner pile of recent pictures.
 - `recent` lists, saves, copies, protects and removes temporary pictures.
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
-- `shot`: capture one region immediately.
 - `scroll`: toggle a background scroll capture, or run synchronously with `--duration SECONDS` or `--foreground` (mutually exclusive).
 - `finish`: end the active global scroll capture (`SIGUSR1`) and write its outputs.
 - `cancel`: discard the active global scroll capture (`SIGTERM`).
@@ -34,28 +37,31 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. Only `config set` can create a missing explicit file.
 
-- `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it.
+- `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it. `copy` defaults to `"auto"` and also accepts `"image"`, `"path"` or `"none"`. `notify` defaults to `true`. Each of these two settings takes precedence over the matching `[snip]` key regardless of section order.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
-- `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive `snip`, `shot` and `scroll` captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
-- `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
-- `[shelf]` sets `enabled` (default `true`) for automatic opening after a snip and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`).
+- `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell or Wayland presentation feedback is unavailable.
+- `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`).
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
-Use dotted names, for example `rotulus config set snip.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys produce a warning naming the setting and cannot be set through the CLI. An empty `output.directory` means no configured directory.
+Use dotted names, for example `rotulus config set capture.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys produce a warning naming the setting and cannot be set through the CLI. An empty `output.directory` means no configured directory.
 
-**Scrolls are temporary by default.** With neither `-o` nor a configured output directory, a scroll writes a recent PNG regardless of the permanent format setting. Its JSON remains `rotulus/capture-1`. Use `-o` or set `[output] directory` for a permanent scroll. With the directory unset, `shot`, `snip --save` and `recent save` use `~/Pictures/Screenshots` for permanent copies. A plain `snip` always uses the recent store.
+**Screenshots are temporary by default.** Both `rotulus` and `rotulus shot` keep a recent PNG even with `output.directory` set. Add `--save` for a permanent copy. With `shot --save --format jxl`, the permanent copy is JPEG XL and the recent picture stays PNG.
 
-When `-o` / `--output` is omitted, `shot` and permanent `scroll` claim a timestamped filename (`rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`, with `shot` or `scroll` as the kind and collision suffixes `-2`, `-3`, ... before the extension) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
+**File output for scripts.** On `shot`, any of `-o` (`--output`), `--strips-dir` or `--result-json` selects file output. An explicit `--format` without `--save` also selects file output so you can request an automatically named file in that format. These calls write the picture and any requested side files, skip the recent store, leave the clipboard alone and add nothing to the pile. They accept `--copy` and notification flags without acting on them. They reject `--save` and `--text`. The command prints the path or, with `--json`, a `rotulus/capture-1` record.
+
+**Scrolls are temporary by default.** With neither `-o` nor a configured output directory, a scroll writes a recent PNG regardless of the permanent format setting. Its JSON remains `rotulus/capture-1`. Use `-o` or set `output.directory` for a permanent scroll.
+
+Without `-o`, permanent files go to `output.directory` or, when unset, `~/Pictures/Screenshots`. Names follow `rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`. The file is claimed exclusively with `O_CREAT | O_EXCL`, adding `-2`, `-3` and so on before the extension to prevent collisions.
 
 When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL where the lossless encoder reaches a strong compression profile within its memory cap and PNG where it would fall back to minimal effort (very large pages, or wide pages with unseen areas). Standard output (`-`) always writes PNG.
 
-## Snipping and recent pictures
+## Screenshots and recent pictures
 
 ```sh
-rotulus snip [--geometry "X,Y WxH" | --monitor NAME | --screen | --boxes FILE|-]
-             [--copy image|path|none] [--save] [--notify|--no-notify] [--json]
+rotulus [shot] [--geometry "X,Y WxH" | --monitor NAME | --screen | --boxes FILE|-]
+               [--copy auto|image|path|none] [--save] [--notify|--no-notify] [--json]
 rotulus recent list|clear [--json]
 rotulus recent path|copy|protect|remove ID [--json]
 rotulus recent save ID [-o PATH] [--json]
@@ -64,13 +70,13 @@ rotulus scroll --replaces ID [--foreground | --duration SECONDS]
 
 The built-in selector dims each output outside the selection and shows its size in logical pixels. Drag with the left button to include both endpoint pixels. Hold Space during a drag to move the region. Escape or right-click cancels without publishing a picture. A region can cross outputs of equal scale.
 
-`snip --boxes` reads one logical rectangle per line in the form `X,Y WxH [label]` from a file or standard input (`-`). Click to select the first box containing the pointer, or drag for a custom region. With slurp, selection is restricted to the supplied boxes. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds.
+`--boxes` reads one logical rectangle per line in the form `X,Y WxH [label]` from a file or standard input (`-`). Click to select the first box containing the pointer, or drag for a custom region. With slurp, selection is restricted to the supplied boxes. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds.
 
 On release, the built-in selector gives up input and commits transparent buffers. Capture starts as soon as each output touched by the region confirms presentation. The surfaces stay mapped through the first frame so closing animations cannot appear in the picture. A discarded clear or a two-second presentation timeout fails the capture. Direct geometry, monitor and desktop captures also use the first frame.
 
-With slurp, an earlier selection frame may fade out after the selector exits. Interactive slurp snips keep the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage.
+With slurp, an earlier selection frame may fade out after the selector exits. Temporary screenshots taken with slurp keep the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage.
 
-By default `wl-copy` owns an `image/png` offer after rotulus exits. `--copy path` offers the temporary path as text. `--copy none` leaves the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. Notifications use `notify-send` when present. `--save` also writes a permanent copy using the configured directory and format.
+For temporary screenshots, `--copy` overrides `capture.copy`. The default `auto` leaves the clipboard alone with the pile enabled. It copies the image when `shelf.enabled = false`, when the compositor lacks layer shell or presentation feedback, or when the picture could only be saved outside the store. Use `image` to offer `image/png` through `wl-copy`, `path` to copy the path as text and `none` to leave the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. `--notify` and `--no-notify` override `capture.notify`. Notifications announce the capture through `notify-send` when present.
 
 Each picture occupies one directory under `$XDG_CACHE_HOME/rotulus/recent/` (fallback `~/.cache/rotulus/recent/`). The store is owned by the current user, mode 0700. Publication renames a complete directory into place under a lock independent of scroll sessions. A directory contains `rotulus-YYYYMMDD-HHMMSS[-n].png` and `item.json`. Extra files count toward the size limit. A `rotulus/item-1` record contains the following fields.
 
@@ -82,39 +88,40 @@ Each picture occupies one directory under `$XDG_CACHE_HOME/rotulus/recent/` (fal
 | `width`, `height` | Finished picture size in pixels |
 | `file`, `path`, `format` | Basename, absolute temporary path and `png` |
 | `bytes`, `digest` | PNG byte count and lowercase hexadecimal SHA-256 of the PNG |
-| Optional `saved_path`, `replaces` | Absolute permanent path and ID of a replaced snip |
+| Optional `saved_path`, `replaces` | Absolute permanent path and ID of a replaced screenshot |
+| Optional `scrollable` | `false` on a plain `shot`. Without this field, only items of kind `snip` offer Scroll. |
 
 `last` resolves to the newest live item. `list` prints ID, kind and path newest first. `path` prints the temporary path, `copy` offers the PNG and `save` prints the permanent path. Without `-o`, save uses the configured format and directory. An explicit filename selects its format by extension. Permanent copies must be outside the recent store. `remove` and `clear` discard one or all recent pictures and leave permanent copies alone. JSON mode returns the affected record, or an array for list and clear.
 
-If recent publication fails, a snip or temporary scroll saves a permanent PNG under `~/Pictures/Screenshots` and exits 4. Standard error and the JSON `error` field explain the fallback. A fallback snip has a null `id` and a `saved_path`. A failed strip or result JSON write also exits 4 and keeps the picture.
+If recent publication fails, a screenshot or temporary scroll saves a permanent PNG under `~/Pictures/Screenshots` and exits 4. Standard error and the JSON `error` field explain the fallback. A fallback screenshot has a null `id` and a `saved_path`. A failed strip or result JSON write also exits 4 and keeps the picture.
 
-The store discards items with unreadable records or missing pictures. Other numbered item schemas remain hidden and count toward the size limit. The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
+The store discards items with unreadable records or missing pictures. Other numbered item schemas remain hidden and count toward the size limit. The store checks retention at startup and admission. Expired items are inaccessible. The next store sweep removes unprotected expired files. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
 
-`scroll --replaces ID` uses the snip's region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the snip. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the snip in place. With a permanent destination, `--replaces` also publishes a recent PNG.
+`scroll --replaces ID` requires a picture that offers Scroll and uses its region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the original. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the original in place. With a permanent destination, `--replaces` also publishes a recent PNG.
 
 ## Capture shelf
 
-A published snip starts the shelf or wakes the existing one on the same Wayland display. Publication succeeds independently of the shelf. Run `rotulus shelf` to reopen it from recent pictures. The newest picture determines the output and sits on top. Hover to unfold the pile and use the wheel to reach older pictures. Drag the pile for all pictures or a card for one. Each card offers Copy picture, Save and Remove, using the corresponding `recent` actions. The pressed button shows Copied, Saved or a failure message for about 1.5 seconds. A successful removal dismisses the card. The close button keeps the pictures. The shelf exits on close or when the last picture expires or is removed. It takes no keyboard focus.
+With the pile enabled, a temporary screenshot starts the shelf or wakes the existing one on the same Wayland display. Publication succeeds independently of the shelf. Run `rotulus shelf` to reopen it from recent pictures. The newest picture determines the output and sits on top. Hover to unfold the pile and use the wheel to reach older pictures. Drag the pile for all pictures or a card for one. Each card offers Copy picture, Save and Remove, using the corresponding `recent` actions. The pressed button shows Copied, Saved or a failure message for about 1.5 seconds. A successful removal dismisses the card. The close button keeps the pictures. The shelf exits on close or when the last picture expires or is removed. It takes no keyboard focus.
 
 Copy text runs the same recognition and clipboard operation as `rotulus text ID --copy` in a separate process. If the chosen offer needs enabling, the shelf shows the download size and license. Click Enable text to start the download and copy the result. Before downloading, the shelf checks that the provider, variant, exact byte count and license still match the offer. Progress appears beneath the actions in the same unit as the total, for example `12 of 39 MB`. Setting `text.ask_download = false` hides the offer. Opening the pile never starts a download.
 
-For five seconds after each snip, a Scroll button sits just outside its edges. The next snip dismisses it. If the button would cross the output bounds or the picture, use Scroll on the card. Both actions invoke `scroll --geometry REGION --replaces ID` with the original region and ID. The button clears before streaming. The shelf refreshes when scrolling ends.
+For five seconds after a default capture, a Scroll button sits just outside the region. The next temporary screenshot dismisses it. A plain `shot` offers Scroll neither beside the region nor on its card. If the button would cross the output bounds or the picture, use Scroll on the card. Both actions invoke `scroll --geometry REGION --replaces ID` with the original region and ID. The button clears before streaming. The shelf refreshes when scrolling ends.
 
 Drags offer COPY and `text/uri-list` with PNG files in capture order, oldest first. One picture also offers `image/png`. Dragging reserves the files for five minutes. Dropping leaves them in the pile.
 
-Before selection the shelf hides on every output. Before a direct capture or after selection, `shot`, `snip` and `scroll` request a clear of the logical region over a same-user socket under `$XDG_RUNTIME_DIR`. The shelf clears intersecting views, including their shadows, with transparent buffers and empty input regions. It acknowledges after presentation on the affected output. The capture proceeds after at most 150 ms even if the shelf is unavailable, so an unresponsive shelf may remain visible. Closing the connection restores the views after the frame or when the scroll ends, including cancellation and process death. For other capture tools, use `rotulus shelf --hide` before capture and `rotulus shelf --show` afterwards. Both require a running shelf.
+Before selection the shelf hides on every output. Before a direct capture or after selection, all capture commands request a clear of the logical region over a same-user socket under `$XDG_RUNTIME_DIR`. The shelf clears intersecting views, including their shadows, with transparent buffers and empty input regions. It acknowledges after presentation on the affected output. The capture proceeds after at most 150 ms even if the shelf is unavailable, so an unresponsive shelf may remain visible. Closing the connection restores the views after the frame or when the scroll ends, including cancellation and process death. For other capture tools, use `rotulus shelf --hide` before capture and `rotulus shelf --show` afterwards. Both require a running shelf.
 
 ## Recognizing text
 
 ```sh
 rotulus text [ID|FILE] [--lang LIST] [--provider ID/VARIANT] [--copy] [--json]
-rotulus snip --text [--lang LIST] [--provider ID/VARIANT] [--copy] [--json]
+rotulus --text [--lang LIST] [--provider ID/VARIANT] [--copy] [--json]
 rotulus text --providers [--provider ID/VARIANT] [--json]
 rotulus text --enable [ID/VARIANT] [--lang LIST]
 rotulus text --enable --provider ID/VARIANT
 ```
 
-The default input is `last`. A 19-digit argument selects a recent ID. Use a path such as `./last` to disambiguate a filename. Only PNG input is accepted. `snip --text` accepts the usual region, save and notification options. It retains the picture and replaces the usual path or item output with recognition output. In this mode `snip.copy` has no effect. A bare `--copy` copies the recognized UTF-8 text using `wl-copy` and still prints output.
+The default input is `last`. A 19-digit argument selects a recent ID. Use a path such as `./last` to disambiguate a filename. Only PNG input is accepted. `rotulus --text` accepts the usual region, save and notification options. It retains the picture and replaces the usual path or item output with recognition output. In this mode `capture.copy` has no effect. A bare `--copy` copies the recognized UTF-8 text using `wl-copy` and still prints output.
 
 Plain output is the provider's text followed by a newline. `--json` prints the complete [text-recognition/1 result](../providers/CONTRACT.md), including any additional provider metadata. Warnings go to standard error, including on a cache hit. Each recent item stores a separate JSON file for each provider, variant, PNG SHA-256 and ordered list of requested languages. Reuse requires a valid result matching the request and image dimensions. Reading a standalone file creates no sidecar.
 
@@ -145,6 +152,7 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 - `session.pid`: atomically written `<pid>\n` kept in sync for compatibility. If only `session.pid` exists with a live PID, `status`, `finish`, `cancel`, and toggle `scroll` treat it as an active `"capturing"` session with `geometry: null`.
 - Phases transition from `"selecting"` (during interactive selection, `geometry: null`) or `"starting"` (when `--geometry` is provided) to `"capturing"` (once the initial frame is captured) and `"assembling"` (once the capture loop exits without cancellation).
 - Stale records naming dead, zombie, or reused PIDs are removed automatically. On exit, a process only unlinks `session.json` and `session.pid` entries that still record its own PID and start time.
+- Without a specified region, the default command sends the same `SIGUSR1` as `finish` to any live session. During selection this cancels the unfinished selection. During assembly it lets the write finish. Neither opens another selector. A stale record is cleared and selection proceeds. An error checking or signaling the session exits 2.
 - Detached `rotulus scroll` finishes any live global session with `SIGUSR1` and exits `0`; when idle, it forks, redirects the detached child's `stdin`, `stdout`, and `stderr` to `/dev/null`, and waits for the child to claim the session before exiting `0`.
 
 ## Foreground Signal Protocol (`scroll --foreground`)
@@ -181,7 +189,7 @@ Transient unplaced frames that later rejoin earlier content continuously are cou
 
 ## Result Record (`--json` / `--result-json FILE`)
 
-Use `--json` with `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so use `--result-json FILE` for those.
+Use `--json` with file-output `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so use `--result-json FILE` for those.
 
 The emitted `rotulus/capture-1` JSON object carries:
 

@@ -32,13 +32,12 @@ static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out)
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+    rot_cli_opts opts = {0};
+    int parse_rc = rot_cli_parse_args(argc, argv, &opts);
+    if (opts.version) {
         puts("rotulus " ROTULUS_VERSION);
         return 0;
     }
-
-    rot_cli_opts opts = {0};
-    int parse_rc = rot_cli_parse_args(argc, argv, &opts);
     if (opts.help) {
         rot_cli_print_usage();
         return parse_rc;
@@ -81,6 +80,15 @@ int main(int argc, char **argv) {
     if (!strcmp(opts.cmd, "shelf")) {
         return rot_cmd_shelf(&opts, &cfg);
     }
+    if (opts.recent_capture) {
+        if (opts.format_str) {
+            rot_cli_parse_format(opts.format_str, &cfg.format);
+        }
+        return rot_cmd_snip(&opts, &cfg);
+    }
+    if (!strcmp(opts.cmd, "shot")) {
+        return rot_cmd_shot(&opts, &cfg);
+    }
     rot_store_sweep(&cfg);
     if (text) {
         return rot_cmd_text(&opts, &cfg, NULL);
@@ -93,14 +101,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "rotulus: expected config get KEY or config set KEY VALUE with a known key\n");
         return 2;
     }
-    if (!strcmp(opts.cmd, "snip")) {
-        return rot_cmd_snip(&opts, &cfg);
-    }
     if (strcmp(opts.cmd, "doctor") == 0) {
         return rot_cmd_doctor(&opts, &cfg);
-    }
-    if (strcmp(opts.cmd, "shot") == 0) {
-        return rot_cmd_shot(&opts, &cfg);
     }
     if (strcmp(opts.cmd, "finish") == 0) {
         return rot_cmd_signal(SIGUSR1);
@@ -117,7 +119,7 @@ int main(int argc, char **argv) {
     if (strcmp(opts.cmd, "scroll") == 0) {
         rot_origin target = {0};
         if (opts.replaces && !rot_prepare_replace(&opts, &cfg, &target)) {
-            fprintf(stderr, "rotulus: --replaces needs a recent snip with the same geometry\n");
+            fprintf(stderr, "rotulus: --replaces needs a picture that offers Scroll with the same geometry\n");
             return 2;
         }
         if (opts.foreground || opts.has_duration) {

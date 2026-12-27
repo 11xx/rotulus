@@ -324,7 +324,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             fprintf(stderr, "rotulus: invalid geometry %s\n", opts->geometry);
             goto done;
         }
-    } else {
+    } else if (!opts->monitor && !opts->screen) {
         shelf = rot_shelf_select();
         int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
         if (selection != 0) {
@@ -337,6 +337,18 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     if (rot_wl_open(&wl) != ROT_OK) {
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
         goto done;
+    }
+    if (opts->monitor || opts->screen) {
+        if (!rot_output_bounds(wl, opts->monitor, &rect)) {
+            fprintf(stderr, "rotulus: output not found or logical dimensions unavailable\n");
+            rot_wl_close(wl);
+            goto done;
+        }
+        int n = snprintf(geom_buf, sizeof geom_buf, "%d,%d %ux%u", rect.x, rect.y, rect.width, rect.height);
+        if (n <= 0 || (size_t)n >= sizeof geom_buf) {
+            rot_wl_close(wl);
+            goto done;
+        }
     }
     shelf = rot_shelf_frame(shelf, rect, false);
     rot_screen_stream_config scfg = {.region = rect, .max_fps = 0.0};

@@ -1,6 +1,8 @@
 #ifndef ROTULUS_STORE_H
 #define ROTULUS_STORE_H
 
+#include <string.h>
+
 #include <jansson.h>
 #include "config.h"
 #include "rotulus/writer.h"
@@ -27,8 +29,14 @@ typedef struct rot_origin {
     char geometry[128];
     char outputs[2048];
     double scale;
+    bool plain_shot;
     char replaces[ROT_ID_LEN + 1];
 } rot_origin;
+
+static inline bool rot_item_can_scroll(const rot_item *item) {
+    const char *kind = json_string_value(json_object_get(item->record, "kind"));
+    return kind && !strcmp(kind, "snip") && !json_is_false(json_object_get(item->record, "scrollable"));
+}
 
 bool rot_digest_file(const char *file, char digest[65], int64_t *bytes);
 

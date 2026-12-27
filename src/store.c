@@ -384,7 +384,7 @@ static bool record_picture(rot_item *item, const rot_origin *origin, const rot_r
                              (json_int_t)now, "geometry", origin->geometry, "outputs", origin->outputs, "scale",
                              origin->scale, "width", (json_int_t)src->width, "height", (json_int_t)src->height,
                              "format", "png", "bytes", (json_int_t)bytes, "digest", digest);
-    return item->record != NULL;
+    return item->record && (!origin->plain_shot || !json_object_set_new(item->record, "scrollable", json_false()));
 }
 
 /* Reserve capture order before encoding. Wall time may repeat or go backwards. */

@@ -399,7 +399,7 @@ int rot_select_region(const rot_cli_opts *opts, const rot_config *cfg, char *geo
     }
     if (cfg->select_slurp || !connect_layer(s)) {
         rot_selector_close(s);
-        rot_slurp_status st = rot_cli_resolve_slurp(!strcmp(opts->cmd, "snip"), opts->boxes, geometry, cap, out);
+        rot_slurp_status st = rot_cli_resolve_slurp(opts->recent_capture, opts->boxes, geometry, cap, out);
         if (st != ROT_SLURP_OK) {
             return rot_report_slurp_failure(st);
         }

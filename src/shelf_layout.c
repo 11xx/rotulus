@@ -104,8 +104,7 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         int cw = w >= h * 1.6 ? 160 : w < h * 0.84 ? 84 : (int)(w * 100 / h);
         l->cards[i] = place(112 - cw / 2, 172 + (int)i * 114, cw, 100, width, height, left, top);
     }
-    const char *kind = json_string_value(json_object_get(m->items[l->selected].record, "kind"));
-    actions(l, left, kind && !strcmp(kind, "snip"), m);
+    actions(l, left, rot_item_can_scroll(&m->items[l->selected]), m);
 }
 
 static bool inside(rot_shelf_box b, int x, int y) {

@@ -35,6 +35,7 @@ enum {
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
+#define CMD_PICTURE (CMD_SNIP | CMD_SHOT)
 #define CMD_ALL                                                                                                        \
     (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
      CMD_CONFIG | CMD_TEXT | CMD_SHELF)
@@ -88,10 +89,10 @@ typedef struct opt_spec {
 static const opt_spec OPT_TABLE[] = {
     {.name = "--hide", .id = OPT_HIDE, .cmds = CMD_SHELF},
     {.name = "--show", .id = OPT_SHOW, .cmds = CMD_SHELF},
-    {.name = "--monitor", .id = OPT_MONITOR, .takes_value = true, .cmds = CMD_SNIP},
-    {.name = "--screen", .id = OPT_SCREEN, .cmds = CMD_SNIP},
-    {.name = "--boxes", .id = OPT_BOXES, .takes_value = true, .cmds = CMD_SNIP},
-    {.name = "--save", .id = OPT_SAVE, .cmds = CMD_SNIP},
+    {.name = "--monitor", .id = OPT_MONITOR, .takes_value = true, .cmds = CMD_PICTURE},
+    {.name = "--screen", .id = OPT_SCREEN, .cmds = CMD_PICTURE},
+    {.name = "--boxes", .id = OPT_BOXES, .takes_value = true, .cmds = CMD_PICTURE},
+    {.name = "--save", .id = OPT_SAVE, .cmds = CMD_PICTURE},
     {.name = "--replaces", .id = OPT_REPLACES, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--config", .id = OPT_CONFIG, .takes_value = true, .cmds = CMD_ALL},
     {.name = "--geometry", .id = OPT_GEOMETRY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP},
@@ -108,9 +109,9 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--overlay-colour", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-width", .id = OPT_OVERLAY_WIDTH, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--copy", .id = OPT_COPY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_TEXT},
-    {.name = "--text", .id = OPT_TEXT, .cmds = CMD_SNIP},
-    {.name = "--lang", .id = OPT_LANG, .takes_value = true, .cmds = CMD_SNIP | CMD_TEXT},
-    {.name = "--provider", .id = OPT_PROVIDER, .takes_value = true, .cmds = CMD_SNIP | CMD_TEXT},
+    {.name = "--text", .id = OPT_TEXT, .cmds = CMD_PICTURE},
+    {.name = "--lang", .id = OPT_LANG, .takes_value = true, .cmds = CMD_PICTURE | CMD_TEXT},
+    {.name = "--provider", .id = OPT_PROVIDER, .takes_value = true, .cmds = CMD_PICTURE | CMD_TEXT},
     {.name = "--providers", .id = OPT_PROVIDERS, .cmds = CMD_TEXT},
     {.name = "--enable", .id = OPT_ENABLE, .cmds = CMD_TEXT},
     {.name = "--storage", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
@@ -132,11 +133,11 @@ static const opt_spec OPT_TABLE[] = {
 };
 
 void rot_cli_print_usage(void) {
-    puts("usage: rotulus COMMAND [options]\n"
+    puts("usage: rotulus [COMMAND] [options]\n"
          "\n"
-         "  rotulus snip                 copy a region with wl-copy and keep a temporary PNG\n"
+         "  rotulus                      take a picture, or finish a running scroll\n"
          "  rotulus scroll               start a scroll capture or finish the active one\n"
-         "  rotulus shot                 save a region directly to a file\n"
+         "  rotulus shot                 take a picture without offering Scroll or finishing a scroll\n"
          "  rotulus text [ID|FILE]       read text from a recent picture or PNG (default last)\n"
          "  rotulus shelf                reopen the corner pile of recent pictures\n"
          "  rotulus recent list          list temporary pictures, newest first\n"
@@ -150,19 +151,20 @@ void rot_cli_print_usage(void) {
          "  rotulus -h | --help          show this help\n"
          "  --config PATH                configuration file path\n"
          "\n"
-         "snip, scroll and shot:\n"
+         "selecting a region:\n"
          "  Drag to select. Hold Space to move the box. Escape or right-click cancels.\n"
          "  The built-in selector (select.tool=own) falls back to slurp if unavailable.\n"
          "  --geometry \"X,Y WxH\"         use a region in logical pixels instead of drawing one\n"
          "\n"
-         "snip:\n"
-         "  rotulus snip [--geometry REGION | --monitor NAME | --screen | --boxes FILE|-] [--json]\n"
+         "rotulus and rotulus shot:\n"
+         "  To take a picture even during a scroll, use --geometry, --monitor NAME, --screen or --boxes FILE|-.\n"
          "    --boxes reads X,Y WxH [label] lines. Click to pick a box.\n"
-         "    --copy image|path|none (default image), --no-notify, --save for a permanent copy\n"
+         "    --copy auto|image|path|none   auto leaves the clipboard alone with the pile on, copies otherwise\n"
+         "    --save keeps a permanent copy too. --json prints the temporary item. --no-notify silences alerts.\n"
          "\n"
          "scroll only:\n"
          "  --marks / --no-marks         include or omit break bars between parts (default on)\n"
-         "  --replaces ID                reuse a snip's region, replacing it only on an exact match\n"
+         "  --replaces ID                reuse a region and replace the picture on an exact match\n"
          "  --foreground                 run synchronously (SIGUSR1 to finish, SIGTERM to cancel)\n"
          "  --duration SEC               capture for a fixed duration\n"
          "  --ready-file FILE            create FILE on first frame (--foreground or --duration)\n"
@@ -176,14 +178,16 @@ void rot_cli_print_usage(void) {
          "  --format auto|png|jxl        file format (default auto)\n"
          "\n"
          "scroll and shot:\n"
-         "  --json                       print capture JSON to stdout (shot or synchronous scroll)\n"
+         "  With shot, use -o, --strips-dir, --result-json or --format alone to skip the pile and clipboard.\n"
+         "  With shot --save, --format sets the format of the permanent copy.\n"
+         "  --json                       print capture JSON for file output or synchronous scroll\n"
          "  --strips-dir DIR             write PNG pages, overlapping where needed\n"
          "  --strip-max-height PX        maximum page height (>= 64, default 2400)\n"
          "  --result-json FILE           write rotulus/capture-1 JSON atomically\n"
          "\n"
          "text recognition:\n"
          "  rotulus text [ID|FILE] [--copy] [--json] [--lang ja,zh,ko] [--provider ID/VARIANT]\n"
-         "    snip --text accepts the same recognition options. Recognition is local by default.\n"
+         "    rotulus --text accepts the same recognition options. Recognition is local by default.\n"
          "    --copy copies text. --json prints the provider result.\n"
          "  rotulus text --providers [--json]   list providers, readiness and refused manifests\n"
          "  rotulus text --enable [ID/VARIANT]  enable a provider, downloading models if offered\n"
@@ -193,14 +197,14 @@ void rot_cli_print_usage(void) {
          "    Drag the pile for all PNGs. Hover to drag one, copy text or a picture, save or remove.\n"
          "    Closing the pile keeps the pictures. For text downloads, the pile shows the size\n"
          "    and licence before you click Enable text, then shows progress.\n"
-         "    Scroll starts a fresh capture of the same region. The button appears beside the snip\n"
+         "    Scroll starts a fresh capture of the same region. The button appears beside the region\n"
          "    for up to five seconds if there is room.\n"
          "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
          "  rotulus recent list|clear [--json]\n"
          "  rotulus recent path|save|copy|remove|protect ID [--json]\n"
          "    Use last for the newest picture. Save to a file with recent save ID -o PATH.\n"
          "    recent protect ID keeps a dropped file available for five minutes.\n"
-         "  Snips and scrolls are temporary PNGs by default. Use -o or output.directory\n"
+         "  Pictures are temporary PNGs by default. Use -o or output.directory\n"
          "  for permanent scrolls.\n"
          "  The recent store defaults to 24 hours and 500 MB (recent.max_age_hours, recent.max_mb).");
 }
@@ -511,7 +515,7 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
 }
 
 static bool valid_text_options(const rot_cli_opts *opts, uint32_t cmd_bit) {
-    if ((cmd_bit == CMD_SNIP && !opts->text && (opts->provider || opts->languages || opts->copy_text)) ||
+    if ((cmd_bit != CMD_TEXT && !opts->text && (opts->provider || opts->languages || opts->copy_text)) ||
         (opts->text && opts->copy) ||
         (opts->providers && (opts->enable || opts->copy_text || opts->languages || opts->positional)) ||
         (opts->enable && (opts->copy_text || opts->print_json || (opts->positional && opts->provider)))) {
@@ -531,37 +535,46 @@ static bool valid_text_options(const rot_cli_opts *opts, uint32_t cmd_bit) {
     return true;
 }
 
+static bool resolve_picture(rot_cli_opts *opts, uint32_t cmd_bit, bool implicit) {
+    int regions = (opts->geometry != NULL) + (opts->monitor != NULL) + (opts->boxes != NULL) + opts->screen;
+    if (regions > 1) {
+        fprintf(stderr, "rotulus: choose only one region\n");
+        return false;
+    }
+    opts->finish_if_active = implicit && regions == 0;
+    bool files = opts->output || opts->strips_dir || opts->result_json || (opts->format_str && !opts->save);
+    opts->recent_capture = cmd_bit == CMD_SNIP || !files;
+    if (!opts->recent_capture && (opts->save || opts->text)) {
+        fprintf(stderr, "rotulus: --save and --text require a temporary picture\n");
+        return false;
+    }
+    return true;
+}
+
 int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
     if (out == NULL) {
         return 2;
     }
     rot_cli_opts opts = {.strip_max_height = 2400U};
-    if (argc < 2) {
-        opts.help = true;
-        *out = opts;
-        return 2;
-    }
-    if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        opts.help = true;
-        *out = opts;
-        return 0;
-    }
-    opts.cmd = argv[1];
+    bool implicit = argc < 2 || argv[1][0] == '-';
+    opts.cmd = implicit ? "snip" : argv[1];
     uint32_t cmd_bit = command_bit(opts.cmd);
     if (cmd_bit == 0U) {
         fprintf(stderr, "rotulus: unknown subcommand %s\n", opts.cmd);
         return 2;
     }
 
+    bool picture = (cmd_bit & CMD_PICTURE) != 0;
     bool end_of_opts = false;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = implicit ? 1 : 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!end_of_opts && strcmp(a, "--") == 0) {
             end_of_opts = true;
             continue;
         }
-        if (!end_of_opts && (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0)) {
-            opts.help = true;
+        if (!end_of_opts && (!strcmp(a, "-h") || !strcmp(a, "--help") || !strcmp(a, "--version"))) {
+            opts.version = !strcmp(a, "--version");
+            opts.help = !opts.version;
             *out = opts;
             return 0;
         }
@@ -572,12 +585,12 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
                 return 2;
             }
             if ((spec->cmds & cmd_bit) == 0U) {
-                fprintf(stderr, "rotulus: %s is not valid for %s\n", a, opts.cmd);
+                fprintf(stderr, "rotulus: %s is not valid for %s\n", a, implicit ? "rotulus" : opts.cmd);
                 return 2;
             }
             const char *val = NULL;
-            bool bare_copy = spec->id == OPT_COPY &&
-                             (cmd_bit == CMD_TEXT || (cmd_bit == CMD_SNIP && (i + 1 == argc || argv[i + 1][0] == '-')));
+            bool bare_copy =
+                spec->id == OPT_COPY && (cmd_bit == CMD_TEXT || (picture && (i + 1 == argc || argv[i + 1][0] == '-')));
             if (bare_copy) {
                 opts.copy_text = true;
                 continue;
@@ -610,12 +623,11 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
         return 2;
     }
 
-    if ((cmd_bit == CMD_SNIP || cmd_bit == CMD_TEXT) && !valid_text_options(&opts, cmd_bit)) {
-        fprintf(stderr, "rotulus: invalid text options (see --help)\n");
+    if (picture && !resolve_picture(&opts, cmd_bit, implicit)) {
         return 2;
     }
-    if ((opts.geometry != NULL) + (opts.monitor != NULL) + (opts.boxes != NULL) + opts.screen > 1) {
-        fprintf(stderr, "rotulus: choose only one snip region\n");
+    if ((picture || cmd_bit == CMD_TEXT) && !valid_text_options(&opts, cmd_bit)) {
+        fprintf(stderr, "rotulus: invalid text options (see --help)\n");
         return 2;
     }
     if (opts.hide && opts.show) {

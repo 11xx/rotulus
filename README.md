@@ -2,11 +2,13 @@
 
 Wayland screenshots that grow as you scroll.
 
+Run `rotulus` and draw a box. You get a picture as soon as you let go. Need more of the page? Click **Scroll**, scroll through the page, then run **`rotulus` again to finish**.
+
 <p align="center"><img src="docs/images/hero.webp" width="900" alt="On the left, an article about medieval scrolls moves through an amber frame. On the right, the capture grows to show the whole article."></p>
 
 In the article below, the Share link stays at the foot of the window as you read. Stack two screenshots and it cuts right through the drawing of a *rotulus*, a medieval scroll.
 
-Run `rotulus scroll` and draw a box around the article. As you scroll, rotulus uses the overlap between views to fit them together. The drawing stays whole and the Share link appears once, at the foot of the page.
+As you scroll, rotulus uses the overlap between views to fit them together. The drawing stays whole and the Share link appears once, at the foot of the page.
 
 <table><tr>
 <td width="50%"><img src="docs/images/stacked.webp" alt="Two screenshots of the same article stacked one under the other on a dark wallpaper, with the fixed Share footer and Reading Room header repeating in the middle and cutting through the scroll drawing"></td>
@@ -48,23 +50,26 @@ done
 ## Take a screenshot
 
 ```sh
-rotulus snip                 # copy the selected region to the clipboard
-rotulus shot -o detail.png   # save the selected region
-rotulus scroll               # select a region, then scroll
-rotulus scroll               # run again to finish
+rotulus                      # draw a box, or finish a running scroll
+rotulus --screen --save      # capture the desktop and keep a permanent copy
+rotulus shot                 # take a picture without offering Scroll
+rotulus shot -o detail.png   # write just this file
+rotulus scroll               # go straight to scrolling, run again to finish
 ```
 
-A snip opens a pile of recent pictures in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
+Your picture joins a pile in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
 
-<p align="center"><img src="docs/images/pile.webp" width="900" alt="Three snips above the pile, with Scroll, Copy picture, Save and Remove beside the selected card and another Scroll button below the horizontal scroll in the article"></p>
+<p align="center"><img src="docs/images/pile.webp" width="900" alt="Three pictures above the pile, with Scroll, Copy picture, Save and Remove beside the selected card and another Scroll button below the horizontal scroll in the article"></p>
 
-If a paragraph runs past the bottom of the box you drew, click **Scroll** on the snip’s card. The button also appears briefly beside the box when there’s room. Capture starts from what’s on screen now.
+Click **Scroll** on the card or beside the box, where the button appears for five seconds if there’s room. Scrolling starts with a fresh view of the same region. If the view still matches, the finished picture replaces the first one.
 
-On Hyprland, one binding starts and finishes a scroll capture. Use `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. Run `rotulus cancel` to discard the capture.
+On Hyprland, bind one key with `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus"))`. During a scroll the key finishes it. Run `rotulus cancel` to discard it. To take a separate picture while scrolling, use `rotulus shot` or give a region, for example `rotulus --screen`.
 
-By default, snips and scrolls stay in a temporary store for up to 24 hours. Above 500 MB, the oldest pictures go first. Use `rotulus recent list` to see them and `rotulus recent save last` to keep the newest in `~/Pictures/Screenshots`.
+**The pile leaves your clipboard alone by default.** Click **Copy picture** on a card or run `rotulus --copy image` to copy once. Use `rotulus config set capture.copy image` to copy every time. With `rotulus config set shelf.enabled false`, the default `auto` setting copies the image instead of opening the pile.
 
-For a permanent copy, use `rotulus snip --save` or `rotulus shot`. To save a scroll as a lossless PNG or JPEG XL file, pass `-o page.png` or `-o page.jxl` when you start, or set `output.directory`.
+By default, pictures stay in the pile for up to 24 hours. Above 500 MB, the oldest go first. Closing the pile keeps the pictures. Run `rotulus shelf` to reopen it or `rotulus recent save last` to keep the newest picture in `~/Pictures/Screenshots`.
+
+Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside the temporary PNG. For file output alone, use `rotulus shot -o detail.png` or `rotulus shot --format jxl` for an automatically named file. To save a scroll as a lossless PNG or JPEG XL file, pass `-o page.png` or `-o page.jxl` when you start, or set `output.directory`.
 
 `rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. If PP-OCR needs a model, run `rotulus text --enable` to download it. You can also click **Enable text** in the pile after checking the size and licence.
 

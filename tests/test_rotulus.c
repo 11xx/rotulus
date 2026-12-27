@@ -318,6 +318,25 @@ static void test_overlay_parsing_and_geometry(void) {
     assert(!rot_overlay_compute_rects((rot_rect){.x = INT32_MIN, .y = 0, .width = 10U, .height = 10U}, 4U, rects));
 }
 
+static void test_capture_args(void) {
+    char name[] = "rotulus", save[] = "--save", screen[] = "--screen", legacy[] = "snip", shot[] = "shot";
+    char copy[] = "--copy", mode[] = "auto", typo[] = "shor", format[] = "--format", png[] = "png";
+    char *bare[] = {name, NULL};
+    char *options[] = {name, screen, save, copy, mode, NULL};
+    char *alias[] = {name, legacy, NULL};
+    char *plain[] = {name, shot, NULL};
+    char *file[] = {name, shot, format, png, NULL};
+    char *unknown[] = {name, typo, NULL};
+    rot_cli_opts opts = {0};
+    assert(rot_cli_parse_args(1, bare, &opts) == 0 && opts.recent_capture && opts.finish_if_active && !opts.help);
+    assert(rot_cli_parse_args(5, options, &opts) == 0 && opts.recent_capture && opts.save && opts.screen);
+    assert(!opts.finish_if_active && !strcmp(opts.copy, "auto"));
+    assert(rot_cli_parse_args(2, alias, &opts) == 0 && opts.recent_capture && !opts.finish_if_active);
+    assert(rot_cli_parse_args(2, plain, &opts) == 0 && opts.recent_capture && !opts.finish_if_active);
+    assert(rot_cli_parse_args(4, file, &opts) == 0 && !opts.recent_capture && !opts.finish_if_active);
+    assert(rot_cli_parse_args(2, unknown, &opts) == 2);
+}
+
 static void test_format_selection_and_cli_args(void) {
     rot_row_source small_alpha = {.width = 400U, .height = 400U, .has_unseen = true};
     rot_row_source wide_alpha = {.width = 1200U, .height = 1000U, .has_unseen = true};
@@ -828,13 +847,21 @@ static void test_doctor_and_help_cli(void) {
     char tmp_dir[] = "/tmp/rotulus-doc-XXXXXX";
     assert(mkdtemp(tmp_dir) != NULL);
 
-    char out_buf[2048];
+    char out_buf[8192];
     char err_buf[2048];
     const char *bad_strip_h[] = {"rotulus", "shot", "--strip-max-height", "63", NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, bad_strip_h, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
     const char *help_argv[] = {"rotulus", "--help", NULL};
     assert(run_rotulus_cli(tmp_dir, NULL, help_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
     assert(strstr(out_buf, "unmark IMAGE -o OUT") != NULL && strstr(out_buf, "--no-marks") != NULL);
+
+    assert(strstr(out_buf, "finish a running scroll") && !strstr(out_buf, "snip"));
+    const char *short_help[] = {"rotulus", "--config", "missing-config", "-h", NULL};
+    const char *version[] = {"rotulus", "--config", "missing-config", "--version", NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, short_help, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(strstr(out_buf, "usage: rotulus"));
+    assert(run_rotulus_cli(tmp_dir, NULL, version, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+    assert(!strncmp(out_buf, "rotulus ", 8));
 
     char cache_ok_dir[512];
     char cache_bad_dir[512];
@@ -1085,6 +1112,23 @@ static void test_session_cli_commands(void) {
     assert(run_rotulus_cli(xdg_tmpl, NULL, toggle_argv, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
     assert(reap_fake_session_child(&fg1) == SIGUSR1);
 
+    const char *bare[] = {"rotulus", NULL};
+    const char *typo[] = {"rotulus", "shor", NULL};
+    const char *legacy[] = {"rotulus", "snip", NULL};
+    const char *shot[] = {"rotulus", "shot", NULL};
+    const char *phases[] = {"selecting", "starting", "capturing", "assembling"};
+    for (size_t i = 0; i < sizeof phases / sizeof *phases; i++) {
+        fake_session_child child = spawn_fake_session_child(rot_dir, true, phases[i], NULL);
+        assert(run_rotulus_cli(xdg_tmpl, xdg_tmpl, typo, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+        assert(strstr(err_buf, "unknown subcommand"));
+        assert(run_rotulus_cli(xdg_tmpl, xdg_tmpl, legacy, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+        assert(strstr(err_buf, "slurp not found"));
+        assert(run_rotulus_cli(xdg_tmpl, xdg_tmpl, shot, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 2);
+        assert(strstr(err_buf, "slurp not found"));
+        assert(run_rotulus_cli(xdg_tmpl, xdg_tmpl, bare, out_buf, sizeof out_buf, err_buf, sizeof err_buf) == 0);
+        assert(!*out_buf && !*err_buf && reap_fake_session_child(&child) == SIGUSR1);
+    }
+
     /* Detached scroll claims session before parent exits and cancels cleanly. */
     char bin_dir[512];
     char slurp_path[640];
@@ -1127,6 +1171,7 @@ static void test_session_cli_commands(void) {
 int main(void) {
     test_config_defaults_and_keys();
     test_overlay_parsing_and_geometry();
+    test_capture_args();
     test_format_selection_and_cli_args();
     test_exclusive_default_filename_race();
     test_commit_strips_before_picture_and_json();

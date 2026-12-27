@@ -158,12 +158,12 @@ close_reader
 
 # The title, the hanging roll and the horizontal roll in the comparison below it.
 open_reader plain 1700 112
-snip() {
+capture_region() {
     scroll_to "$1"
-    ./rotulus snip --copy none --no-notify --geometry "$2" >/dev/null
+    ./rotulus --copy none --no-notify --geometry "$2" >/dev/null
 }
-snip 0   "1728,160 520x340"
-snip 270 "1852,234 272x268"
-snip 564 "1764,409 284x180"
+capture_region 0   "1728,160 520x340"
+capture_region 270 "1852,234 272x268"
+capture_region 564 "1764,409 284x180"
 python3 tests/pile.py
 close_reader
