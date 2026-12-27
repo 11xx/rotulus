@@ -29,6 +29,9 @@ PKG_JXL_LIBS := $(shell pkg-config --libs libjxl libjxl_threads)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
+# The siblings are linked statically, so a newer archive needs a new link.
+USH_ARCHIVES := $(foreach dir,$(sort $(PREFIX) $(DEPS_PREFIX)),$(wildcard $(dir)/lib/libush_*.a $(dir)/lib/libumber*.a $(dir)/lib/libgishur*.a))
+
 WL_PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 ifeq ($(WL_PROTO_DIR),)
 WL_PROTO_DIR := /usr/share/wayland-protocols
@@ -277,7 +280,7 @@ build/proto/presentation-time.o: build/proto/presentation-time-client-protocol.h
 $(SELECT_PROTO): %.o: %.c
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
-build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
+build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a $(USH_ARCHIVES)
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
 
@@ -453,7 +456,7 @@ build/shelf:
 build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c | build/shelf
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c Makefile | build/shelf
+build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c $(USH_ARCHIVES) Makefile | build/shelf
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) tests/e2e/shelf_probe.c $(SELECT_PROTO) build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread \
 		-Wl,--wrap=rot_page_add,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_frame
