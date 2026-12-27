@@ -56,6 +56,8 @@ rotulus scroll               # run again to finish
 
 A snip opens a pile of recent pictures in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
 
+<p align="center"><img src="docs/images/pile.webp" width="900" alt="Three snips above the pile, with Scroll, Copy picture, Save and Remove beside the selected card and another Scroll button below the horizontal scroll in the article"></p>
+
 If a paragraph runs past the bottom of the box you drew, click **Scroll** on the snip’s card. The button also appears briefly beside the box when there’s room. Capture starts from what’s on screen now.
 
 On Hyprland, one binding starts and finishes a scroll capture. Use `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. Run `rotulus cancel` to discard the capture.

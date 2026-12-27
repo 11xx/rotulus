@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates the README pictures in docs/images (or OUT_DIR) from a real capture inside headless nested Hyprland.
-# Requires pangocairo, grim, swaybg, ImageMagick, libwebp's tools, jq, P052 font (gsfonts), and NESTED.
+# Requires Python 3, pangocairo, grim, swaybg, ImageMagick, libwebp's tools, jq, P052 font (gsfonts), and NESTED.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(realpath "$here/../..")
@@ -20,7 +20,7 @@ fi
 work=${WORK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rotulus/pictures}
 images=${OUT_DIR:-$root/docs/images}
 rm -rf "$work"
-mkdir -p "$work" "$images"
+mkdir -p "$work/tests" "$images"
 
 make -s -j2 -C "$root" build/rotulus
 xdg=$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml
@@ -30,6 +30,7 @@ wayland-scanner private-code "$xdg" "$work/xdg-shell.c"
 cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -I"$work" "$here/reader.c" "$work/xdg-shell.c" \
     -o "$work/reader" $(pkg-config --cflags --libs pangocairo wayland-client) -lm
 cp "$root/build/rotulus" "$here/article.txt" "$work/"
+cp "$here/pile.py" "$root"/tests/e2e/{selector,snip,verify}.py "$work/tests/"
 "$work/reader" wallpaper "$work/wallpaper.png"
 
 # Thousandths of the way down and milliseconds on screen: five flicks of the wheel with a pause after each.

@@ -2,6 +2,8 @@
 # Captures the README scenes inside the headless nested Hyprland started by run.sh.
 set -euo pipefail
 
+test "$XDG_RUNTIME_DIR" = /run/nested
+test "$PWD" = /tmp/out
 export XDG_CACHE_HOME="$PWD/cache"
 mkdir -p "$XDG_CACHE_HOME"
 export ROTULUS_CONFIG="$PWD/defaults.toml"
@@ -50,7 +52,7 @@ open_reader() {
     reader_pid=$READER_PID
     read -r last <&"${READER[0]}"
     sleep .3
-    hyprctl dispatch 'hl.dsp.window.move({ x = 1632, y = 106 })'
+    hyprctl dispatch "hl.dsp.window.move({ x = ${2:-1632}, y = ${3:-106} })"
     sleep .3
 }
 close_reader() {
@@ -152,4 +154,16 @@ sleep .3
 ./rotulus finish
 wait "$capture"
 check_overlay_log "$capture_err"
+close_reader
+
+# The title, the hanging roll and the horizontal roll in the comparison below it.
+open_reader plain 1700 112
+snip() {
+    scroll_to "$1"
+    ./rotulus snip --copy none --no-notify --geometry "$2" >/dev/null
+}
+snip 0   "1728,160 520x340"
+snip 270 "1852,234 272x268"
+snip 564 "1764,409 284x180"
+python3 tests/pile.py
 close_reader

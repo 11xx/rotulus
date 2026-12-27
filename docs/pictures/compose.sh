@@ -51,6 +51,7 @@ still followed 1380 1208 &
 pids+=($!)
 still lost 1380 1208 &
 pids+=($!)
+still pile 1800 1320
 
 # Two screenshots one under the other, and one scroll capture of the same rows, both on the wallpaper.
 headers() {
