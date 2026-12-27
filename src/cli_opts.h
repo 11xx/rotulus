@@ -14,6 +14,14 @@ typedef enum rot_slurp_status {
 typedef struct rot_cli_opts {
     const char *cmd;
     const char *positional;
+    const char *argument;
+    const char *value;
+    const char *monitor;
+    const char *boxes;
+    const char *replaces;
+    const char *copy;
+    bool screen;
+    bool save;
     const char *config_path;
     const char *geometry;
     const char *output;
@@ -44,7 +52,7 @@ void rot_cli_print_usage(void);
 int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out);
 bool rot_cli_parse_geometry(const char *s, rot_rect *out);
 bool rot_cli_parse_format(const char *s, rot_image_format *out);
-rot_slurp_status rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out);
+rot_slurp_status rot_cli_resolve_slurp(bool snip, const char *boxes, char *buf, size_t cap, rot_rect *out);
 bool rot_cli_mkdir_p(const char *dir);
 bool rot_cli_ensure_parent_dir(const char *path);
 bool rot_cli_resolve_cache_dir(char *buf, size_t cap);

@@ -18,9 +18,16 @@ typedef struct rot_config {
     rot_image_format format;
     rot_copy_mode copy;
     bool notify;
+    rot_copy_mode snip_copy;
+    bool snip_notify;
+    uint32_t max_age_hours;
+    uint32_t max_mb;
     bool marks;
 } rot_config;
 
+bool rot_config_path(const char *override, char *path, size_t cap, bool *explicit_path);
+void rot_config_strip_comment(char *line);
+bool rot_parse_copy(const char *value, rot_copy_mode *out);
 rot_config rot_config_default(void);
 bool rot_parse_hex_rgba(const char *hex, uint32_t *out_rgba);
 bool rot_parse_overlay_width(const char *s, uint32_t *out_width);

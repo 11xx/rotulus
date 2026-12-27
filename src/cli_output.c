@@ -373,10 +373,52 @@ static void note_side_error(rot_cli_result *res, rot_status st, const char *mess
     }
 }
 
+static rot_status commit_picture(const rot_cli_opts *opts, const rot_config *cfg, const rot_row_source *source,
+                                 rot_cli_result *res, rot_image_format fmt, rot_item *item) {
+    bool temporary = res->path == NULL;
+    rot_status st = ROT_OK;
+    if (!temporary) {
+        st = rot_picture_write_cancel(res->path, fmt, source, picture_write_cancelled, NULL);
+    }
+    rot_store store = {0};
+    bool publish = temporary || (opts->replaces && res->error_status == ROT_OK);
+    if (publish && st == ROT_OK && !rot_sig_cancel_requested()) {
+        rot_origin origin = *res->origin;
+        if (res->error_status != ROT_OK) {
+            origin.replaces[0] = 0;
+        }
+        if (!rot_store_begin(cfg, source, &origin, true, &store, item)) {
+            st = ROT_ERR_IO;
+            fprintf(stderr, "rotulus: cannot publish recent scroll\n");
+        } else if (temporary) {
+            res->path = item->path;
+        }
+    }
+    if (st == ROT_OK && opts->result_json && !rot_sig_cancel_requested() &&
+        !write_json_file_atomic(opts->result_json, rot_cli_emit_json, res)) {
+        if (!rot_sig_cancel_requested()) {
+            fprintf(stderr, "rotulus: failed to write result JSON %s; the picture is saved\n", opts->result_json);
+            note_side_error(res, ROT_ERR_IO, "failed to write result JSON");
+        }
+    }
+    bool cancelled = st == ROT_ERR_CANCELLED || rot_sig_cancel_requested();
+    if (item->record) {
+        if (!rot_store_finish(&store, cfg, item, st == ROT_OK && !cancelled)) {
+            st = ROT_ERR_IO;
+        }
+        json_object_put(item->record);
+    }
+    return cancelled ? ROT_ERR_CANCELLED : st;
+}
+
 int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, const rot_row_source *source,
                            rot_cli_result *res, rot_image_format requested_fmt, const char *default_kind) {
     if (rot_sig_cancel_requested()) {
         return 130;
+    }
+    bool temporary = res->origin && !opts->output && !cfg->output_dir[0];
+    if (temporary) {
+        requested_fmt = ROT_FMT_PNG;
     }
     rot_image_format fmt = ROT_FMT_PNG;
     rot_status st = rot_cli_choose_format(requested_fmt, opts->output, source, &fmt);
@@ -388,7 +430,7 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     char auto_path[4096];
     const char *out_path = opts->output;
     bool reserved = false;
-    if (out_path == NULL) {
+    if (!temporary && out_path == NULL) {
         st = rot_cli_reserve_output_path(cfg->output_dir, default_kind, fmt_name, auto_path, sizeof auto_path);
         if (st != ROT_OK) {
             fprintf(stderr, "rotulus: failed to create output path (%s)\n", rot_status_name(st));
@@ -426,37 +468,25 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
         }
     }
 
-    if (strcmp(out_path, "-") != 0 && !reserved && !rot_cli_ensure_parent_dir(out_path)) {
+    if (!temporary && strcmp(out_path, "-") != 0 && !reserved && !rot_cli_ensure_parent_dir(out_path)) {
         cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
         fprintf(stderr, "rotulus: could not create parent directory for %s\n", out_path);
         rot_strips_free(strips);
         return 2;
     }
-    st = rot_picture_write_cancel(out_path, fmt, source, picture_write_cancelled, NULL);
-    if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
+    rot_item item = {0};
+    st = commit_picture(opts, cfg, source, res, fmt, &item);
+    out_path = res->path;
+    bool cancelled = st == ROT_ERR_CANCELLED;
+    if (cancelled || st != ROT_OK) {
         cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
         rot_strips_free(strips);
-        return 130;
-    }
-    if (st != ROT_OK) {
-        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
-        fprintf(stderr, "rotulus: failed to write output image %s (%s)\n", out_path, rot_status_name(st));
-        rot_strips_free(strips);
+        if (cancelled) {
+            return 130;
+        }
+        fprintf(stderr, "rotulus: failed to write output image (%s)\n", rot_status_name(st));
         return 2;
     }
-
-    if (opts->result_json != NULL) {
-        if (!write_json_file_atomic(opts->result_json, rot_cli_emit_json, res)) {
-            if (rot_sig_cancel_requested()) {
-                cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
-                rot_strips_free(strips);
-                return 130;
-            }
-            fprintf(stderr, "rotulus: failed to write result JSON %s; the picture is saved\n", opts->result_json);
-            note_side_error(res, ROT_ERR_IO, "failed to write result JSON");
-        }
-    }
-
     bool stdout_ok = emit_commit_stdout(opts, res, out_path);
     rot_strips_free(strips);
     if (!stdout_ok) {

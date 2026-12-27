@@ -160,6 +160,8 @@ static int run_rotulus_cli_env(const char *xdg_dir, const char *cache_dir, const
 
         if (xdg_dir != NULL) {
             assert(setenv("XDG_RUNTIME_DIR", xdg_dir, 1) == 0);
+            assert(setenv("XDG_CACHE_HOME", xdg_dir, 1) == 0);
+            assert(setenv("XDG_CONFIG_HOME", xdg_dir, 1) == 0);
         }
         if (cache_dir != NULL) {
             assert(setenv("XDG_CACHE_HOME", cache_dir, 1) == 0);

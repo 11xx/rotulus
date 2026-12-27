@@ -50,7 +50,7 @@ rotulus scroll       # run again to finish and write the picture
 
 Because `rotulus scroll` starts a capture and a second run finishes it, one Hyprland binding does both: `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus scroll"))`. `rotulus finish` also ends a capture, `rotulus cancel` discards it, and `rotulus status` reports an active session.
 
-Output is lossless and streamed row by row through built-in `libjxl` and `libpng` (`auto` chooses JPEG XL where it compresses strongly inside the memory cap and PNG on very large or wide transparent pages), saved under `~/Pictures/Screenshots` with collision-safe names such as `rotulus-20261227-153000-scroll.png` by default (`-o page.png` or `-o page.jxl` picks a file). `rotulus shot` captures a region once, `rotulus unmark IMAGE -o OUT` strips break bars from a finished picture, and `rotulus doctor` checks config, cache writability, compositor capture protocols, and `zwlr-layer-shell-v1`; see `rotulus --help` for all options.
+Run `rotulus snip` to select a region and copy the PNG with `wl-copy`. Snips and scrolls stay in the private cache for up to 24 hours or 500 MB by default. Browse them with `rotulus recent list` and keep one with `rotulus recent save last`. For permanent output, use `snip --save`, `scroll -o page.png`, or configure `output.directory` for scrolls. `rotulus shot` saves directly to `~/Pictures/Screenshots` by default.
 
 ## Strips and JSON
 
@@ -68,7 +68,7 @@ rotulus scroll --strips-dir pages --result-json page.json
 
 Needs a Wayland compositor with `ext-image-copy-capture-v1` or `zwlr-screencopy-manager-v1`, plus `zwlr-layer-shell-v1` for the live border overlay; developed and tested on Hyprland. `rotulus doctor` reports what the compositor offers. Install `slurp` for interactive selection or supply `--geometry "X,Y WxH"`.
 
-Building `librotulus.a` needs only a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
+Building `librotulus.a` needs only a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4`, and `libjxl` (with `libjxl_threads`). Building the `rotulus` CLI binary with its live border overlay additionally needs json-c, OpenSSL libcrypto and three sibling libraries built from source first, in order: [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur), and [umber-shell](https://github.com/11xx/umber-shell) (which need SDL3, Vulkan headers, FreeType, HarfBuzz, and others).
 
 Optional text providers need Jansson, libarchive and OpenSSL via pkg-config, plus Python 3 and jsonschema for their tests (set `ROTULUS_PROVIDERS_REQUIRED=1` to fail if build dependencies are missing).
 

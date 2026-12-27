@@ -18,6 +18,7 @@
 
 #include "cli_output.h"
 #include "cli_signals.h"
+#include "cli_snip.h"
 #include "engine/page.h"
 #include "overlay.h"
 #include "screen_stream.h"
@@ -32,6 +33,7 @@ enum {
 static const uint32_t ROT_LOST_BORDER_RGBA = UINT32_C(0xEB6F92FF);
 
 typedef struct scroll_loop_state {
+    rot_origin origin;
     bool locked;
     uint32_t trailing_lost;
     rot_status error_status;
@@ -294,7 +296,7 @@ static rot_image_format resolve_requested_format(const rot_cli_opts *opts, const
     return fmt;
 }
 
-static int report_slurp_failure(rot_slurp_status st) {
+int rot_report_slurp_failure(rot_slurp_status st) {
     if (st == ROT_SLURP_NOT_FOUND) {
         fprintf(stderr, "rotulus: slurp not found in PATH\n");
         return 2;
@@ -319,9 +321,9 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             goto done;
         }
     } else {
-        rot_slurp_status sst = rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect);
+        rot_slurp_status sst = rot_cli_resolve_slurp(false, NULL, geom_buf, sizeof geom_buf, &rect);
         if (sst != ROT_SLURP_OK) {
-            rc = report_slurp_failure(sst);
+            rc = rot_report_slurp_failure(sst);
             goto done;
         }
     }
@@ -616,6 +618,7 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
 
     rot_cli_result res = {
         .geometry = geom_buf,
+        .origin = &loop_st->origin,
         .parts = cli_parts,
         .part_count = part_count,
         .gaps = cli_gaps,
@@ -633,7 +636,7 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
 
 static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_config *cfg, rot_rect rect,
                                        rot_wl_capture **out_wl, rot_screen_stream **out_stream, rot_page **out_page,
-                                       rot_overlay **out_ov, uint32_t *out_init_h) {
+                                       rot_overlay **out_ov, uint32_t *out_init_h, rot_origin *origin) {
     rot_wl_capture *wl = NULL;
     rot_status st = rot_wl_open(&wl);
     if (st != ROT_OK) {
@@ -669,6 +672,17 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         return st;
     }
 
+    if (!rot_capture_origin(origin, wl, rect, rot_screen_stream_scale(stream))) {
+        rot_screen_stream_close(stream);
+        rot_wl_close(wl);
+        return ROT_ERR_OVERFLOW;
+    }
+    if (opts->replaces) {
+        memcpy(origin->replaces, opts->replaces, sizeof origin->replaces);
+        if (!rot_matches_snip(cfg, origin, &first)) {
+            origin->replaces[0] = 0;
+        }
+    }
     rot_page *page = NULL;
     rot_page_config pcfg = {0};
     st = rot_page_open(&pcfg, &page);
@@ -757,9 +771,9 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
             rc = 130;
             goto cleanup;
         }
-        rot_slurp_status sst = rot_cli_resolve_slurp(geom_buf, sizeof geom_buf, &rect);
+        rot_slurp_status sst = rot_cli_resolve_slurp(false, NULL, geom_buf, sizeof geom_buf, &rect);
         if (sst != ROT_SLURP_OK) {
-            rc = report_slurp_failure(sst);
+            rc = rot_report_slurp_failure(sst);
             goto cleanup;
         }
     }
@@ -777,7 +791,8 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     rot_page *page = NULL;
     rot_overlay *ov = NULL;
     uint32_t init_h = 0U;
-    rot_status st = open_scroll_pipeline(opts, cfg, rect, &wl, &stream, &page, &ov, &init_h);
+    scroll_loop_state loop_st = {.locked = true};
+    rot_status st = open_scroll_pipeline(opts, cfg, rect, &wl, &stream, &page, &ov, &init_h, &loop_st.origin);
     if (st != ROT_OK) {
         rc = (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) ? 130 : 2;
         goto cleanup;
@@ -790,7 +805,6 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
         (void)touch_atomic(opts->ready_file);
     }
 
-    scroll_loop_state loop_st = {.locked = true};
     run_scroll_loop(stream, page, ov, opts, &loop_st);
     double scale = rot_screen_stream_scale(stream);
 

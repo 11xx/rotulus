@@ -1,0 +1,103 @@
+#define _GNU_SOURCE
+#include "clipboard.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "cli_opts.h"
+
+static bool run_helper(int input, rot_copy_mode mode, const char *path) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull < 0 || dup2(input >= 0 ? input : devnull, STDIN_FILENO) < 0 || dup2(devnull, STDOUT_FILENO) < 0 ||
+            dup2(devnull, STDERR_FILENO) < 0) {
+            _exit(126);
+        }
+        if (devnull > STDERR_FILENO) {
+            close(devnull);
+        }
+        if (mode == ROT_COPY_IMAGE) {
+            execlp("wl-copy", "wl-copy", "--type", "image/png", (char *)NULL);
+        } else if (mode == ROT_COPY_PATH) {
+            execlp("wl-copy", "wl-copy", "--type", "text/plain", "--", path, (char *)NULL);
+        } else {
+            execlp("notify-send", "notify-send", "--app-name=rotulus", "Snip captured", (char *)NULL);
+        }
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return true;
+    }
+    if (mode != ROT_COPY_NONE) {
+        fprintf(stderr, "rotulus: nothing copied (%s)\n",
+                WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH" : "wl-copy failed");
+    }
+    return false;
+}
+
+void rot_notify_snip(void) {
+    (void)run_helper(-1, ROT_COPY_NONE, NULL);
+}
+
+bool rot_clipboard_copy(const rot_item *item, rot_copy_mode mode, bool automatic) {
+    if (mode == ROT_COPY_NONE) {
+        return true;
+    }
+    char cache[4096], path[4096];
+    if (!rot_cli_resolve_cache_dir(cache, sizeof cache)) {
+        return false;
+    }
+    int n = snprintf(path, sizeof path, "%s/recent/.clipboard", cache);
+    if (n < 0 || (size_t)n >= sizeof path) {
+        return false;
+    }
+    int lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0) {
+        return false;
+    }
+    bool ok = false;
+    if (flock(lock, LOCK_EX) != 0) {
+        goto done;
+    }
+    char last[ROT_ID_LEN + 1] = {0};
+    ssize_t got = read(lock, last, ROT_ID_LEN);
+    if (got < 0) {
+        goto done;
+    }
+    if (automatic && strcmp(last, item->id) > 0) {
+        ok = true;
+        goto done;
+    }
+    int fd = -1;
+    if (mode == ROT_COPY_IMAGE) {
+        fd = open(item->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            goto done;
+        }
+    }
+    ok = run_helper(fd, mode, item->path);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (ok && strcmp(last, item->id) < 0) {
+        ok = pwrite(lock, item->id, ROT_ID_LEN, 0) == ROT_ID_LEN;
+    }
+done:
+    close(lock);
+    return ok;
+}

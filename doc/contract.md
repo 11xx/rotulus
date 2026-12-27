@@ -6,6 +6,9 @@ This document specifies the CLI, configuration, signal, strip, library, and JSON
 
 ## Subcommands
 
+- `snip` selects a region with slurp, publishes a temporary PNG and prints its path. `--json` prints its item record.
+- `recent` lists, saves, copies, protects and removes temporary pictures.
+- `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
 - `shot`: capture one region immediately.
 - `scroll`: toggle a background scroll capture, or run synchronously with `--duration SECONDS` or `--foreground` (mutually exclusive).
 - `finish`: end the active global scroll capture (`SIGUSR1`) and write its outputs.
@@ -27,15 +30,56 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 ## Configuration and Output Naming
 
-Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. When `--config PATH` or `ROTULUS_CONFIG` is explicitly set, a missing or non-regular file fails with exit `2`; when using the default path, a missing file falls back to defaults.
+Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. Only `config set` can create a missing explicit file.
 
 - `[capture]`: `fps` is an upper frame-rate limit in frames per second (default `60`; `0` captures every compositor redraw). `--fps` overrides it.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (default `~/Pictures/Screenshots`), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
+- `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
+- `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
-When `-o` / `--output` is omitted, `shot` and `scroll` claim a timestamped filename (`rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`, with `shot` or `scroll` as the kind and collision suffixes `-2`, `-3`, ... before the extension) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
+Use dotted names, for example `rotulus config set snip.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys are ignored when loading and cannot be set through the CLI. An empty `output.directory` means no configured directory.
+
+**Scrolls are temporary by default.** With neither `-o` nor a configured output directory, a scroll writes a recent PNG regardless of the permanent format setting. Its JSON remains `rotulus/capture-1`. Use `-o` or set `[output] directory` for a permanent scroll. A shot always uses the permanent output rules.
+
+When `-o` / `--output` is omitted, `shot` and permanent `scroll` claim a timestamped filename (`rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`, with `shot` or `scroll` as the kind and collision suffixes `-2`, `-3`, ... before the extension) exclusively with `O_CREAT | O_EXCL` so two captures finishing in the same second never overwrite each other.
 
 When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL where the lossless encoder reaches a strong compression profile within its memory cap and PNG where it would fall back to minimal effort (very large pages, or wide pages with unseen areas). Standard output (`-`) always writes PNG.
+
+## Snipping and recent pictures
+
+```sh
+rotulus snip [--geometry "X,Y WxH" | --monitor NAME | --screen | --boxes FILE|-]
+             [--copy image|path|none] [--save] [--notify|--no-notify] [--json]
+rotulus recent list|clear [--json]
+rotulus recent path|copy|protect|remove ID [--json]
+rotulus recent save ID [-o PATH] [--json]
+rotulus scroll --replaces ID [--foreground | --duration SECONDS]
+```
+
+The default selector is slurp. `--boxes` restricts slurp to one logical rectangle per line in the form `X,Y WxH [label]`, read from a file or standard input (`-`). The caller supplies window bounds. `--monitor` selects a Wayland output by name and `--screen` uses the desktop bounds. The capture stream requires equal scales across a region.
+
+Output discovery starts before selection. Capture starts when slurp exits. The selected area has no stroke or fill. A compositor may fade an earlier selection frame after a quick release. The stream keeps the latest picture after 100 ms without region damage. It limits retries to 2.5 seconds. A continuously changing crop can time out. Direct geometry, monitor and desktop captures use the first frame.
+
+By default `wl-copy` owns an `image/png` offer after rotulus exits. `--copy path` offers the temporary path as text. `--copy none` leaves the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. Notifications use `notify-send` when present. `--save` also writes a permanent copy using the configured directory and format.
+
+Each picture occupies one directory under `$XDG_CACHE_HOME/rotulus/recent/` (fallback `~/.cache/rotulus/recent/`). The store is owned by the current user, mode 0700. Publication renames a complete directory into place under a lock independent of scroll sessions. A directory contains `rotulus-YYYYMMDD-HHMMSS[-n].png` and `item.json`. Extra files count toward the size limit. A `rotulus/item-1` record contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `schema`, `id`, `kind` | `rotulus/item-1`, sortable decimal string and `snip` or `scroll` |
+| `created_at`, optional `keep_until` | Unix milliseconds |
+| `geometry`, `outputs`, `scale` | Logical region, intersecting output names and bounds, and pixel scale |
+| `width`, `height` | Finished picture size in pixels |
+| `file`, `path`, `format` | Basename, absolute temporary path and `png` |
+| `bytes`, `digest` | PNG byte count and lowercase hexadecimal SHA-256 of the PNG |
+| Optional `saved_path`, `replaces` | Absolute permanent path and ID of a replaced snip |
+
+`last` resolves to the newest live item. `list` prints ID, kind and path newest first. `path` prints the temporary path, `copy` offers the PNG and `save` prints the permanent path. Without `-o`, save uses the configured format and directory. An explicit filename selects its format by extension. Permanent copies must be outside the recent store. `remove` and `clear` discard one or all recent pictures and leave permanent copies alone. JSON mode returns the affected record, or an array for list and clear.
+
+The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
+
+`scroll --replaces ID` uses the snip's region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the snip. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the snip in place. With a permanent destination, `--replaces` also publishes a recent PNG.
 
 ## Break Bars (`--marks` / `--no-marks`)
 

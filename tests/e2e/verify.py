@@ -352,6 +352,7 @@ def main() -> int:
         probe_out = run_dir / f"probe-{strip['index']}.png"
         proc = subprocess.run(
             [str(rotulus), "unmark", strip["path"], "-o", str(probe_out)],
+            env=dict(os.environ, ROTULUS_CONFIG="", XDG_CONFIG_HOME=str(run_dir), XDG_CACHE_HOME=str(run_dir / "cache")),
             capture_output=True,
             text=True,
             check=True,

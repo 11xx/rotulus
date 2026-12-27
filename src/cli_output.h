@@ -4,6 +4,7 @@
 #include "cli_opts.h"
 #include "config.h"
 #include "engine/writer.h"
+#include "store.h"
 
 #include <stdio.h>
 
@@ -44,6 +45,7 @@ typedef struct rot_cli_result {
     const char *path;
     const char *format_name;
     const char *geometry;
+    const rot_origin *origin;
     uint32_t width;
     uint32_t height;
     bool unseen;

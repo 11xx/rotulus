@@ -21,6 +21,10 @@ rot_config rot_config_default(void) {
         .copy = ROT_COPY_PATH,
         .notify = true,
         .marks = true,
+        .snip_copy = ROT_COPY_IMAGE,
+        .snip_notify = true,
+        .max_age_hours = 24,
+        .max_mb = 500,
     };
 }
 
@@ -65,18 +69,10 @@ bool rot_parse_overlay_width(const char *s, uint32_t *out_width) {
 }
 
 void rot_default_config_path(char *buf, size_t cap) {
-    const char *env_cfg = getenv("ROTULUS_CONFIG");
-    if (env_cfg != NULL && env_cfg[0] != '\0') {
-        snprintf(buf, cap, "%s", env_cfg);
-        return;
+    bool explicit_path = false;
+    if (!rot_config_path(NULL, buf, cap, &explicit_path) && cap) {
+        buf[0] = '\0';
     }
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg != NULL && xdg[0] != '\0') {
-        snprintf(buf, cap, "%s/rotulus/config.toml", xdg);
-        return;
-    }
-    const char *home = getenv("HOME");
-    snprintf(buf, cap, "%s/.config/rotulus/config.toml", home != NULL ? home : ".");
 }
 
 static char *trim_ws(char *s) {
@@ -176,12 +172,7 @@ static bool apply_capture_kv(rot_config *cfg, const char *key, const char *val, 
         }
         return true;
     }
-    if (strcmp(key, "confidence") == 0 || strcmp(key, "min_shift") == 0 || strcmp(key, "mask_cursor") == 0 ||
-        strcmp(key, "polarity") == 0 || strcmp(key, "storage") == 0 || strcmp(key, "memory_limit_mib") == 0) {
-        return true;
-    }
-    set_err(err_buf, err_cap, "unknown capture key", key);
-    return false;
+    return true;
 }
 
 static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
@@ -206,8 +197,31 @@ static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, 
         }
         return true;
     }
-    set_err(err_buf, err_cap, "unknown overlay key", key);
-    return false;
+    return true;
+}
+
+bool rot_parse_copy(const char *value, rot_copy_mode *out) {
+    if (strcmp(value, "image") == 0) {
+        *out = ROT_COPY_IMAGE;
+    } else if (strcmp(value, "path") == 0) {
+        *out = ROT_COPY_PATH;
+    } else if (strcmp(value, "none") == 0) {
+        *out = ROT_COPY_NONE;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool parse_limit(const char *val, uint32_t *out) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(val, &end, 10);
+    if (!isdigit((unsigned char)*val) || errno || *end || v == 0 || v > UINT32_MAX) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
 }
 
 static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, char *err_buf, size_t err_cap) {
@@ -233,13 +247,7 @@ static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, c
         return true;
     }
     if (strcmp(key, "copy") == 0) {
-        if (strcmp(val, "none") == 0) {
-            cfg->copy = ROT_COPY_NONE;
-        } else if (strcmp(val, "path") == 0) {
-            cfg->copy = ROT_COPY_PATH;
-        } else if (strcmp(val, "image") == 0) {
-            cfg->copy = ROT_COPY_IMAGE;
-        } else {
+        if (!rot_parse_copy(val, &cfg->copy)) {
             set_err(err_buf, err_cap, "unknown output.copy", val);
             return false;
         }
@@ -259,8 +267,7 @@ static bool apply_output_kv(rot_config *cfg, const char *key, const char *val, c
         }
         return true;
     }
-    set_err(err_buf, err_cap, "unknown output key", key);
-    return false;
+    return true;
 }
 
 static bool apply_kv(rot_config *cfg, const char *section, const char *key, char *val, char *err_buf, size_t err_cap) {
@@ -277,11 +284,30 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     if (strcmp(section, "output") == 0) {
         return apply_output_kv(cfg, key, val, err_buf, err_cap);
     }
-    set_err(err_buf, err_cap, "unknown configuration section", section);
-    return false;
+    if (strcmp(section, "snip") == 0) {
+        if (strcmp(key, "copy") == 0 && !rot_parse_copy(val, &cfg->snip_copy)) {
+            set_err(err_buf, err_cap, "invalid snip.copy (image, path or none)", val);
+            return false;
+        }
+        if (strcmp(key, "notify") == 0 && !parse_bool_val(val, &cfg->snip_notify)) {
+            set_err(err_buf, err_cap, "invalid snip.notify (true or false)", val);
+            return false;
+        }
+    }
+    if (strcmp(section, "recent") == 0) {
+        if (strcmp(key, "max_age_hours") == 0 && !parse_limit(val, &cfg->max_age_hours)) {
+            set_err(err_buf, err_cap, "invalid recent.max_age_hours (positive integer)", val);
+            return false;
+        }
+        if (strcmp(key, "max_mb") == 0 && !parse_limit(val, &cfg->max_mb)) {
+            set_err(err_buf, err_cap, "invalid recent.max_mb (positive integer)", val);
+            return false;
+        }
+    }
+    return true;
 }
 
-static void strip_comment(char *line) {
+void rot_config_strip_comment(char *line) {
     char quote = '\0';
     bool escape = false;
     for (char *p = line; *p != '\0'; ++p) {
@@ -306,7 +332,7 @@ static void strip_comment(char *line) {
     }
 }
 
-static bool resolve_config_path(const char *path_override, char *path, size_t cap, bool *out_explicit) {
+bool rot_config_path(const char *path_override, char *path, size_t cap, bool *out_explicit) {
     if (path_override != NULL && path_override[0] != '\0') {
         int n = snprintf(path, cap, "%s", path_override);
         *out_explicit = true;
@@ -319,8 +345,11 @@ static bool resolve_config_path(const char *path_override, char *path, size_t ca
         return n > 0 && (size_t)n < cap;
     }
     *out_explicit = false;
-    rot_default_config_path(path, cap);
-    return path[0] != '\0';
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = xdg && *xdg ? snprintf(path, cap, "%s/rotulus/config.toml", xdg)
+                        : snprintf(path, cap, "%s/.config/rotulus/config.toml", home ? home : ".");
+    return n > 0 && (size_t)n < cap;
 }
 
 rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap) {
@@ -330,7 +359,7 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
     rot_config cfg = rot_config_default();
     char path[4096];
     bool explicit_path = false;
-    if (!resolve_config_path(path_override, path, sizeof path, &explicit_path)) {
+    if (!rot_config_path(path_override, path, sizeof path, &explicit_path)) {
         set_err(err_buf, err_cap, "invalid config path", path_override != NULL ? path_override : "");
         return ROT_ERR_INVALID_ARG;
     }
@@ -369,7 +398,7 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
             cursor += 3;
         }
         first_line = false;
-        strip_comment(cursor);
+        rot_config_strip_comment(cursor);
         char *trimmed = trim_ws(cursor);
         if (trimmed[0] == '\0') {
             continue;

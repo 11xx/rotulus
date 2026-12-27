@@ -99,9 +99,13 @@ STREAM_PUBLIC_SYMS = rot_wl_open rot_wl_close rot_wl_capabilities rot_wl_resolve
 	rot_screen_stream_prepare_poll rot_screen_stream_finish_poll rot_screen_stream_cancel_poll
 ALL_PUBLIC_SYMS = $(BASE_PUBLIC_SYMS) $(IO_PUBLIC_SYMS) $(PAGE_PUBLIC_SYMS) $(STREAM_PUBLIC_SYMS)
 
-CLI_UNIT_SRCS = src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
-CLI_SRCS = $(CLI_UNIT_SRCS) src/overlay.c src/cli_capture.c src/main.c
-CLI_HDRS = src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
+CLI_CFLAGS = $(shell pkg-config --cflags json-c libcrypto)
+CLI_DEPS = $(shell pkg-config --libs json-c libcrypto)
+CLI_UNIT_SRCS = src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
+	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
+CLI_SRCS = $(CLI_UNIT_SRCS) src/overlay.c src/cli_snip.c src/cli_capture.c src/main.c
+CLI_HDRS = src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
+	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
 	src/cli_unmark.h src/cli_capture.h
 
@@ -256,13 +260,13 @@ build/rotulus.pc: Makefile VERSION | build/lib
 	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
 build/rotulus: VERSION $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_SRCS) build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) $(CLI_DEPS) -lm -ldl -lpthread
 
 build/rotulus.asan: VERSION $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
+		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_OBJS) \
+		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(PKG_USH_LIBS) $(CLI_DEPS) -lm -ldl -lpthread
 
 build/stream:
 	mkdir -p build/stream
@@ -296,25 +300,42 @@ e2e: build/rotulus build/e2e/scroll_client
 	$(NESTED_HYPRLAND) tests/e2e/run.sh build/e2e /tmp/out/rotulus /tmp/out/scroll_client
 	python3 tests/e2e/verify.py build/rotulus build/e2e/run
 
+.PHONY: snip-e2e
+snip-e2e: build/rotulus build/e2e/scroll_client
+	mkdir -p build/snip/tests
+	cp build/rotulus build/e2e/scroll_client build/snip/
+	cp tests/e2e/snip.py tests/e2e/verify.py build/snip/tests/
+	NESTED_TIMEOUT=120 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/snip
+
+STORE_WRAP = -Wl,--wrap=rot_session_now_ms,--wrap=lstat,--wrap=mkdir,--wrap=rename,--wrap=renameat2,--wrap=json_object_to_fd
+build/test_store: tests/test_store.c $(CLI_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a Makefile
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $< build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) $(STORE_WRAP) -lm -lpthread
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+		$(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $< build/librotulus.a \
+		-o $@.asan $(ENGINE_LIBS) $(CLI_DEPS) $(STORE_WRAP) -lm -lpthread
+
 build/test_rotulus: $(CLI_UNIT_SRCS) $(CLI_HDRS) tests/test_rotulus.c build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_UNIT_SRCS) tests/test_rotulus.c build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) -lm -lpthread
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) tests/test_rotulus.c build/librotulus.a \
+		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
 
 build/test_rotulus_asan: $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c $(CLI_HDRS) $(ENGINE_HDRS) tests/test_rotulus.c $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c tests/test_rotulus.c \
-		-o $@ $(ENGINE_LIBS) -lm -lpthread
+		$(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c tests/test_rotulus.c \
+		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
 
 build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) tests/corpus_runner.c build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) -lm -lpthread
 
-core-test: build/test_rotulus build/rotulus
+core-test: build/test_rotulus build/rotulus build/test_store
 	test "$$(./build/rotulus --version)" = "rotulus $(VERSION)"
 	./build/test_rotulus
+	./build/test_store
 
-sanitized: build/test_rotulus_asan build/rotulus.asan
+sanitized: build/test_rotulus_asan build/rotulus.asan build/test_store
 	ROTULUS_BIN=./build/rotulus.asan ASAN_OPTIONS=detect_leaks=1 ./build/test_rotulus_asan
+	ASAN_OPTIONS=detect_leaks=1 ./build/test_store.asan
 
 corpus: build/corpus_runner
 	./build/corpus_runner

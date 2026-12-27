@@ -4,8 +4,11 @@
 
 #include "cli_capture.h"
 #include "cli_opts.h"
+#include "cli_recent.h"
+#include "cli_snip.h"
 #include "cli_unmark.h"
 #include "config.h"
+#include "config_edit.h"
 
 static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out) {
     char err_buf[256] = "";
@@ -39,7 +42,21 @@ int main(int argc, char **argv) {
     if (parse_rc != 0) {
         return parse_rc;
     }
-    if (strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
+    bool config = !strcmp(opts.cmd, "config");
+    bool recent = !strcmp(opts.cmd, "recent");
+    if (config && opts.positional && !strcmp(opts.positional, "set") && opts.argument && opts.value) {
+        if (!rot_config_set(opts.config_path, opts.argument, opts.value)) {
+            fprintf(stderr, "rotulus: could not set %s\n", opts.argument);
+            return 2;
+        }
+        rot_config updated = {0};
+        if (load_config_with_overrides(&opts, &updated) != 0) {
+            return 2;
+        }
+        rot_store_sweep(&updated);
+        return 0;
+    }
+    if (!config && !recent && strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
         fprintf(stderr, "rotulus: unexpected argument %s\n", opts.positional);
         return 2;
     }
@@ -49,6 +66,21 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (recent) {
+        return rot_cmd_recent(&opts, &cfg);
+    }
+    rot_store_sweep(&cfg);
+    if (config) {
+        if (opts.positional && !strcmp(opts.positional, "get") && opts.argument && !opts.value &&
+            rot_config_print(&cfg, opts.argument)) {
+            return 0;
+        }
+        fprintf(stderr, "rotulus: expected config get KEY or config set KEY VALUE with a known key\n");
+        return 2;
+    }
+    if (!strcmp(opts.cmd, "snip")) {
+        return rot_cmd_snip(&opts, &cfg);
+    }
     if (strcmp(opts.cmd, "doctor") == 0) {
         return rot_cmd_doctor(&opts, &cfg);
     }
@@ -68,6 +100,11 @@ int main(int argc, char **argv) {
         return rot_cmd_unmark(&opts, &cfg);
     }
     if (strcmp(opts.cmd, "scroll") == 0) {
+        rot_origin target = {0};
+        if (opts.replaces && !rot_prepare_replace(&opts, &cfg, &target)) {
+            fprintf(stderr, "rotulus: --replaces needs a recent snip with the same geometry\n");
+            return 2;
+        }
         if (opts.foreground || opts.has_duration) {
             return rot_cmd_scroll_foreground(&opts, &cfg, NULL);
         }

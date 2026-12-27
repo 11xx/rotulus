@@ -1,0 +1,277 @@
+#define _GNU_SOURCE
+#include "cli_snip.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "cli_capture.h"
+#include "cli_output.h"
+#include "cli_recent.h"
+#include "cli_signals.h"
+#include "clipboard.h"
+#include "wayland_capture_internal.h"
+
+static bool output_bounds(const rot_wl_capture *wl, const char *monitor, rot_rect *rect) {
+    int32_t left = INT32_MAX, top = INT32_MAX;
+    int64_t right = INT64_MIN, bottom = INT64_MIN;
+    for (size_t i = 0; i < wl->output_count; i++) {
+        const rot_wl_output *o = &wl->outputs[i];
+        if (!o->active || (monitor && strcmp(o->name, monitor))) {
+            continue;
+        }
+        if (o->logical_w <= 0 || o->logical_h <= 0) {
+            return false;
+        }
+        if (o->logical_x < left) {
+            left = o->logical_x;
+        }
+        if (o->logical_y < top) {
+            top = o->logical_y;
+        }
+        int64_t x = (int64_t)o->logical_x + o->logical_w;
+        int64_t y = (int64_t)o->logical_y + o->logical_h;
+        if (x > right) {
+            right = x;
+        }
+        if (y > bottom) {
+            bottom = y;
+        }
+    }
+    if (right <= left || bottom <= top || right - left > UINT32_MAX || bottom - top > UINT32_MAX) {
+        return false;
+    }
+    *rect = (rot_rect){.x = left, .y = top, .width = (uint32_t)(right - left), .height = (uint32_t)(bottom - top)};
+    return true;
+}
+
+bool rot_capture_origin(rot_origin *origin, const rot_wl_capture *wl, rot_rect rect, double scale) {
+    origin->scale = scale;
+    int n = snprintf(origin->geometry, sizeof origin->geometry, "%d,%d %ux%u", rect.x, rect.y, rect.width, rect.height);
+    if (n <= 0 || (size_t)n >= sizeof origin->geometry) {
+        return false;
+    }
+    size_t len = 0;
+    for (size_t i = 0; i < wl->output_count; i++) {
+        const rot_wl_output *o = &wl->outputs[i];
+        if (!o->active || (int64_t)rect.x + rect.width <= o->logical_x ||
+            (int64_t)rect.y + rect.height <= o->logical_y || rect.x >= (int64_t)o->logical_x + o->logical_w ||
+            rect.y >= (int64_t)o->logical_y + o->logical_h) {
+            continue;
+        }
+        n = snprintf(origin->outputs + len, sizeof origin->outputs - len, "%s%s@%d,%d:%dx%d", len ? "," : "", o->name,
+                     o->logical_x, o->logical_y, o->logical_w, o->logical_h);
+        if (n <= 0 || (size_t)n >= sizeof origin->outputs - len) {
+            return false;
+        }
+        len += (size_t)n;
+    }
+    return true;
+}
+
+static int select_region(const rot_cli_opts *opts, const rot_wl_capture *wl, rot_rect *rect) {
+    if (opts->geometry) {
+        if (rot_cli_parse_geometry(opts->geometry, rect)) {
+            return 0;
+        }
+        fprintf(stderr, "rotulus: invalid geometry\n");
+        return 2;
+    }
+    if (opts->monitor || opts->screen) {
+        if (output_bounds(wl, opts->monitor, rect)) {
+            return 0;
+        }
+        fprintf(stderr, "rotulus: output not found or logical dimensions unavailable\n");
+        return 2;
+    }
+    char buf[128];
+    rot_slurp_status st = rot_cli_resolve_slurp(true, opts->boxes, buf, sizeof buf, rect);
+    return st == ROT_SLURP_OK ? 0 : rot_report_slurp_failure(st);
+}
+
+/* A compositor can fade a stale layer after slurp exits. Identical frames
+ * can repeat mid-fade, so wait for region damage to stop. */
+static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, rot_image *candidate) {
+    enum { QUIET_MS = 100, MAX_WAIT_MS = 2500 };
+    rot_status st = rot_image_alloc(frame->width, frame->height, candidate);
+    if (st != ROT_OK) {
+        return st;
+    }
+    struct timespec start = {0};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        if (rot_sig_cancel_requested()) {
+            return ROT_ERR_CANCELLED;
+        }
+        struct timespec now = {0};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 > MAX_WAIT_MS) {
+            return ROT_ERR_EMPTY;
+        }
+        rot_row_source rows = rot_cli_frame_row_source(frame);
+        st = rows.read(rows.context, 0, frame->height, candidate->rgba, candidate->stride);
+        if (st != ROT_OK) {
+            return st;
+        }
+        rot_frame next = {0};
+        st = rot_screen_stream_next(stream, QUIET_MS, &next);
+        if (st == ROT_ERR_EMPTY) {
+            *frame = (rot_frame){
+                .pixels = candidate->rgba,
+                .stride = candidate->stride,
+                .width = candidate->width,
+                .height = candidate->height,
+            };
+            return ROT_OK;
+        }
+        if (st != ROT_OK) {
+            return st;
+        }
+        if (next.width != candidate->width || next.height != candidate->height) {
+            return ROT_ERR_UNSUPPORTED;
+        }
+        *frame = next;
+    }
+}
+
+static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *item) {
+    rot_wl_capture *wl = NULL;
+    if (rot_wl_open(&wl) != ROT_OK) {
+        fprintf(stderr, "rotulus: could not connect to Wayland display\n");
+        return 2;
+    }
+    rot_screen_stream_config scfg = {0};
+    int rc = select_region(opts, wl, &scfg.region);
+    if (rc != 0) {
+        rot_wl_close(wl);
+        return rc;
+    }
+    rot_screen_stream *stream = NULL;
+    rot_frame frame = {0};
+    rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
+    if (st == ROT_OK) {
+        st = rot_screen_stream_next(stream, 2000, &frame);
+    }
+    rot_image candidate = {0};
+    if (st == ROT_OK && !opts->geometry && !opts->monitor && !opts->screen) {
+        st = clean_selection(stream, &frame, &candidate);
+    }
+    if (st == ROT_OK && !rot_sig_cancel_requested()) {
+        rot_origin origin = {0};
+        rot_store store = {0};
+        rot_row_source src = rot_cli_frame_row_source(&frame);
+        if (!rot_capture_origin(&origin, wl, scfg.region, rot_screen_stream_scale(stream)) ||
+            !rot_store_begin(cfg, &src, &origin, false, &store, item) || !rot_store_finish(&store, cfg, item, true)) {
+            st = ROT_ERR_IO;
+        }
+    }
+    if (!item->record) {
+        rc = rot_sig_cancel_requested() || st == ROT_ERR_CANCELLED ? 130 : 2;
+        if (rc == 2) {
+            fprintf(stderr, "rotulus: snip capture or publication failed (%s)\n", rot_status_name(st));
+        }
+    }
+    rot_image_free(&candidate);
+    rot_screen_stream_close(stream);
+    rot_wl_close(wl);
+    return rc;
+}
+
+int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
+    rot_copy_mode mode = cfg->snip_copy;
+    if (opts->copy && !rot_parse_copy(opts->copy, &mode)) {
+        fprintf(stderr, "rotulus: --copy expects image, path or none\n");
+        return 2;
+    }
+    rot_sig_install();
+    rot_item item = {0};
+    int rc = capture(opts, cfg, &item);
+    rot_sig_close();
+    if (rc != 0) {
+        return rc;
+    }
+    (void)rot_clipboard_copy(&item, mode, true);
+    if (opts->notify_set ? opts->notify : cfg->snip_notify) {
+        rot_notify_snip();
+    }
+    if (opts->save && !rot_recent_save(cfg, &item, NULL)) {
+        fprintf(stderr, "rotulus: permanent save failed, recent snip retained\n");
+        rc = 2;
+    }
+    puts(opts->print_json ? json_object_to_json_string_ext(item.record, JSON_C_TO_STRING_PLAIN) : item.path);
+    json_object_put(item.record);
+    return fflush(stdout) == 0 && !ferror(stdout) ? rc : 2;
+}
+
+bool rot_prepare_replace(rot_cli_opts *opts, const rot_config *cfg, rot_origin *origin) {
+    rot_store store = {0};
+    if (!rot_store_open(&store, cfg)) {
+        return false;
+    }
+    rot_item *item = rot_store_find(&store, opts->replaces);
+    bool ok = item && !strcmp(rot_item_string(item, "kind"), "snip");
+    if (ok) {
+        const char *geometry = rot_item_string(item, "geometry");
+        rot_rect rect = {0};
+        ok = rot_cli_parse_geometry(geometry, &rect) && strlen(geometry) < sizeof origin->geometry &&
+             (!opts->geometry || !strcmp(opts->geometry, geometry));
+        if (ok) {
+            memcpy(origin->geometry, geometry, strlen(geometry) + 1);
+            memcpy(origin->replaces, item->id, sizeof origin->replaces);
+            opts->geometry = origin->geometry;
+            opts->replaces = origin->replaces;
+        }
+    }
+    rot_store_close(&store);
+    return ok;
+}
+
+static bool same_pixels(const rot_row_source *saved, const rot_frame *frame) {
+    if (saved->width != frame->width || saved->height != frame->height) {
+        return false;
+    }
+    rot_row_source fresh = rot_cli_frame_row_source(frame);
+    size_t stride = (size_t)frame->width * 4;
+    uint8_t *rows = calloc(2, stride);
+    if (!rows) {
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t y = 0; y < frame->height; y++) {
+        if (saved->read(saved->context, y, 1, rows, stride) != ROT_OK ||
+            fresh.read(fresh.context, y, 1, rows + stride, stride) != ROT_OK || memcmp(rows, rows + stride, stride)) {
+            ok = false;
+            break;
+        }
+    }
+    free(rows);
+    return ok;
+}
+
+bool rot_matches_snip(const rot_config *cfg, const rot_origin *origin, const rot_frame *frame) {
+    rot_store store = {0};
+    if (!rot_store_open(&store, cfg)) {
+        return false;
+    }
+    rot_item *item = rot_store_find(&store, origin->replaces);
+    bool match = item && origin->outputs[0] && !strcmp(origin->outputs, rot_item_string(item, "outputs")) &&
+                 !strcmp(origin->geometry, rot_item_string(item, "geometry")) &&
+                 origin->scale == json_object_get_double(json_object_object_get(item->record, "scale"));
+    char path[4096];
+    if (match) {
+        memcpy(path, item->path, strlen(item->path) + 1);
+    }
+    rot_store_close(&store);
+    if (!match) {
+        return false;
+    }
+    rot_picture *pic = NULL;
+    rot_row_source saved = {0};
+    if (rot_picture_open(path, &pic, &saved) != ROT_OK) {
+        return false;
+    }
+    match = same_pixels(&saved, frame);
+    rot_picture_close(pic);
+    return match;
+}

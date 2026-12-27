@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
@@ -25,10 +26,15 @@ enum {
     CMD_STATUS = 1U << 4,
     CMD_UNMARK = 1U << 5,
     CMD_DOCTOR = 1U << 6,
+    CMD_SNIP = 1U << 7,
+    CMD_RECENT = 1U << 8,
+    CMD_CONFIG = 1U << 9,
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
-#define CMD_ALL (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR)
+#define CMD_ALL                                                                                                        \
+    (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
+     CMD_CONFIG)
 
 typedef enum opt_id {
     OPT_CONFIG = 0,
@@ -54,6 +60,12 @@ typedef enum opt_id {
     OPT_MARKS,
     OPT_NO_MARKS,
     OPT_LEGACY_BOOL,
+    OPT_SCREEN,
+    OPT_MONITOR,
+    OPT_BOXES,
+    OPT_SAVE,
+    OPT_COPY,
+    OPT_REPLACES,
 } opt_id;
 
 typedef struct opt_spec {
@@ -64,10 +76,15 @@ typedef struct opt_spec {
 } opt_spec;
 
 static const opt_spec OPT_TABLE[] = {
+    {.name = "--monitor", .id = OPT_MONITOR, .takes_value = true, .cmds = CMD_SNIP},
+    {.name = "--screen", .id = OPT_SCREEN, .cmds = CMD_SNIP},
+    {.name = "--boxes", .id = OPT_BOXES, .takes_value = true, .cmds = CMD_SNIP},
+    {.name = "--save", .id = OPT_SAVE, .cmds = CMD_SNIP},
+    {.name = "--replaces", .id = OPT_REPLACES, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--config", .id = OPT_CONFIG, .takes_value = true, .cmds = CMD_ALL},
-    {.name = "--geometry", .id = OPT_GEOMETRY, .takes_value = true, .cmds = CMD_CAPTURE},
-    {.name = "-o", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
-    {.name = "--output", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
+    {.name = "--geometry", .id = OPT_GEOMETRY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP},
+    {.name = "-o", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK | CMD_RECENT},
+    {.name = "--output", .id = OPT_OUTPUT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK | CMD_RECENT},
     {.name = "--format", .id = OPT_FORMAT, .takes_value = true, .cmds = CMD_CAPTURE | CMD_UNMARK},
     {.name = "--strips-dir", .id = OPT_STRIPS_DIR, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--strip-max-height", .id = OPT_STRIP_MAX_HEIGHT, .takes_value = true, .cmds = CMD_CAPTURE},
@@ -78,7 +95,7 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--overlay-color", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-colour", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-width", .id = OPT_OVERLAY_WIDTH, .takes_value = true, .cmds = CMD_SCROLL},
-    {.name = "--copy", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
+    {.name = "--copy", .id = OPT_COPY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--storage", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--memory-limit-mib", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--polarity", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
@@ -86,9 +103,9 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--min-shift", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--foreground", .id = OPT_FOREGROUND, .takes_value = false, .cmds = CMD_SCROLL},
     {.name = "--no-session", .id = OPT_NO_SESSION, .takes_value = false, .cmds = CMD_SCROLL},
-    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE},
-    {.name = "--notify", .id = OPT_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE},
-    {.name = "--no-notify", .id = OPT_NO_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE},
+    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_RECENT},
+    {.name = "--notify", .id = OPT_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
+    {.name = "--no-notify", .id = OPT_NO_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--overlay", .id = OPT_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
     {.name = "--no-overlay", .id = OPT_NO_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
     {.name = "--marks", .id = OPT_MARKS, .takes_value = false, .cmds = CMD_SCROLL},
@@ -98,7 +115,7 @@ static const opt_spec OPT_TABLE[] = {
 };
 
 void rot_cli_print_usage(void) {
-    puts("usage: rotulus <shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
+    puts("usage: rotulus <snip|recent|config|shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
          "  rotulus --version            print the release version\n"
          "  rotulus -h | --help          show this help\n"
          "  rotulus scroll               start a capture or finish the active one\n"
@@ -122,7 +139,16 @@ void rot_cli_print_usage(void) {
          "  --no-session                 skip global session tracking (--foreground or --duration)\n"
          "  --overlay / --no-overlay     enable or disable the capture border overlay\n"
          "  --overlay-color HEX          border colour (#RRGGBB or #RRGGBBAA)\n"
-         "  --overlay-width PX           border width in pixels (1..64)");
+         "  --overlay-width PX           border width in pixels (1..64)\n"
+         "\nsnip, recent and config:\n"
+         "  rotulus snip [--geometry REGION | --monitor NAME | --screen | --boxes FILE|-] [--json]\n"
+         "    Select with slurp by default. --boxes reads X,Y WxH [label] lines.\n"
+         "    --copy image|path|none (default image), --no-notify, --save for a permanent copy\n"
+         "  rotulus recent list|clear or recent path|save|copy|remove|protect ID [--json]\n"
+         "    ID accepts last. save accepts -o PATH. protect holds a dropped file for five minutes.\n"
+         "  rotulus config get KEY | config set KEY VALUE (e.g. snip.copy, recent.max_mb)\n"
+         "  Snips and scrolls without -o or output.directory are temporary PNGs (24 hours, 500 MB).\n"
+         "  scroll --replaces ID reuses the region and replaces a snip only on an exact match.");
 }
 
 static bool parse_i32_prefix(const char **p, int32_t *out) {
@@ -248,6 +274,15 @@ static bool parse_u32_min(const char *s, uint32_t min_val, uint32_t *out) {
 }
 
 static uint32_t command_bit(const char *cmd) {
+    if (!strcmp(cmd, "snip")) {
+        return CMD_SNIP;
+    }
+    if (!strcmp(cmd, "recent")) {
+        return CMD_RECENT;
+    }
+    if (!strcmp(cmd, "config")) {
+        return CMD_CONFIG;
+    }
     if (strcmp(cmd, "shot") == 0) {
         return CMD_SHOT;
     }
@@ -281,8 +316,36 @@ static const opt_spec *find_opt_spec(const char *arg) {
     return NULL;
 }
 
+static int apply_format(const char *val, rot_cli_opts *opts) {
+    rot_image_format check = ROT_FMT_AUTO;
+    if (!rot_cli_parse_format(val, &check)) {
+        fprintf(stderr, "rotulus: invalid --format: %s (expected auto, png, or jxl)\n", val);
+        return 2;
+    }
+    opts->format_str = val;
+    return 0;
+}
+
 static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opts) {
     switch (spec->id) {
+    case OPT_MONITOR:
+        opts->monitor = val;
+        return 0;
+    case OPT_SCREEN:
+        opts->screen = true;
+        return 0;
+    case OPT_BOXES:
+        opts->boxes = val;
+        return 0;
+    case OPT_COPY:
+        opts->copy = val;
+        return 0;
+    case OPT_SAVE:
+        opts->save = true;
+        return 0;
+    case OPT_REPLACES:
+        opts->replaces = val;
+        return 0;
     case OPT_CONFIG:
         opts->config_path = val;
         return 0;
@@ -292,15 +355,8 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
     case OPT_OUTPUT:
         opts->output = val;
         return 0;
-    case OPT_FORMAT: {
-        rot_image_format check = ROT_FMT_AUTO;
-        if (!rot_cli_parse_format(val, &check)) {
-            fprintf(stderr, "rotulus: invalid --format: %s (expected auto, png, or jxl)\n", val);
-            return 2;
-        }
-        opts->format_str = val;
-        return 0;
-    }
+    case OPT_FORMAT:
+        return apply_format(val, opts);
     case OPT_STRIPS_DIR:
         opts->strips_dir = val;
         return 0;
@@ -346,28 +402,19 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
         opts->print_json = true;
         return 0;
     case OPT_NOTIFY:
-        opts->notify_set = true;
-        opts->notify = true;
-        return 0;
     case OPT_NO_NOTIFY:
         opts->notify_set = true;
-        opts->notify = false;
+        opts->notify = spec->id == OPT_NOTIFY;
         return 0;
     case OPT_OVERLAY:
-        opts->overlay_set = true;
-        opts->overlay = true;
-        return 0;
     case OPT_NO_OVERLAY:
         opts->overlay_set = true;
-        opts->overlay = false;
+        opts->overlay = spec->id == OPT_OVERLAY;
         return 0;
     case OPT_MARKS:
-        opts->marks_set = true;
-        opts->marks = true;
-        return 0;
     case OPT_NO_MARKS:
         opts->marks_set = true;
-        opts->marks = false;
+        opts->marks = spec->id == OPT_MARKS;
         return 0;
     case OPT_LEGACY_VAL:
     case OPT_LEGACY_BOOL:
@@ -437,10 +484,22 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
             opts.positional = a;
             continue;
         }
+        if ((cmd_bit == CMD_RECENT || cmd_bit == CMD_CONFIG) && !opts.argument) {
+            opts.argument = a;
+            continue;
+        }
+        if (cmd_bit == CMD_CONFIG && !opts.value) {
+            opts.value = a;
+            continue;
+        }
         fprintf(stderr, "rotulus: unexpected argument: %s\n", a);
         return 2;
     }
 
+    if ((opts.geometry != NULL) + (opts.monitor != NULL) + (opts.boxes != NULL) + opts.screen > 1) {
+        fprintf(stderr, "rotulus: choose only one snip region\n");
+        return 2;
+    }
     if (opts.foreground && opts.has_duration) {
         fprintf(stderr, "rotulus: --foreground and --duration cannot be used together\n");
         return 2;
@@ -505,7 +564,7 @@ static bool read_slurp_pipe(int fd, char *buf, size_t cap, size_t *out_total, bo
     }
 }
 
-rot_slurp_status rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out) {
+rot_slurp_status rot_cli_resolve_slurp(bool snip, const char *boxes, char *buf, size_t cap, rot_rect *out) {
     if (buf == NULL || cap < 2U || out == NULL) {
         return ROT_SLURP_ERROR;
     }
@@ -525,7 +584,20 @@ rot_slurp_status rot_cli_resolve_slurp(char *buf, size_t cap, rot_rect *out) {
             _exit(126);
         }
         close(pipe_fds[1]);
-        execlp("slurp", "slurp", "-f", "%x,%y %wx%h", (char *)NULL);
+        if (boxes) {
+            int input = !strcmp(boxes, "-") ? STDIN_FILENO : open(boxes, O_RDONLY);
+            if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
+                _exit(126);
+            }
+            if (input != STDIN_FILENO) {
+                close(input);
+            }
+            execlp("slurp", "slurp", "-r", "-w", "0", "-s", "#00000000", "-f", "%x,%y %wx%h", (char *)NULL);
+        } else if (snip) {
+            execlp("slurp", "slurp", "-w", "0", "-s", "#00000000", "-f", "%x,%y %wx%h", (char *)NULL);
+        } else {
+            execlp("slurp", "slurp", "-f", "%x,%y %wx%h", (char *)NULL);
+        }
         _exit(errno == ENOENT ? 127 : 126);
     }
     close(pipe_fds[1]);
