@@ -208,7 +208,10 @@ def check_damage(reference):
         elif damage == "sequence":
             (STORE / ".sequence").write_bytes(b"bad")
         elif damage == "future":
-            record.write_text('{"schema":"rotulus/item-2"}')
+            # A running shelf reads the store, so replace the record in one step as rotulus does.
+            staged = path.parent / ".item-future"
+            staged.write_text('{"schema":"rotulus/item-2"}')
+            staged.replace(record)
         else:
             stray = STORE / ".pending-9999999999999999999"
             stray.write_text("stray")
