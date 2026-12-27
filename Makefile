@@ -99,12 +99,14 @@ STREAM_PUBLIC_SYMS = rot_wl_open rot_wl_close rot_wl_capabilities rot_wl_resolve
 	rot_screen_stream_prepare_poll rot_screen_stream_finish_poll rot_screen_stream_cancel_poll
 ALL_PUBLIC_SYMS = $(BASE_PUBLIC_SYMS) $(IO_PUBLIC_SYMS) $(PAGE_PUBLIC_SYMS) $(STREAM_PUBLIC_SYMS)
 
-CLI_CFLAGS = $(shell pkg-config --cflags jansson libcrypto)
+CLI_CFLAGS = -Iproviders $(shell pkg-config --cflags jansson libcrypto)
 CLI_DEPS = $(shell pkg-config --libs jansson libcrypto)
-CLI_UNIT_SRCS = src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
+CLI_UNIT_SRCS = providers/provider_client.c providers/wire.c \
+	src/store.c src/config_edit.c src/cli_recent.c src/clipboard.c \
 	src/config.c src/session.c src/cli_signals.c src/cli_opts.c src/cli_output.c src/cli_unmark.c
-CLI_SRCS = $(CLI_UNIT_SRCS) src/overlay.c src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
+CLI_SRCS = $(CLI_UNIT_SRCS) src/cli_text.c src/text_provider.c src/overlay.c src/cli_snip.c src/cli_capture.c src/main.c
+CLI_HDRS = providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h \
+	src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
 	src/cli_unmark.h src/cli_capture.h
@@ -378,8 +380,13 @@ clean:
 
 .PHONY: providers provider-check provider-test accuracy provider-install
 all: providers
-check: provider-test
+check: provider-test text-test
 install: provider-install
+
+.PHONY: text-test
+text-test: build/rotulus build/rotulus.asan
+	python3 tests/test_text.py build/rotulus
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_text.py build/rotulus.asan
 
 PKG_CONFIG ?= pkg-config
 PROVIDER_MISSING := $(strip $(foreach module,jansson libarchive openssl,$(shell $(PKG_CONFIG) --exists $(module) || echo $(module))))

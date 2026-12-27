@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "cli_signals.h"
+#include "provider_client.h"
 
 enum {
     CMD_SHOT = 1U << 0,
@@ -29,12 +30,13 @@ enum {
     CMD_SNIP = 1U << 7,
     CMD_RECENT = 1U << 8,
     CMD_CONFIG = 1U << 9,
+    CMD_TEXT = 1U << 10,
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
 #define CMD_ALL                                                                                                        \
     (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
-     CMD_CONFIG)
+     CMD_CONFIG | CMD_TEXT)
 
 typedef enum opt_id {
     OPT_CONFIG = 0,
@@ -65,6 +67,11 @@ typedef enum opt_id {
     OPT_BOXES,
     OPT_SAVE,
     OPT_COPY,
+    OPT_TEXT,
+    OPT_LANG,
+    OPT_PROVIDER,
+    OPT_PROVIDERS,
+    OPT_ENABLE,
     OPT_REPLACES,
 } opt_id;
 
@@ -95,7 +102,12 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--overlay-color", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-colour", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-width", .id = OPT_OVERLAY_WIDTH, .takes_value = true, .cmds = CMD_SCROLL},
-    {.name = "--copy", .id = OPT_COPY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP},
+    {.name = "--copy", .id = OPT_COPY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_TEXT},
+    {.name = "--text", .id = OPT_TEXT, .cmds = CMD_SNIP},
+    {.name = "--lang", .id = OPT_LANG, .takes_value = true, .cmds = CMD_SNIP | CMD_TEXT},
+    {.name = "--provider", .id = OPT_PROVIDER, .takes_value = true, .cmds = CMD_SNIP | CMD_TEXT},
+    {.name = "--providers", .id = OPT_PROVIDERS, .cmds = CMD_TEXT},
+    {.name = "--enable", .id = OPT_ENABLE, .cmds = CMD_TEXT},
     {.name = "--storage", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--memory-limit-mib", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--polarity", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
@@ -103,7 +115,7 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--min-shift", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--foreground", .id = OPT_FOREGROUND, .takes_value = false, .cmds = CMD_SCROLL},
     {.name = "--no-session", .id = OPT_NO_SESSION, .takes_value = false, .cmds = CMD_SCROLL},
-    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_RECENT},
+    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_RECENT | CMD_TEXT},
     {.name = "--notify", .id = OPT_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--no-notify", .id = OPT_NO_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--overlay", .id = OPT_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
@@ -115,7 +127,7 @@ static const opt_spec OPT_TABLE[] = {
 };
 
 void rot_cli_print_usage(void) {
-    puts("usage: rotulus <snip|recent|config|shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
+    puts("usage: rotulus <snip|recent|text|config|shot|scroll|finish|cancel|status|unmark|doctor> [options]\n"
          "  rotulus --version            print the release version\n"
          "  rotulus -h | --help          show this help\n"
          "  rotulus scroll               start a capture or finish the active one\n"
@@ -140,6 +152,12 @@ void rot_cli_print_usage(void) {
          "  --overlay / --no-overlay     enable or disable the capture border overlay\n"
          "  --overlay-color HEX          border colour (#RRGGBB or #RRGGBBAA)\n"
          "  --overlay-width PX           border width in pixels (1..64)\n"
+         "\ntext recognition:\n"
+         "  rotulus text [ID|FILE] [--copy] [--json] [--lang ja,zh,ko] [--provider ID/VARIANT]\n"
+         "    Read the last capture, a recent ID or a PNG. snip --text accepts the same options.\n"
+         "    --copy copies text. --json prints the provider result. Local by default.\n"
+         "  rotulus text --providers [--json]   list offers, readiness and refused manifests\n"
+         "  rotulus text --enable [ID/VARIANT]  explicitly enable the selected offer\n"
          "\nsnip, recent and config:\n"
          "  rotulus snip [--geometry REGION | --monitor NAME | --screen | --boxes FILE|-] [--json]\n"
          "    Select with slurp by default. --boxes reads X,Y WxH [label] lines.\n"
@@ -274,6 +292,9 @@ static bool parse_u32_min(const char *s, uint32_t min_val, uint32_t *out) {
 }
 
 static uint32_t command_bit(const char *cmd) {
+    if (!strcmp(cmd, "text")) {
+        return CMD_TEXT;
+    }
     if (!strcmp(cmd, "snip")) {
         return CMD_SNIP;
     }
@@ -326,6 +347,23 @@ static int apply_format(const char *val, rot_cli_opts *opts) {
     return 0;
 }
 
+static int apply_rate(const opt_spec *spec, const char *val, rot_cli_opts *opts) {
+    bool duration = spec->id == OPT_DURATION;
+    double v;
+    if (!parse_double_strict(val, &v) || v < 0 || (duration && v == 0)) {
+        fprintf(stderr, "rotulus: invalid %s: %s\n", spec->name, val);
+        return 2;
+    }
+    if (duration) {
+        opts->duration = v;
+        opts->has_duration = true;
+    } else {
+        opts->fps = v;
+        opts->fps_set = true;
+    }
+    return 0;
+}
+
 static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opts) {
     switch (spec->id) {
     case OPT_MONITOR:
@@ -336,6 +374,21 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
         return 0;
     case OPT_BOXES:
         opts->boxes = val;
+        return 0;
+    case OPT_TEXT:
+        opts->text = true;
+        return 0;
+    case OPT_PROVIDER:
+        opts->provider = val;
+        return 0;
+    case OPT_LANG:
+        opts->languages = val;
+        return 0;
+    case OPT_PROVIDERS:
+        opts->providers = true;
+        return 0;
+    case OPT_ENABLE:
+        opts->enable = true;
         return 0;
     case OPT_COPY:
         opts->copy = val;
@@ -373,19 +426,8 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
         opts->ready_file = val;
         return 0;
     case OPT_DURATION:
-        if (!parse_double_strict(val, &opts->duration) || opts->duration <= 0.0) {
-            fprintf(stderr, "rotulus: invalid --duration: %s\n", val);
-            return 2;
-        }
-        opts->has_duration = true;
-        return 0;
     case OPT_FPS:
-        if (!parse_double_strict(val, &opts->fps) || opts->fps < 0.0) {
-            fprintf(stderr, "rotulus: invalid --fps: %s\n", val);
-            return 2;
-        }
-        opts->fps_set = true;
-        return 0;
+        return apply_rate(spec, val, opts);
     case OPT_OVERLAY_COLOR:
         opts->overlay_color_str = val;
         return 0;
@@ -421,6 +463,27 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
         return 0;
     }
     return 2;
+}
+
+static bool valid_text_options(const rot_cli_opts *opts, uint32_t cmd_bit) {
+    if ((cmd_bit == CMD_SNIP && !opts->text && (opts->provider || opts->languages || opts->copy_text)) ||
+        (opts->text && opts->copy) ||
+        (opts->providers && (opts->enable || opts->copy_text || opts->languages || opts->positional)) ||
+        (opts->enable && (opts->copy_text || opts->print_json || (opts->positional && opts->provider)))) {
+        return false;
+    }
+    const char *pin = opts->enable && opts->positional ? opts->positional : opts->provider;
+    if (pin && (!*pin || !provider_valid_pin(pin))) {
+        return false;
+    }
+    if (opts->languages) {
+        json_t *tags = provider_languages(opts->languages);
+        if (!tags) {
+            return false;
+        }
+        json_decref(tags);
+    }
+    return true;
 }
 
 int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
@@ -468,6 +531,12 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
                 return 2;
             }
             const char *val = NULL;
+            bool bare_copy = spec->id == OPT_COPY &&
+                             (cmd_bit == CMD_TEXT || (cmd_bit == CMD_SNIP && (i + 1 == argc || argv[i + 1][0] == '-')));
+            if (bare_copy) {
+                opts.copy_text = true;
+                continue;
+            }
             if (spec->takes_value) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "rotulus: %s requires an argument\n", a);
@@ -496,6 +565,10 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
         return 2;
     }
 
+    if ((cmd_bit == CMD_SNIP || cmd_bit == CMD_TEXT) && !valid_text_options(&opts, cmd_bit)) {
+        fprintf(stderr, "rotulus: invalid text options (see --help)\n");
+        return 2;
+    }
     if ((opts.geometry != NULL) + (opts.monitor != NULL) + (opts.boxes != NULL) + opts.screen > 1) {
         fprintf(stderr, "rotulus: choose only one snip region\n");
         return 2;

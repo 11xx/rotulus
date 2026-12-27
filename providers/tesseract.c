@@ -233,6 +233,7 @@ static bool row(transcript *t, char *line, ocr_input in) {
 }
 
 const char *ocr_read(ocr_input in, json_t *result) {
+    ocr_progress(in, "recognizing");
     if (!json_object_size(packs)) {
         return "not-enabled";
     }

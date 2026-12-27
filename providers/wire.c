@@ -1,10 +1,47 @@
+#define _GNU_SOURCE
 #include "wire.h"
 
+#include <errno.h>
+#include <grp.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include <openssl/evp.h>
+
+static bool private_group(gid_t gid) {
+    if (gid != getgid()) {
+        return false;
+    }
+    struct group *group = getgrgid(gid);
+    struct passwd *user = getpwuid(getuid());
+    if (!group || !user || user->pw_gid != gid) {
+        return false;
+    }
+    for (char **member = group->gr_mem; *member; member++) {
+        if (strcmp(*member, user->pw_name)) {
+            return false;
+        }
+    }
+    /* Primary members need not appear in gr_mem. */
+    setpwent();
+    errno = 0;
+    while ((user = getpwent())) {
+        if (user->pw_gid == gid && user->pw_uid != getuid()) {
+            break;
+        }
+        errno = 0;
+    }
+    bool alone = !user && !errno;
+    endpwent();
+    return alone;
+}
+
+bool wire_writable_by_others(const struct stat *st) {
+    return (st->st_mode & 002) || ((st->st_mode & 020) && !private_group(st->st_gid));
+}
 
 const char *wire_string(const json_t *obj, const char *key) {
     const char *s = json_string_value(json_object_get(obj, key));

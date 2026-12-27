@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "provider_client.h"
+
 rot_config rot_config_default(void) {
     return (rot_config){
         .fps = 60.0,
@@ -23,6 +25,7 @@ rot_config rot_config_default(void) {
         .marks = true,
         .snip_copy = ROT_COPY_IMAGE,
         .snip_notify = true,
+        .text_ask_download = true,
         .max_age_hours = 24,
         .max_mb = 500,
     };
@@ -290,6 +293,34 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     }
     if (strcmp(section, "output") == 0) {
         return apply_output_kv(cfg, key, val, err_buf, err_cap);
+    }
+    if (!strcmp(section, "text")) {
+        if (!strcmp(key, "languages")) {
+            json_t *tags = provider_languages(val);
+            if (!tags || strlen(val) >= sizeof cfg->text_languages) {
+                json_decref(tags);
+                set_err(err_buf, err_cap, "invalid text.languages (comma-separated tags)", val);
+                return false;
+            }
+            json_decref(tags);
+            memcpy(cfg->text_languages, val, strlen(val) + 1);
+            return true;
+        }
+        if (!strcmp(key, "provider")) {
+            if (strlen(val) >= sizeof cfg->text_provider || !provider_valid_pin(val)) {
+                set_err(err_buf, err_cap, "invalid text.provider (ID/VARIANT)", val);
+                return false;
+            }
+            memcpy(cfg->text_provider, val, strlen(val) + 1);
+            return true;
+        }
+        if (!strcmp(key, "ask_download")) {
+            if (!parse_bool_val(val, &cfg->text_ask_download)) {
+                set_err(err_buf, err_cap, "invalid text.ask_download (true or false)", val);
+                return false;
+            }
+            return true;
+        }
     }
     if (strcmp(section, "snip") == 0) {
         if (strcmp(key, "copy") == 0 && !rot_parse_copy(val, &cfg->snip_copy)) {

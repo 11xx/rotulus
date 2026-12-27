@@ -6,9 +6,11 @@
 #include "cli_opts.h"
 #include "cli_recent.h"
 #include "cli_snip.h"
+#include "cli_text.h"
 #include "cli_unmark.h"
 #include "config.h"
 #include "config_edit.h"
+#include "text_provider.h"
 
 static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out) {
     char err_buf[256] = "";
@@ -45,6 +47,9 @@ int main(int argc, char **argv) {
     bool config = !strcmp(opts.cmd, "config");
     bool recent = !strcmp(opts.cmd, "recent");
     if (config && opts.positional && !strcmp(opts.positional, "set") && opts.argument && opts.value) {
+        if (!strcmp(opts.argument, "text.provider") && *opts.value) {
+            rot_text_pin_notice(opts.value);
+        }
         rot_config updated = {0};
         if (!rot_config_set(opts.config_path, opts.argument, opts.value, &updated)) {
             fprintf(stderr, "rotulus: could not set %s\n", opts.argument);
@@ -53,7 +58,8 @@ int main(int argc, char **argv) {
         rot_store_sweep(&updated);
         return 0;
     }
-    if (!config && !recent && strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
+    bool text = !strcmp(opts.cmd, "text");
+    if (!config && !recent && !text && strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
         fprintf(stderr, "rotulus: unexpected argument %s\n", opts.positional);
         return 2;
     }
@@ -67,6 +73,9 @@ int main(int argc, char **argv) {
         return rot_cmd_recent(&opts, &cfg);
     }
     rot_store_sweep(&cfg);
+    if (text) {
+        return rot_cmd_text(&opts, &cfg, NULL);
+    }
     if (config) {
         if (opts.positional && !strcmp(opts.positional, "get") && opts.argument && !opts.value &&
             rot_config_print(&cfg, opts.argument)) {

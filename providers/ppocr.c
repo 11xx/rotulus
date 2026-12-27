@@ -335,9 +335,11 @@ static bool publish(page *p, json_t *result) {
 }
 
 const char *ocr_read(ocr_input in, json_t *result) {
+    ocr_progress(in, "loading");
     if (!load(in.offer)) {
         return "not-enabled";
     }
+    ocr_progress(in, "recognizing");
     page p = {.lines = calloc(MAX_LINES, sizeof(line))};
     bool ok = p.lines && read_png(in, &p) && publish(&p, result);
     for (int i = 0; i < p.count; i++) {

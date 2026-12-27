@@ -30,6 +30,8 @@ typedef struct rot_origin {
     char replaces[ROT_ID_LEN + 1];
 } rot_origin;
 
+bool rot_digest_file(const char *file, char digest[65], int64_t *bytes);
+
 /* The open store holds the directory lock. Item pointers are borrowed until close. */
 bool rot_store_open(rot_store *store, const rot_config *cfg);
 void rot_store_close(rot_store *store);

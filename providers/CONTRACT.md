@@ -157,7 +157,11 @@ Build `provider_client.c` and `wire.c` with Jansson, libcrypto and pthreads.
 Pass a JSON object to discovery or manifest loading for refused paths and
 their reasons, or NULL to ignore them. Select, then open the chosen mode. Status and enable start immediately.
 For serve, submit params with `provider_call`. Keep the JSON tree immutable
-through the call. While `provider_step` returns `PROVIDER_PENDING`, call
+through the call. Before the first request, `provider_allow_loading` can
+reserve extra milliseconds for one loading phase. The first `loading`
+progress record starts the phase. The next different stage ends it and
+returns unused time. Repeated progress cannot renew the allowance.
+While `provider_step` returns `PROVIDER_PENDING`, call
 `provider_prepare_poll` for the descriptor and timeout, poll, and step again.
 On `PROVIDER_REPLY`, take the terminal object with `provider_take`. Reuse a
 healthy serve session. Call `provider_finish` to send EOF, or `provider_cancel`

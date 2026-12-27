@@ -59,6 +59,11 @@ static bool inspect(ocr_input *in, const char *digest) {
     return ok;
 }
 
+void ocr_progress(ocr_input input, const char *stage) {
+    ocr_emit(json_pack("{s:s,s:s,s:{s:O,s:s}}", "jsonrpc", "2.0", "method", "progress", "params", "id", input.id,
+                       "stage", stage));
+}
+
 static json_t *process(json_t *m, json_t *req) {
     json_t *id = json_object_get(req, "id"), *params = json_object_get(req, "params"),
            *file = json_object_get(params, "input");
@@ -87,7 +92,7 @@ static json_t *process(json_t *m, json_t *req) {
     if (!wire_coverage(langs, json_object_get(offer, "languages"))) {
         return failure(id, -32000, "unsupported-language");
     }
-    ocr_input in = {.path = wire_string(file, "path"), .languages = langs, .offer = offer};
+    ocr_input in = {.id = id, .path = wire_string(file, "path"), .languages = langs, .offer = offer};
     if (strcmp(wire_string(file, "media_type"), "image/png") || !inspect(&in, digest)) {
         return failure(id, -32000, "unsupported-input");
     }
@@ -95,8 +100,6 @@ static json_t *process(json_t *m, json_t *req) {
         json_pack("{s:s,s:{s:s,s:i,s:i},s:{s:s,s:s,s:s},s:O,s:[],s:[],s:s}", "schema", PROVIDER_TEXT, "image", "sha256",
                   digest, "width", in.width, "height", in.height, "provider", "id", wire_string(m, "id"), "version",
                   "1", "variant", variant, "requested", langs, "warnings", "spans", "text", "");
-    ocr_emit(json_pack("{s:s,s:s,s:{s:O,s:s}}", "jsonrpc", "2.0", "method", "progress", "params", "id", id, "stage",
-                       "recognizing"));
     const char *error = ocr_read(in, result);
     if (!error && json_dumpb(result, NULL, 0, JSON_COMPACT) > WIRE_REPLY - WIRE_REQUEST) {
         error = "resource";

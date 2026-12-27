@@ -7,6 +7,7 @@ typedef enum rot_copy_mode {
     ROT_COPY_NONE = 0,
     ROT_COPY_PATH,
     ROT_COPY_IMAGE,
+    ROT_COPY_TEXT,
 } rot_copy_mode;
 
 typedef struct rot_config {
@@ -20,6 +21,9 @@ typedef struct rot_config {
     bool notify;
     rot_copy_mode snip_copy;
     bool snip_notify;
+    char text_languages[1024];
+    char text_provider[258];
+    bool text_ask_download;
     uint32_t max_age_hours;
     uint32_t max_mb;
     bool marks;

@@ -7,6 +7,7 @@ This document specifies the CLI, configuration, signal, strip, library, and JSON
 ## Subcommands
 
 - `snip` selects a region with slurp, publishes a temporary PNG and prints its path. `--json` prints its item record.
+- `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
 - `recent` lists, saves, copies, protects and removes temporary pictures.
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
 - `shot`: capture one region immediately.
@@ -36,6 +37,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[snip]` sets `copy` (`"image"` by default, `"path"` or `"none"`) and `notify` (default `true`).
+- `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
 Use dotted names, for example `rotulus config set snip.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys produce a warning naming the setting and cannot be set through the CLI. An empty `output.directory` means no configured directory.
@@ -82,6 +84,26 @@ If recent publication fails, a snip or temporary scroll saves a permanent PNG un
 The store discards items with unreadable records or missing pictures. Other numbered item schemas remain hidden and count toward the size limit. The store checks retention at startup and admission. Expired items are inaccessible. Physical deletion happens on the next rotulus run. Size pruning removes the oldest eligible items first. The newest picture is retained even if it exceeds the entire budget, with a warning. `protect` reserves five minutes for a recipient to open a dropped file. During that interval even a removed or expired file stays on disk, and the store can exceed its budget. Clipboard managers and permanent files have independent lifetimes.
 
 `scroll --replaces ID` uses the snip's region. An explicit geometry must agree. Scrolling begins with a fresh frame. Only a successful scroll with identical output layout, scale, pixel dimensions and pixels in that first frame replaces the snip. A moved page keeps both captures subject to normal retention. Cancellation and failure leave the snip in place. With a permanent destination, `--replaces` also publishes a recent PNG.
+
+## Recognizing text
+
+```sh
+rotulus text [ID|FILE] [--lang LIST] [--provider ID/VARIANT] [--copy] [--json]
+rotulus snip --text [--lang LIST] [--provider ID/VARIANT] [--copy] [--json]
+rotulus text --providers [--provider ID/VARIANT] [--json]
+rotulus text --enable [ID/VARIANT] [--lang LIST]
+rotulus text --enable --provider ID/VARIANT
+```
+
+The default input is `last`. A 19-digit argument selects a recent ID. Use a path such as `./last` to disambiguate a filename. Only PNG input is accepted. `snip --text` accepts the usual region, save and notification options. It retains the picture and replaces the usual path or item output with recognition output. In this mode `snip.copy` has no effect. A bare `--copy` copies the recognized UTF-8 text using `wl-copy` and still prints output.
+
+Plain output is the provider's text followed by a newline. `--json` prints the complete [text-recognition/1 result](../providers/CONTRACT.md), including any additional provider metadata. Warnings go to standard error, including on a cache hit. Each recent item stores a separate JSON file for each provider, variant, PNG SHA-256 and ordered list of requested languages. Reuse requires a valid result matching the request and image dimensions. Reading a standalone file creates no sidecar.
+
+`--lang ja,zh-Hant,ko` and `--provider ppocr/small` override settings for one invocation. Tags match exactly apart from case. An empty language list leaves the choice to the provider. The first free local PNG offer covering all requested languages wins in discovery order, even if it needs enabling. If no offer covers them all, the first language is required. Other languages supported by that offer stay in order, and standard error names each omission. A pinned provider restricts selection to that variant. Only a pin in settings or `--provider` permits a network offer. Standard error identifies the declared destination before sending the picture.
+
+`--providers` reports variants, languages, state, download size, license and network declarations. In JSON, `providers` is an array of entries with `id`, `name` and `offers`. Each offer includes a `state` and optional `reason`. Network offers without a pin are `unchecked`. Externally managed offers may omit size and license. The `refused` object maps rejected paths to reasons.
+
+Recognition never downloads models. An unready offer produces an enable command on standard error. With no argument, `--enable` uses the same selection as recognition. An explicit variant overrides the configured languages for enablement. Size and license precede progress on standard error. Recognition has a 60-second deadline plus up to 60 seconds for a reported initial loading phase. Cancellation by SIGINT or SIGTERM stops the provider and exits 130. Missing offers, recognition failures and clipboard failures exit 2. A captured picture remains available after a recognition failure.
 
 ## Break Bars (`--marks` / `--no-marks`)
 

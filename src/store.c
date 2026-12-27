@@ -342,7 +342,7 @@ rot_item *rot_store_find(rot_store *store, const char *id) {
     return NULL;
 }
 
-static bool digest_file(const char *file, char digest[65], int64_t *bytes) {
+bool rot_digest_file(const char *file, char digest[65], int64_t *bytes) {
     FILE *fp = fopen(file, "rb");
     if (!fp) {
         return false;
@@ -376,7 +376,7 @@ static bool record_picture(rot_item *item, const rot_origin *origin, const rot_r
                            int64_t now) {
     char digest[65];
     int64_t bytes = 0;
-    if (!digest_file(item->path, digest, &bytes)) {
+    if (!rot_digest_file(item->path, digest, &bytes)) {
         return false;
     }
     item->record = json_pack("{s:s,s:s?,s:s,s:I,s:s,s:s,s:f,s:I,s:I,s:s,s:I,s:s}", "schema", "rotulus/item-1", "id",

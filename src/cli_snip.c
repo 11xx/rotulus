@@ -10,6 +10,7 @@
 #include "cli_output.h"
 #include "cli_recent.h"
 #include "cli_signals.h"
+#include "cli_text.h"
 #include "clipboard.h"
 #include "wayland_capture_internal.h"
 
@@ -198,13 +199,20 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
     if (!item.record) {
         return rc;
     }
-    (void)rot_clipboard_copy(&item, mode, true);
+    if (!opts->text) {
+        (void)rot_clipboard_copy(&item, mode, true);
+    }
     if (opts->notify_set ? opts->notify : cfg->snip_notify) {
         rot_notify_snip();
     }
     if (opts->save && rc == 0 && !rot_recent_save(cfg, &item, NULL)) {
         fprintf(stderr, "rotulus: permanent save failed, recent snip retained\n");
         rc = 2;
+    }
+    if (opts->text) {
+        int text_rc = rot_cmd_text(opts, cfg, &item);
+        json_decref(item.record);
+        return text_rc ? text_rc : rc;
     }
     if (opts->print_json) {
         if (json_dumpf(item.record, stdout, JSON_COMPACT) != 0) {

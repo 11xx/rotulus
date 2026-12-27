@@ -4,6 +4,7 @@
 #include "store.h"
 
 bool rot_clipboard_copy(const rot_item *item, rot_copy_mode mode, bool automatic);
+bool rot_clipboard_text(const char *text);
 void rot_notify_snip(void);
 
 #endif

@@ -20,6 +20,12 @@ typedef struct rot_cli_opts {
     const char *boxes;
     const char *replaces;
     const char *copy;
+    const char *languages;
+    const char *provider;
+    bool text;
+    bool copy_text;
+    bool providers;
+    bool enable;
     bool screen;
     bool save;
     const char *config_path;

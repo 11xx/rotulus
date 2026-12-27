@@ -72,6 +72,18 @@ static void hostile(provider_choice choice, const char *mode, provider_state exp
     provider_close(s);
 }
 
+static void test_loading(provider_choice choice, const char *mode, provider_state expected) {
+    json_array_set_new(json_object_get(choice.manifest, "argv"), 1, json_string(mode));
+    provider_session *s = provider_open(choice, PROVIDER_SERVE, 3000, NULL, NULL);
+    assert(s);
+    provider_allow_loading(s, 1500);
+    json_t *params = json_pack("{s:s}", "variant", "book");
+    assert(provider_call(s, params, 400));
+    assert(drive(s) == expected);
+    json_decref(params);
+    provider_close(s);
+}
+
 static void test_group_access(const char *file) {
     json_t *errors = json_object();
     membership = ALONE;
@@ -130,6 +142,8 @@ int main(int argc, char **argv) {
     assert(s && drive(s) == PROVIDER_REPLY && progress == 1);
     json_decref(provider_take(s));
     provider_close(s);
+    test_loading(c, "load", PROVIDER_REPLY);
+    test_loading(c, "slow", PROVIDER_TIMEOUT);
     hostile(c, "crash", PROVIDER_LOST);
     hostile(c, "twice", PROVIDER_INVALID);
     hostile(c, "id", PROVIDER_INVALID);

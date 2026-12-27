@@ -1,7 +1,9 @@
 import copy
+import grp
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
 import struct
 import subprocess
@@ -196,6 +198,14 @@ def test(home):
     params.update(variant="tiny", languages=["en"], require=[])
     assert invoke("test_ppocr")["error"]["data"]["reason"] == "not-enabled"
     assert not (data / "rotulus").exists()
+    data.chmod(0o777)
+    denied = run("test_ppocr", "enable", method, "tiny", capture_output=True)
+    assert json.loads(denied.stdout)["reason"] == "storage"
+    user = pwd.getpwuid(os.getuid())
+    private = (user.pw_gid == data.stat().st_gid == os.getgid()
+               and not set(grp.getgrgid(user.pw_gid).gr_mem) - {user.pw_name}
+               and not any(p.pw_gid == user.pw_gid and p.pw_uid != user.pw_uid for p in pwd.getpwall()))
+    data.chmod(0o770 if private else 0o700)
     lines = run("test_ppocr", "enable", method, "tiny", capture_output=True).stdout.splitlines()
     assert json.loads(lines[0])["license"] == "MIT" and json.loads(lines[-1])["state"] == "not-enabled"
     assert [p.name for p in (data / "rotulus/text").iterdir()] == [".lock"]

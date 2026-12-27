@@ -1,0 +1,42 @@
+#!/usr/bin/python3
+"""Synthetic text provider used in a disposable data home."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+provider = Path(sys.argv[0]).name
+mode = sys.argv[1]
+with (home / "calls").open("a") as stream:
+    print(provider, mode, file=stream)
+if mode in ("status", "enable"):
+    assert sys.argv[2] == "text-recognition/1"
+    enabled = home / sys.argv[3]
+    if mode == "enable":
+        print(json.dumps(dict(stage="download", done=42, total=42, license="MIT")), flush=True)
+        enabled.touch()
+    if sys.argv[3] == "book" and not enabled.exists():
+        print(json.dumps(dict(state="not-enabled", reason="missing")))
+    else:
+        print(json.dumps(dict(state="ready")))
+    sys.exit()
+
+request = json.loads(sys.stdin.readline())
+args = request["params"]
+image = args["input"]
+data = Path(image["path"]).read_bytes()
+assert image["media_type"] == "image/png" and image["sha256"] == hashlib.sha256(data).hexdigest()
+width, height = struct.unpack(">II", data[16:24])
+if os.getenv("TEXT_HANG"):
+    (home / "pid").write_text(str(os.getpid()))
+    time.sleep(120)
+if os.getenv("TEXT_BAD"):
+    width += 1
+result = dict(schema=request["method"], image=dict(width=width, height=height, sha256=image["sha256"]),
+              provider=dict(id=provider, version="1", variant=args["variant"]), requested=args["languages"],
+              text="猫\n고양이", warnings=["low-confidence"], extra={"keep": True})
+print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)

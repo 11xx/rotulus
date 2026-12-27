@@ -169,7 +169,7 @@ static bool directory(char *dir, bool create) {
         }
         struct stat st;
         if (lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
-            ((st.st_mode & 022) && (size_t)(p - dir) >= strlen(use ? data : home)) ||
+            ((size_t)(p - dir) >= strlen(use ? data : home) && wire_writable_by_others(&st)) ||
             (st.st_uid != getuid() && st.st_uid != 0)) {
             return false;
         }
@@ -188,7 +188,7 @@ static bool join(char *path, const char *dir, const char *name) {
 static bool verified(const char *path, int bytes, const char *hash) {
     struct stat st;
     char digest[65];
-    return !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size == bytes && !(st.st_mode & 022) &&
+    return !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size == bytes && !wire_writable_by_others(&st) &&
            (st.st_uid == getuid() || !st.st_uid) && wire_hash(path, digest) && !strcmp(digest, hash);
 }
 

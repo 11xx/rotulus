@@ -22,6 +22,11 @@ typedef struct provider_choice {
     json_t *offer;
 } provider_choice;
 
+/* Empty language lists and pins select provider defaults. */
+json_t *provider_languages(const char *comma_separated);
+bool provider_valid_pin(const char *pin);
+bool provider_valid_text(json_t *result, json_t *params, const char *id);
+
 /* Optional refused object receives path to diagnostic mappings. */
 json_t *provider_manifest(const char *absolute_path, json_t *refused);
 json_t *provider_discover(json_t *refused);
@@ -48,6 +53,8 @@ typedef void (*provider_progress)(void *user, const json_t *params);
 provider_session *provider_open(provider_choice choice, provider_mode mode, int timeout_ms, provider_progress progress,
                                 void *user);
 bool provider_call(provider_session *session, json_t *params, int timeout_ms);
+/* Allow one reported loading phase on the first call, bounded in milliseconds. */
+void provider_allow_loading(provider_session *session, int limit_ms);
 void provider_cancel(provider_session *session);
 void provider_finish(provider_session *session);
 int provider_prepare_poll(provider_session *session, struct pollfd *fd);

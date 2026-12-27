@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -27,6 +28,8 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
         }
         if (mode == ROT_COPY_IMAGE) {
             execlp("wl-copy", "wl-copy", "--type", "image/png", (char *)NULL);
+        } else if (mode == ROT_COPY_TEXT) {
+            execlp("wl-copy", "wl-copy", "--type", "text/plain;charset=utf-8", (char *)NULL);
         } else if (mode == ROT_COPY_PATH) {
             execlp("wl-copy", "wl-copy", "--type", "text/plain", "--", path, (char *)NULL);
         } else {
@@ -48,6 +51,18 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
                 WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH" : "wl-copy failed");
     }
     return false;
+}
+
+bool rot_clipboard_text(const char *text) {
+    int fd = memfd_create("rotulus-text", MFD_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    size_t len = strlen(text);
+    bool ok =
+        write(fd, text, len) == (ssize_t)len && lseek(fd, 0, SEEK_SET) == 0 && run_helper(fd, ROT_COPY_TEXT, NULL);
+    close(fd);
+    return ok;
 }
 
 void rot_notify_snip(void) {

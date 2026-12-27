@@ -13,7 +13,13 @@ if sys.argv[-1] != "serve":
 if mode == "crash":
     os._exit(42)
 q = json.loads(sys.stdin.readline())
-if mode == "other":
+if mode in ("load", "slow"):
+    for stage in ("loading", "recognizing"):
+        print(json.dumps(dict(jsonrpc="2.0", method="progress", params=dict(id=q["id"], stage=stage))), flush=True)
+        if stage == "loading" or mode == "slow":
+            time.sleep(.55)
+    print(json.dumps(dict(jsonrpc="2.0", id=q["id"], error=dict(code=-32602, message="done"))))
+elif mode == "other":
     print(json.dumps(dict(jsonrpc="2.0", id=q["id"], result=q["method"])))
 elif mode == "hang":
     time.sleep(120)

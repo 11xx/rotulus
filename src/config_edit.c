@@ -28,6 +28,9 @@ static const setting settings[] = {
     {.key = "output.marks"},
     {.key = "snip.copy", .quoted = true},
     {.key = "snip.notify"},
+    {.key = "text.languages", .quoted = true},
+    {.key = "text.provider", .quoted = true},
+    {.key = "text.ask_download"},
     {.key = "recent.max_age_hours"},
     {.key = "recent.max_mb"},
 };
@@ -71,6 +74,12 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->snip_copy == ROT_COPY_IMAGE ? "image" : cfg->snip_copy == ROT_COPY_PATH ? "path" : "none");
     } else if (!strcmp(key, "snip.notify")) {
         puts(cfg->snip_notify ? "true" : "false");
+    } else if (!strcmp(key, "text.languages")) {
+        puts(cfg->text_languages);
+    } else if (!strcmp(key, "text.provider")) {
+        puts(cfg->text_provider);
+    } else if (!strcmp(key, "text.ask_download")) {
+        puts(cfg->text_ask_download ? "true" : "false");
     } else if (!strcmp(key, "recent.max_age_hours")) {
         printf("%u\n", cfg->max_age_hours);
     } else if (!strcmp(key, "recent.max_mb")) {

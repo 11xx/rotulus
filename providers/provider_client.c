@@ -4,11 +4,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,34 +21,6 @@
 #include "wire.h"
 
 enum { MANIFEST_LIMIT = 256 * 1024, MAX_ARGS = 64, MAX_PROGRESS = 4096 };
-
-static bool private_group(gid_t gid) {
-    if (gid != getgid()) {
-        return false;
-    }
-    struct group *group = getgrgid(gid);
-    struct passwd *user = getpwuid(getuid());
-    if (!group || !user || user->pw_gid != gid) {
-        return false;
-    }
-    for (char **member = group->gr_mem; *member; member++) {
-        if (strcmp(*member, user->pw_name)) {
-            return false;
-        }
-    }
-    /* Primary members need not appear in gr_mem. */
-    setpwent();
-    errno = 0;
-    while ((user = getpwent())) {
-        if (user->pw_gid == gid && user->pw_uid != getuid()) {
-            break;
-        }
-        errno = 0;
-    }
-    bool alone = !user && !errno;
-    endpwent();
-    return alone;
-}
 
 static bool reject(json_t *errors, const char *path, const char *format, ...) __attribute__((format(printf, 3, 4)));
 static bool reject(json_t *errors, const char *path, const char *format, ...) {
@@ -100,7 +70,7 @@ static bool trusted(const char *path, bool directory, json_t *errors, const char
             p = buf;
             continue;
         }
-        if ((st.st_mode & 002) || ((st.st_mode & 020) && !private_group(st.st_gid))) {
+        if (wire_writable_by_others(&st)) {
             return reject(errors, key, "%s is writable by others", buf);
         }
         bool dir = end || directory;
@@ -117,6 +87,50 @@ static bool trusted(const char *path, bool directory, json_t *errors, const char
 static bool token(const char *s) {
     return *s && strlen(s) <= 128 &&
            strspn(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-") == strlen(s);
+}
+
+bool provider_valid_pin(const char *pin) {
+    if (!*pin) {
+        return true;
+    }
+    const char *slash = strchr(pin, '/');
+    char id[129];
+    if (!slash || (size_t)(slash - pin) >= sizeof id) {
+        return false;
+    }
+    memcpy(id, pin, (size_t)(slash - pin));
+    id[slash - pin] = 0;
+    return token(id) && token(slash + 1);
+}
+
+json_t *provider_languages(const char *comma_separated) {
+    json_t *tags = json_array();
+    if (!*comma_separated) {
+        return tags;
+    }
+    const char *start = comma_separated;
+    for (;;) {
+        start += strspn(start, " \t");
+        size_t n = strcspn(start, ", \t");
+        if (!n || json_array_append_new(tags, json_stringn(start, n))) {
+            break;
+        }
+        start += n;
+        start += strspn(start, " \t");
+        if (!*start && wire_languages(tags)) {
+            return tags;
+        }
+        if (*start != ',') {
+            break;
+        }
+        start++;
+    }
+    json_decref(tags);
+    return NULL;
+}
+
+bool provider_valid_text(json_t *result, json_t *params, const char *id) {
+    return wire_result(result, params, id);
 }
 
 static const char *offer_error(json_t *o) {
@@ -284,6 +298,8 @@ struct provider_session {
     provider_state state;
     const char *problem;
     int64_t deadline;
+    int loading_limit;
+    int64_t loading_start;
     provider_progress progress;
     void *user;
     json_t *manifest, *offer, *params, *reply;
@@ -463,6 +479,30 @@ bool provider_call(provider_session *s, json_t *params, int timeout_ms) {
     return true;
 }
 
+void provider_allow_loading(provider_session *s, int limit_ms) {
+    if (s->mode == PROVIDER_SERVE && !s->serial && limit_ms > 0) {
+        s->loading_limit = limit_ms;
+    }
+}
+
+static void loading_progress(provider_session *s, const char *stage) {
+    if (s->serial != 1 || !s->loading_limit || s->cancelling) {
+        return;
+    }
+    if (!strcmp(stage, "loading")) {
+        if (!s->loading_start) {
+            s->loading_start = now();
+            s->deadline += s->loading_limit;
+        }
+    } else if (s->loading_start) {
+        int64_t elapsed = now() - s->loading_start;
+        if (elapsed < s->loading_limit) {
+            s->deadline -= s->loading_limit - elapsed;
+        }
+        s->loading_limit = 0;
+    }
+}
+
 void provider_finish(provider_session *s) {
     s->finishing = true;
     if (s->state == PROVIDER_IDLE) {
@@ -498,7 +538,7 @@ int provider_prepare_poll(provider_session *s, struct pollfd *fd) {
         return 0;
     }
     int64_t left = s->deadline - now();
-    return left > 0 ? (int)left : 0;
+    return left > INT_MAX ? INT_MAX : left > 0 ? (int)left : 0;
 }
 
 static const char *accept_line(provider_session *s, json_t *obj) {
@@ -552,6 +592,7 @@ static const char *accept_line(provider_session *s, json_t *obj) {
             (s->mode == PROVIDER_ENABLE && (!done || !total || !*wire_string(progress, "license")))) {
             return "invalid progress stage, counts or license";
         }
+        loading_progress(s, wire_string(progress, "stage"));
         if (s->progress) {
             s->progress(s->user, progress);
         }
