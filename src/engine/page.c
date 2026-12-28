@@ -746,44 +746,13 @@ static rot_status collect_pending_joins(rot_page *page, const rot_match_result *
     return ROT_OK;
 }
 
-static rot_status apply_joins(rot_page *page, const rot_match_result *res, rot_match_hit *out_keep, bool *out_joined) {
-    size_t keep_idx = 0U;
-    for (size_t i = 1U; i < res->hit_count; ++i) {
-        if (res->hits[i].part < res->hits[keep_idx].part) {
-            keep_idx = i;
-        }
-    }
-    rot_match_hit keep_hit = res->hits[keep_idx];
-    rot_part_rec *keep = &page->parts[keep_hit.part];
-
-    pending_join inline_plan[ROT_MATCH_INLINE_HITS];
-    pending_join *plan = inline_plan;
-    if (res->hit_count > ROT_MATCH_INLINE_HITS) {
-        plan = malloc(res->hit_count * sizeof *plan);
-        if (plan == NULL) {
-            return ROT_ERR_NO_MEMORY;
-        }
-    }
-    size_t plan_count = 0U;
-    rot_status st = collect_pending_joins(page, res, keep_idx, plan, &plan_count);
-    if (st == ROT_OK && plan_count > 0U) {
-        st = warm_part(page, keep->id);
-    }
-
-    bool joined_any = false;
-    for (size_t i = 0U; st == ROT_OK && i < plan_count; ++i) {
-        rot_part_rec *drop = &page->parts[plan[i].drop_id];
-        int32_t dx = plan[i].dx;
-        int32_t dy = plan[i].dy;
-        rot_page_invalidate_ref_cache(page);
-        st = rot_canvas_merge(keep->canvas, drop->canvas, dx, dy);
-        if (st != ROT_OK) {
-            break;
-        }
-        st = rot_anchor_index_join_checked(page->index, drop->id, keep->id, dx, dy);
-        if (st != ROT_OK) {
-            break;
-        }
+/* Everything about the joined parts except their pixels, which are in keep by now. */
+static void absorb_parts(rot_page *page, rot_part_rec *keep, const pending_join *joins, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        rot_part_rec *drop = &page->parts[joins[i].drop_id];
+        int32_t dx = joins[i].dx;
+        int32_t dy = joins[i].dy;
+        rot_anchor_index_join(page->index, drop->id, keep->id, dx, dy);
         keep->averaged = keep->averaged || drop->averaged;
         keep->full_rect = false;
         if (drop->min_x + dx < keep->min_x) {
@@ -802,21 +771,7 @@ static rot_status apply_joins(rot_page *page, const rot_match_result *res, rot_m
         drop->canvas = NULL;
         drop->alive = false;
         drop->warm = false;
-        if (page->active_part == drop->id) {
-            page->active_part = keep->id;
-        }
-        joined_any = true;
     }
-
-    if (plan != inline_plan) {
-        free(plan);
-    }
-    if (st != ROT_OK) {
-        return st;
-    }
-    *out_keep = keep_hit;
-    *out_joined = joined_any;
-    return ROT_OK;
 }
 
 static void filter_anchors_by_fixed_cells(rot_page *page) {
@@ -853,8 +808,33 @@ static void filter_anchors_by_fixed_cells(rot_page *page) {
     page->curr_anchors.count = write_idx;
 }
 
-static rot_status place_on_part(rot_page *page, const rot_frame *frame, const rot_match_hit *hit, bool joined,
-                                uint64_t ha, uint64_t hb, rot_page_step *out) {
+static rot_status paint_hit(rot_canvas *canvas, const rot_frame *frame, const rot_match_hit *hit,
+                            const rot_view_quality *q) {
+    return hit->exact ? rot_canvas_paint(canvas, frame, hit->x, hit->y, q)
+                      : rot_canvas_blend(canvas, frame, hit->fx, hit->fy, q);
+}
+
+/* The parts that this frame joins and the frame itself get into the canvas together, or none of them. */
+static rot_status paint_joined(rot_page *page, rot_canvas *canvas, const pending_join *joins, size_t join_count,
+                               const rot_frame *frame, const rot_match_hit *hit, const rot_view_quality *q) {
+    rot_status st = rot_canvas_begin(canvas);
+    if (st != ROT_OK) {
+        return st;
+    }
+    for (size_t i = 0U; st == ROT_OK && i < join_count; ++i) {
+        st = rot_canvas_merge(canvas, page->parts[joins[i].drop_id].canvas, joins[i].dx, joins[i].dy);
+    }
+    if (st == ROT_OK) {
+        st = paint_hit(canvas, frame, hit, q);
+    }
+    rot_canvas_end(canvas, st == ROT_OK);
+    return st;
+}
+
+static rot_status place_on_part(rot_page *page, const rot_frame *frame, const rot_match_hit *hit,
+                                const pending_join *joins, size_t join_count, uint64_t ha, uint64_t hb,
+                                rot_page_step *out) {
+    bool joined = join_count > 0U;
     bool same_part =
         (page->state == ROT_STATE_TRACKING && page->prev_same_part && hit->part == page->active_part && !joined);
     rot_status st = warm_part(page, hit->part);
@@ -885,20 +865,6 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     if (hit->exact) {
         q.fixed = paint_fixed;
     }
-    rot_page_invalidate_ref_cache(page);
-    st = hit->exact ? rot_canvas_paint(part->canvas, frame, hit->x, hit->y, &q)
-                    : rot_canvas_blend(part->canvas, frame, hit->fx, hit->fy, &q);
-    if (st != ROT_OK) {
-        return st;
-    }
-
-    if (same_part && hit->exact) {
-        st = rot_page_refresh_frontier_fixed(page, part, frame, hit->x, hit->y, dx, dy, ref_valid);
-        if (st != ROT_OK) {
-            return st;
-        }
-    }
-
     if (hit->exact) {
         if (page->view_mask_dirty) {
             filter_anchors_by_fixed_cells(page);
@@ -907,6 +873,18 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
         if (st != ROT_OK) {
             return st;
         }
+    }
+    rot_page_invalidate_ref_cache(page);
+    st = joined ? paint_joined(page, part->canvas, joins, join_count, frame, hit, &q)
+                : paint_hit(part->canvas, frame, hit, &q);
+    if (st != ROT_OK) {
+        return st;
+    }
+
+    /* The frame is in the page from here on, so nothing below may refuse it. */
+    absorb_parts(page, part, joins, join_count);
+    if (same_part && hit->exact) {
+        (void)rot_page_refresh_frontier_fixed(page, part, frame, hit->x, hit->y, dx, dy, ref_valid);
     }
 
     page->active_part = hit->part;
@@ -932,6 +910,33 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     refresh_stats(page);
     *out = step;
     return ROT_OK;
+}
+
+static rot_status join_and_place(rot_page *page, const rot_frame *frame, const rot_match_result *res, uint64_t ha,
+                                 uint64_t hb, rot_page_step *out) {
+    size_t keep_idx = 0U;
+    for (size_t i = 1U; i < res->hit_count; ++i) {
+        if (res->hits[i].part < res->hits[keep_idx].part) {
+            keep_idx = i;
+        }
+    }
+    pending_join inline_joins[ROT_MATCH_INLINE_HITS];
+    pending_join *joins = inline_joins;
+    if (res->hit_count > ROT_MATCH_INLINE_HITS) {
+        joins = malloc(res->hit_count * sizeof *joins);
+        if (joins == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
+    }
+    size_t count = 0U;
+    rot_status st = collect_pending_joins(page, res, keep_idx, joins, &count);
+    if (st == ROT_OK) {
+        st = place_on_part(page, frame, &res->hits[keep_idx], joins, count, ha, hb, out);
+    }
+    if (joins != inline_joins) {
+        free(joins);
+    }
+    return st;
 }
 
 /* A view that rests shows the page: what changed in place in the last frame is confirmed by seeing it again. */
@@ -1097,14 +1102,9 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
         if (res.kind == ROT_MATCH_NONE || res.kind == ROT_MATCH_AMBIGUOUS) {
             st = handle_lost_frame(page, frame, curr_mask, res.kind == ROT_MATCH_AMBIGUOUS, ha, hb, out);
         } else if (res.kind == ROT_MATCH_JOIN) {
-            rot_match_hit keep_hit = {0};
-            bool joined = false;
-            st = apply_joins(page, &res, &keep_hit, &joined);
-            if (st == ROT_OK) {
-                st = place_on_part(page, frame, &keep_hit, joined, ha, hb, out);
-            }
+            st = join_and_place(page, frame, &res, ha, hb, out);
         } else {
-            st = place_on_part(page, frame, &res.hits[0], false, ha, hb, out);
+            st = place_on_part(page, frame, &res.hits[0], NULL, 0U, ha, hb, out);
         }
     }
     rot_page_match_result_free(&res);

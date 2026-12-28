@@ -298,11 +298,6 @@ static void verify_tile_exact(rot_canvas *c, int32_t tx, uint8_t tag, bool noisy
     assert(memcmp(got, exp, TILE_BYTES) == 0);
 }
 
-static bool tile_matches_gen(const uint8_t *got, int32_t tx, uint8_t tag, bool noisy, uint8_t *exp) {
-    fill_tile_gen(exp, tx, tag, noisy);
-    return memcmp(got, exp, TILE_BYTES) == 0;
-}
-
 static void paint_tile_row(rot_canvas *c, int32_t tx0, int32_t count, uint8_t tag, uint8_t qval, bool noisy) {
     uint8_t *pix = malloc(TILE_BYTES);
     uint8_t q[ROT_CANVAS_TILE];
@@ -810,32 +805,19 @@ static void run_pread_fault_op(const char *root, int op, io_fail_mode mode, int 
         assert(st == ROT_ERR_IO);
         hits += 1;
 
-        /* Untouched tiles (2..7) are always exact; overlapping tiles (0..1) in paint are tile-atomic. */
-        for (int32_t tx = 2; tx < 8; ++tx) {
+        for (int32_t tx = 0; tx < 8; ++tx) {
             verify_tile_exact(c, tx, 1, false, exp, got);
         }
         if (op == 0) {
-            for (int32_t tx = 0; tx < 2; ++tx) {
-                rot_box bx = {tx * ROT_CANVAS_TILE, 0, (tx + 1) * ROT_CANVAS_TILE, ROT_CANVAS_TILE};
-                assert(rot_canvas_read(c, bx, got, ROT_CANVAS_TILE * 4U) == ROT_OK);
-                assert(tile_matches_gen(got, tx, 1, false, exp) || tile_matches_gen(got, tx, 9, false, exp));
-            }
             assert(rot_canvas_paint(c, &fr, 0, 0, &vq) == ROT_OK);
             verify_tile_exact(c, 0, 9, false, exp, got);
             verify_tile_exact(c, 1, 9, false, exp, got);
         } else if (op == 1) {
             assert(rot_canvas_blend(c, &fr, 0.25, 0.25, &vq) == ROT_OK);
         } else if (op == 2) {
-            for (int32_t tx = 0; tx < 2; ++tx) {
-                verify_tile_exact(c, tx, 1, false, exp, got);
-            }
             assert(rot_canvas_merge(c, src, 8 * ROT_CANVAS_TILE + 41, 0) == ROT_OK);
         } else if (op == 3) {
             assert(rot_canvas_distrust(c, (rot_box){0, 0, 512, 256}) == ROT_OK);
-        } else {
-            for (int32_t tx = 0; tx < 2; ++tx) {
-                verify_tile_exact(c, tx, 1, false, exp, got);
-            }
         }
         rot_canvas_close(src);
         rot_canvas_close(c);
@@ -868,6 +850,152 @@ static void test_spill_folder_on_full_disk(const char *root) {
     assert(rot_canvas_set_memory_budget(c, 0) == ROT_ERR_IO);
     fault_reset();
     rot_canvas_close(c);
+}
+
+enum {
+    SOAK_FROM = -300,
+    SOAK_SIDE = 1100,
+    SOAK_VIEW = 420,
+    SOAK_STEPS = 400,
+};
+
+static uint32_t soak_random(uint32_t *state, uint32_t below) {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    return *state % below;
+}
+
+typedef struct soak_change {
+    uint32_t kind;
+    int32_t x;
+    int32_t y;
+    rot_frame view;
+    rot_view_quality quality;
+    rot_canvas *part;
+} soak_change;
+
+static rot_status soak_apply(rot_canvas *c, const soak_change *ch) {
+    if (ch->kind == 0) {
+        return rot_canvas_paint(c, &ch->view, ch->x, ch->y, &ch->quality);
+    }
+    if (ch->kind == 1) {
+        return rot_canvas_blend(c, &ch->view, ch->x + 0.25, ch->y + 0.5, &ch->quality);
+    }
+    if (ch->kind == 2) {
+        return rot_canvas_merge(c, ch->part, ch->x, ch->y);
+    }
+    rot_status st = rot_canvas_begin(c);
+    if (st != ROT_OK) {
+        return st;
+    }
+    st = rot_canvas_merge(c, ch->part, ch->x, ch->y);
+    if (st == ROT_OK) {
+        st = rot_canvas_paint(c, &ch->view, ch->y, ch->x, &ch->quality);
+    }
+    rot_canvas_end(c, st == ROT_OK);
+    return st;
+}
+
+static void soak_arm(uint32_t *rng) {
+    int nth = 1 + (int)soak_random(rng, 24);
+    switch (soak_random(rng, 5)) {
+    case 0:
+        arm_pwrite(nth, IO_FAIL_ERRNO, ENOSPC);
+        break;
+    case 1:
+        arm_pwrite(nth, IO_FAIL_SHORT_THEN_ERRNO, ENOSPC);
+        break;
+    case 2:
+        arm_pread(nth, IO_FAIL_ERRNO, EIO);
+        break;
+    case 3:
+        arm_alloc(nth);
+        break;
+    default:
+        fault_reset();
+        break;
+    }
+}
+
+static void assert_same_canvas(rot_canvas *a, rot_canvas *b, uint8_t *pa, uint8_t *pb) {
+    rot_box ba = {0};
+    rot_box bb = {0};
+    assert(rot_canvas_bounds(a, &ba) == rot_canvas_bounds(b, &bb));
+    assert(memcmp(&ba, &bb, sizeof ba) == 0);
+    const rot_box all = {SOAK_FROM, SOAK_FROM, SOAK_FROM + SOAK_SIDE, SOAK_FROM + SOAK_SIDE};
+    const size_t pixels = (size_t)SOAK_SIDE * SOAK_SIDE;
+    assert(rot_canvas_read(a, all, pa, SOAK_SIDE * 4U) == ROT_OK);
+    assert(rot_canvas_read(b, all, pb, SOAK_SIDE * 4U) == ROT_OK);
+    assert(memcmp(pa, pb, pixels * 4U) == 0);
+    assert(rot_canvas_read_luma(a, all, pa, pa + pixels, SOAK_SIDE) == ROT_OK);
+    assert(rot_canvas_read_luma(b, all, pb, pb + pixels, SOAK_SIDE) == ROT_OK);
+    assert(memcmp(pa, pb, pixels * 2U) == 0);
+}
+
+/* A change that fails anywhere leaves nothing behind: the canvas equals one that never saw it. */
+static void test_refused_changes_leave_no_trace(const char *root) {
+    const size_t bytes = (size_t)SOAK_SIDE * SOAK_SIDE * 4U;
+    uint8_t *pa = malloc(bytes);
+    uint8_t *pb = malloc(bytes);
+    uint8_t *pix = malloc((size_t)SOAK_VIEW * SOAK_VIEW * 4U);
+    assert(pa != NULL && pb != NULL && pix != NULL);
+    uint8_t row[SOAK_VIEW];
+    uint8_t col[SOAK_VIEW];
+    uint32_t rng = 838U;
+
+    rot_canvas *c = open_budget4(root);
+    rot_canvas *same = NULL;
+    assert(rot_canvas_open(&(rot_canvas_config){.memory_bytes = 64U * TILE_BYTES, .spill_dir = root}, &same) == ROT_OK);
+    size_t refused = 0;
+    for (int step = 0; step < SOAK_STEPS; ++step) {
+        uint32_t tint = soak_random(&rng, 200U);
+        for (uint32_t i = 0; i < SOAK_VIEW * SOAK_VIEW; ++i) {
+            uint32_t v =
+                tint + (i % SOAK_VIEW >> 3) + (i / SOAK_VIEW >> 2) + (step % 5 == 0 ? soak_random(&rng, 50U) : 0U);
+            memset(pix + i * 4U, (int)(v & 255U), 4U);
+        }
+        for (uint32_t i = 0; i < SOAK_VIEW; ++i) {
+            uint32_t edge = i < SOAK_VIEW - i ? i : SOAK_VIEW - i;
+            row[i] = (uint8_t)(edge * (1U + (uint32_t)step % 4U) / 4U);
+            col[i] = (uint8_t)(1U + edge / 2U + tint / 8U);
+        }
+        soak_change ch = {
+            .kind = soak_random(&rng, 4),
+            .x = (int32_t)soak_random(&rng, 500U) - 200,
+            .y = (int32_t)soak_random(&rng, 500U) - 200,
+            .view = {SOAK_VIEW, SOAK_VIEW, SOAK_VIEW * 4U, pix, false},
+            .quality = {.row = row, .column = col},
+        };
+        if (ch.kind >= 2) {
+            ch.part = open_budget4(root);
+            assert(rot_canvas_paint(ch.part, &ch.view, -30, 40, &ch.quality) == ROT_OK);
+        }
+        if (step % 60 == 59) {
+            fault_reset();
+            assert(rot_canvas_set_memory_budget(c, 0) == ROT_OK);
+        } else if (step % 60 == 5) {
+            assert(rot_canvas_set_memory_budget(c, 4U * TILE_BYTES) == ROT_OK);
+        }
+        soak_arm(&rng);
+        rot_status st = soak_apply(c, &ch);
+        fault_reset();
+        if (st == ROT_OK) {
+            assert(soak_apply(same, &ch) == ROT_OK);
+        } else {
+            refused += 1U;
+        }
+        if (st != ROT_OK || step % 8 == 0) {
+            assert_same_canvas(c, same, pa, pb);
+        }
+        rot_canvas_close(ch.part);
+    }
+    assert(refused > SOAK_STEPS / 10 && refused < SOAK_STEPS / 2);
+    rot_canvas_close(same);
+    rot_canvas_close(c);
+    free(pix);
+    free(pb);
+    free(pa);
 }
 
 static void test_rlimit_fsize(const char *root) {
@@ -1088,6 +1216,7 @@ int main(void) {
     test_pwrite_faults_all_ops(root);
     test_pread_faults_all_ops(root);
     test_spill_folder_on_full_disk(root);
+    test_refused_changes_leave_no_trace(root);
     test_rlimit_fsize(root);
     test_zero_pwrite_read_under_enospc(root);
     test_band_reads_fetch_once(root);

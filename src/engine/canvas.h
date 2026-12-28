@@ -47,13 +47,19 @@ rot_status rot_canvas_write_resident(rot_canvas *canvas);
 bool rot_canvas_bounds(const rot_canvas *canvas, rot_box *out);
 rot_canvas_stats rot_canvas_statistics(const rot_canvas *canvas);
 
+/* Paint, blend and merge change everything they cover or, when they fail, nothing. Between begin and end several of them
+ * are one change, which end keeps or takes back. begin writes the resident tiles that only memory holds. */
+rot_status rot_canvas_begin(rot_canvas *canvas);
+void rot_canvas_end(rot_canvas *canvas, bool keep);
+
 /* Writes the view's top left pixel at x, y. A pixel is replaced only by a strictly better sighting. */
 rot_status rot_canvas_paint(rot_canvas *canvas, const rot_frame *view, int32_t x, int32_t y,
                             const rot_view_quality *quality);
 /* Averages a view placed between pixels (Catmull-Rom) with channel-3 sentinels 0/1/2..255. */
 rot_status rot_canvas_blend(rot_canvas *canvas, const rot_frame *view, double x, double y,
                             const rot_view_quality *quality);
-/* Lowers every seen pixel in the box to quality 1, so any later sighting replaces it. */
+/* Lowers every seen pixel in the box to quality 1, so any later sighting replaces it. A failure can leave a part of the
+ * box lowered. Not between begin and end. */
 rot_status rot_canvas_distrust(rot_canvas *canvas, rot_box box);
 /* Paints all of src into dst, moved by dx, dy; the better sighting wins. src is unchanged. */
 rot_status rot_canvas_merge(rot_canvas *dst, rot_canvas *src, int32_t dx, int32_t dy);

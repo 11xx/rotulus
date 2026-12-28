@@ -3,12 +3,14 @@
 #include "engine/page.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 typedef struct rng_state {
     uint64_t s;
@@ -33,6 +35,20 @@ static synth_doc doc_alloc(uint32_t w, uint32_t h) {
     synth_doc d = {.w = w, .h = h, .rgba = calloc((size_t)w * (size_t)h, 4U)};
     assert(d.rgba != NULL);
     return d;
+}
+
+/* Writes to the spill file that still work; 0 for no end. */
+static size_t pwrites_until_full;
+ssize_t __real_pwrite(int fd, const void *buf, size_t count, off_t offset);
+ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset);
+
+ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    if (pwrites_until_full == 1U) {
+        errno = ENOSPC;
+        return -1;
+    }
+    pwrites_until_full -= pwrites_until_full > 0U;
+    return __real_pwrite(fd, buf, count, offset);
 }
 
 static void doc_free(synth_doc *d) {
@@ -1317,6 +1333,89 @@ static void test_fused_shield_and_late_fixed_promotion(void) {
     doc_free(&d);
 }
 
+static size_t opaque_pixels(rot_page *page, rot_row_source *src) {
+    assert(rot_page_finish(page, false, 1.0, src) == ROT_OK);
+    uint8_t *buf = read_whole_source(src);
+    size_t seen = 0;
+    for (size_t i = 0; i < (size_t)src->width * src->height; ++i) {
+        seen += buf[i * 4U + 3U] != 0U;
+    }
+    free(buf);
+    return seen;
+}
+
+/* A frame that the disk refuses is not in the picture, not even in part. */
+static void test_refused_frame_leaves_page(void) {
+    synth_doc d = make_rich_doc(1024, 512, 838, 8);
+    const rot_page_config cfg = {.memory_bytes = 3200000};
+    rot_status st = ROT_ERR_NO_SPACE;
+    size_t nth = 1;
+    for (; st != ROT_OK; ++nth) {
+        rot_page *page = NULL;
+        assert(rot_page_open(&cfg, &page) == ROT_OK);
+        rot_page_step s = {0};
+        rot_frame a = doc_view(&d, 0, 0, 1024, 256);
+        rot_frame b = doc_view(&d, 0, 80, 1024, 256);
+        assert(rot_page_add(page, &a, &s) == ROT_OK);
+        pwrites_until_full = nth;
+        st = rot_page_add(page, &b, &s);
+        assert(st == ROT_OK || st == ROT_ERR_NO_SPACE);
+        rot_row_source src = {0};
+        size_t seen = opaque_pixels(page, &src);
+        uint32_t rows = st == ROT_OK ? 336U : 256U;
+        assert(src.width == 1024U && src.height == rows && !src.has_unseen && seen == (size_t)1024U * rows);
+        assert(rot_page_statistics(page).frames == (st == ROT_OK ? 2U : 1U));
+        pwrites_until_full = 0;
+        rot_page_close(page);
+    }
+    assert(nth > 3U);
+    doc_free(&d);
+}
+
+/* A frame that joins three parts does so entirely or leaves all three as they were. */
+static void test_refused_join_leaves_parts(void) {
+    synth_doc d = make_rich_doc(640, 640, 838, 8);
+    const rot_page_config cfg = {.memory_bytes = 1500000};
+    const uint32_t at[7][2] = {{0, 0}, {0, 20}, {320, 0}, {320, 20}, {160, 320}, {160, 340}, {160, 140}};
+    bool fits = false;
+    size_t nth = 1;
+    for (; !fits; ++nth) {
+        rot_page *page = NULL;
+        assert(rot_page_open(&cfg, &page) == ROT_OK);
+        rot_page_step s = {0};
+        for (size_t i = 0; i < 6U; ++i) {
+            rot_frame f = doc_view(&d, at[i][0], at[i][1], 240, 240);
+            assert(rot_page_add(page, &f, &s) == ROT_OK);
+        }
+        rot_page_live live = {0};
+        rot_page_live_info(page, &live);
+        assert(live.parts == 3U);
+
+        rot_frame bridge = doc_view(&d, at[6][0], at[6][1], 240, 240);
+        pwrites_until_full = nth;
+        rot_status st = rot_page_add(page, &bridge, &s);
+        pwrites_until_full = 0;
+        assert(st == ROT_OK || st == ROT_ERR_NO_SPACE);
+        fits = st == ROT_OK;
+        if (!fits && nth % 2U == 0U) {
+            /* With room again the same frame joins them. */
+            st = rot_page_add(page, &bridge, &s);
+            assert(st == ROT_OK);
+        }
+        rot_page_live_info(page, &live);
+        rot_row_source src = {0};
+        size_t seen = opaque_pixels(page, &src);
+        if (st == ROT_OK) {
+            assert(live.parts == 1U && s.event == ROT_PAGE_JOINED && seen == 211200U);
+        } else {
+            assert(live.parts == 3U && src.width == 240U && src.height == 780U && seen == 187200U);
+        }
+        rot_page_close(page);
+    }
+    assert(nth > 5U);
+    doc_free(&d);
+}
+
 /* A picture that replaces its placeholder on a resting page is confirmed by the next identical frame. */
 static void test_late_image_at_rest(void) {
     synth_doc d = make_rich_doc(240, 240, 707, 12);
@@ -1385,6 +1484,8 @@ int main(void) {
     test_tiny_and_non_mult8_viewports();
     test_multiway_join();
     test_fused_shield_and_late_fixed_promotion();
+    test_refused_frame_leaves_page();
+    test_refused_join_leaves_parts();
     test_late_image_at_rest();
     test_spill_of_finish_counts();
     printf("test_page: all tests passed\n");
