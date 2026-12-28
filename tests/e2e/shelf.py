@@ -506,7 +506,7 @@ def check_pixels(p, client):
     elif LIQUID or WATER:
         beside += [f"{W-240},{H-80} 28x40", f"{W-150},{H-3} 90x3", f"{W-7},{H-90} 7x60"]
     elif SPINES:
-        beside += [f"{W-250},{H-75} 25x32", f"{W-225},{H-75} 12x32"]
+        beside += [f"{W-250},{H-75} 25x32", f"{W-225},{H-75} 12x32", f"{W-27},{H-100} 27x64"]
     clean = []
     for region in beside:
         clear()

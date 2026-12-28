@@ -302,7 +302,7 @@ build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) bu
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
 		-o $@ $(CLI_LINK_LIBS)
 
-build/rotulus.asan: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
+build/rotulus.asan: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS) $(USH_ARCHIVES)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
 		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) $(LIB_SRCS) $(PROTO_OBJS) \
 		-o $@ $(CLI_LINK_LIBS)
@@ -485,7 +485,7 @@ UMBER_SHELL_SOURCE ?= $(HOME)/code/umber-shell
 build/shelf:
 	mkdir -p $@/tests
 
-build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c | build/shelf
+build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c $(USH_ARCHIVES) | build/shelf
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c $(USH_ARCHIVES) Makefile | build/shelf
