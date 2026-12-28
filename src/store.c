@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#define OPENSSL_SUPPRESS_DEPRECATED
 #include "store.h"
 
 #include <dirent.h>
@@ -12,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <openssl/evp.h>
+#include <openssl/sha.h>
 #include "cli_opts.h"
 #include "cli_output.h"
 #include "cli_signals.h"
@@ -347,19 +348,19 @@ bool rot_digest_file(const char *file, char digest[65], int64_t *bytes) {
     if (!fp) {
         return false;
     }
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    bool ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1;
-    unsigned char buf[65536], hash[32];
+    /* The EVP calls would first set up every algorithm of the library, which costs more than most files. */
+    SHA256_CTX ctx;
+    bool ok = SHA256_Init(&ctx) == 1;
+    unsigned char buf[65536], hash[SHA256_DIGEST_LENGTH];
     while (ok) {
         size_t n = fread(buf, 1, sizeof buf, fp);
         if (!n) {
             break;
         }
-        ok = EVP_DigestUpdate(ctx, buf, n) == 1;
+        ok = SHA256_Update(&ctx, buf, n) == 1;
     }
     *bytes = ftello(fp);
-    ok = ok && *bytes > 0 && feof(fp) && !ferror(fp) && EVP_DigestFinal_ex(ctx, hash, NULL) == 1;
-    EVP_MD_CTX_free(ctx);
+    ok = ok && *bytes > 0 && feof(fp) && !ferror(fp) && SHA256_Final(hash, &ctx) == 1;
     fclose(fp);
     if (!ok) {
         return false;
