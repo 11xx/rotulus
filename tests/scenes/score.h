@@ -60,6 +60,7 @@ typedef struct sc_result {
     uint32_t false_joins;
     uint32_t good_joins;
     uint32_t lost_frames;
+    uint32_t clipped_frames; /* placed on a part whose bounds leave some of the frame out */
     double avg_ms;
     double worst_ms;
     double peak_rss_mb;
@@ -68,6 +69,7 @@ typedef struct sc_result {
 } sc_result;
 
 typedef struct sc_part_align {
+    uint32_t part_id;
     uint32_t doc_index;
     int32_t origin_x;
     int32_t origin_y;

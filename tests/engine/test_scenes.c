@@ -30,6 +30,10 @@ typedef enum mock_mode {
     MOCK_DROP_FRAMES,
     MOCK_SNAP_REPEAT,
     MOCK_JOIN_LOWER_KEPT,
+    MOCK_HOLE,
+    MOCK_EXTRA_ROWS,
+    MOCK_EMPTY_ROWS,
+    MOCK_BAD_GLASS,
 } mock_mode;
 
 typedef struct mock_part_buf {
@@ -159,12 +163,12 @@ static bool in_floating_box(const sc_spec *sp, uint32_t x, uint32_t y) {
 static void mock_blend_frame(mock_page_state *m, const rot_frame *frame, double tx, double ty) {
     mock_part_buf *pb = &m->parts[0];
     if (pb->accum == NULL) {
-        pb->x0 = 0;
-        pb->y0 = 0;
-        pb->x1 = (int32_t)m->spec->doc_w;
-        pb->y1 = (int32_t)m->spec->doc_h;
-        pb->w = m->spec->doc_w;
-        pb->h = m->spec->doc_h;
+        for (size_t i = 0; i < sc_scene_frame_count(m->oracle_sc); ++i) {
+            sc_step_truth st = sc_scene_step(m->oracle_sc, i);
+            mock_record_box(pb, (int32_t)floor(st.x), (int32_t)floor(st.y), frame->width, frame->height, i == 0U);
+        }
+        pb->w = (uint32_t)(pb->x1 - pb->x0);
+        pb->h = (uint32_t)(pb->y1 - pb->y0);
         pb->accum = calloc((size_t)pb->w * pb->h * 3U, sizeof *pb->accum);
         pb->weight = calloc((size_t)pb->w * pb->h, sizeof *pb->weight);
         assert(pb->accum != NULL && pb->weight != NULL);
@@ -174,7 +178,7 @@ static void mock_blend_frame(mock_page_state *m, const rot_frame *frame, double 
     float fx = (float)(tx - (double)bx);
     float fy = (float)(ty - (double)by);
     for (uint32_t y = 0; y < frame->height; ++y) {
-        int32_t dy = by + (int32_t)y;
+        int32_t dy = by + (int32_t)y - pb->y0;
         if (dy < 0 || dy >= (int32_t)pb->h) {
             continue;
         }
@@ -182,7 +186,7 @@ static void mock_blend_frame(mock_page_state *m, const rot_frame *frame, double 
         const uint8_t *r0 = frame->pixels + (size_t)y * frame->stride;
         const uint8_t *r1 = (y > 0U) ? (frame->pixels + (size_t)(y - 1U) * frame->stride) : r0;
         for (uint32_t x = 0; x < frame->width; ++x) {
-            int32_t dx = bx + (int32_t)x;
+            int32_t dx = bx + (int32_t)x - pb->x0;
             if (dx < 0 || dx >= (int32_t)pb->w) {
                 continue;
             }
@@ -378,6 +382,7 @@ static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_
     }
     uint32_t cur_y = 0;
     uint32_t rows_above = 0;
+    bool unseen = false;
     uint32_t break_count = m->part_count > 1U ? (uint32_t)(m->part_count - 1U) : 0U;
     uint32_t bar_h = (marks && break_count > 0U) ? rot_mark_height(max_w, scale) : 0U;
     for (size_t k = 0; k < m->part_count; ++k) {
@@ -409,6 +414,30 @@ static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_
         }
         if (m->mode == MOCK_BAD_ALPHA && k == 0U) {
             pb->rgba[10 * pb->w * 4U + 10 * 4U + 3U] = 128U;
+        }
+        if (m->mode == MOCK_HOLE && k == 0U) {
+            sc_step_truth st = sc_scene_step(m->oracle_sc, 0U);
+            size_t x = (size_t)((int32_t)st.x - pb->x0) + m->spec->view_w / 2U;
+            size_t y = (size_t)((int32_t)st.y - pb->y0) + m->spec->view_h / 2U;
+            memset(pb->rgba + (y * pb->w + x) * 4U, 0, 4U);
+        }
+        if (m->mode == MOCK_EMPTY_ROWS && k == 0U) {
+            uint8_t *grown = realloc(pb->rgba, (size_t)pb->w * (pb->h + 200U) * 4U);
+            if (grown == NULL) {
+                return ROT_ERR_NO_MEMORY;
+            }
+            memset(grown + (size_t)pb->w * pb->h * 4U, 0, (size_t)pb->w * 200U * 4U);
+            pb->rgba = grown;
+            pb->h += 200U;
+            pb->y1 += 200;
+        }
+        if (m->mode == MOCK_BAD_GLASS && k == 0U) {
+            for (size_t i = 0; i < (size_t)pb->w * sc_header_height(m->spec->view_h); ++i) {
+                memcpy(pb->rgba + i * 4U, (const uint8_t[4]){255U, 0U, 255U, 255U}, 4U);
+            }
+        }
+        for (size_t i = 0; i < (size_t)pb->w * pb->h; ++i) {
+            unseen = unseen || pb->rgba[i * 4U + 3U] == 0U;
         }
         uint32_t mh = (k > 0U) ? bar_h : 0U;
         uint32_t my = cur_y;
@@ -443,12 +472,15 @@ static rot_status mock_finish(rot_page *page, bool marks, double scale, rot_row_
         cur_y += pb->h;
         rows_above += pb->h;
     }
+    if (m->mode == MOCK_EXTRA_ROWS) {
+        cur_y += 200U;
+    }
     m->width = max_w;
     m->total_h = cur_y;
     *out_source = (rot_row_source){
         .width = max_w,
         .height = cur_y,
-        .has_unseen = (m->spec->doc_kind == SC_DOC_MAP || m->spec->doc_kind == SC_DOC_CALENDAR_GRID),
+        .has_unseen = unseen,
         .context = m,
         .read = mock_read,
     };
@@ -698,6 +730,19 @@ static void test_scorer_failures_and_diagnostics(void) {
 
     sc_result ba = run_mock_named("01_plain_down", MOCK_BAD_ALPHA, NULL);
     assert(!ba.passed && ba.diff_pixels == 1U && ba.diff_rows == 1U);
+
+    /* A map shows its page in part, so a hole counts only where a frame was. */
+    static const char *const HOLE_SCENES[] = {"01_plain_down", "04_map_diag_l"};
+    for (size_t i = 0; i < sizeof HOLE_SCENES / sizeof *HOLE_SCENES; ++i) {
+        sc_result hole = run_mock_named(HOLE_SCENES[i], MOCK_HOLE, NULL);
+        assert(!hole.passed && hole.diff_pixels == 1U && hole.diff_rows == 1U);
+    }
+    sc_result extra = run_mock_named("01_plain_down", MOCK_EXTRA_ROWS, NULL);
+    assert(!extra.passed && strstr(extra.reason, "its parts fill") != NULL);
+    sc_result empty = run_mock_named("01_plain_down", MOCK_EMPTY_ROWS, NULL);
+    assert(!empty.passed && strstr(empty.reason, "empty rows") != NULL);
+    sc_result glass = run_mock_named("31_combo_dark_glass_hdr", MOCK_BAD_GLASS, NULL);
+    assert(!glass.passed && glass.diff_rows == SC_HEADER_H);
 
     sc_result bm = run_mock_named("14_jump_no_overlap", MOCK_BAD_MARK, NULL);
     assert(!bm.passed && strstr(bm.reason, "break marks") != NULL);

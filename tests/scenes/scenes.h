@@ -126,7 +126,7 @@ size_t sc_scene_frame_count(const sc_scene *scene);
 sc_step_truth sc_scene_step(const sc_scene *scene, size_t index);
 
 /* Renders non-video frame index into rgba (view_w * view_h * 4). */
-void sc_scene_render_frame(sc_scene *scene, size_t index, uint8_t *rgba, size_t stride);
+void sc_scene_render_frame(const sc_scene *scene, size_t index, uint8_t *rgba, size_t stride);
 /* Renders blurred sub-pixel RGB24 frame for video encoder input. */
 bool sc_scene_render_video_input(sc_scene *scene, size_t index, uint8_t *rgb24);
 

@@ -615,6 +615,7 @@ static bool mark_counted_once(shown_info *si, uint32_t doc_idx, int32_t gx, int3
 
 static sc_part_align track_to_align(const part_track *pt) {
     return (sc_part_align){
+        .part_id = pt->part_id,
         .doc_index = pt->doc_index,
         .origin_x = (int32_t)floor(pt->origin_x + 0.5),
         .origin_y = (int32_t)floor(pt->origin_y + 0.5),
@@ -678,87 +679,179 @@ static void resolve_part_aligns(const step_tracker *tr, const rot_page_part *par
     }
 }
 
-static void compare_band_rows(const sc_scene *sc, uint32_t doc_idx, int32_t tx0, int32_t ty0, uint32_t pw, uint32_t bh,
-                              const uint8_t *got_buf, size_t got_stride, const uint8_t *truth_buf, size_t t_stride,
-                              shown_info *shown, uint8_t tol, bool exact_req, sc_result *res) {
-    for (uint32_t r = 0; r < bh; ++r) {
-        const uint8_t *grow = got_buf + (size_t)r * got_stride;
-        const uint8_t *trow = truth_buf + (size_t)r * t_stride;
-        uint64_t row_diff_px = 0;
-        uint64_t row_err_sum = 0;
-        uint64_t row_seen = 0;
-        for (uint32_t c = 0; c < pw; ++c) {
-            const uint8_t *gp = grow + (size_t)c * 4U;
-            const uint8_t *tp = trow + (size_t)c * 4U;
-            int32_t gx = tx0 + (int32_t)c;
-            int32_t gy = ty0 + (int32_t)r;
-            if (gp[3] == 0U) {
-                continue;
-            }
-            res->total_pixels += 1U;
-            row_seen += 1U;
-            if (gp[3] != 255U) {
-                res->diff_pixels += 1U;
-                row_diff_px += 1U;
-                row_err_sum += 255U;
-                continue;
-            }
-            bool shown_ok = mask_is_shown(shown, doc_idx, gx, gy);
-            if (shown_ok && mark_counted_once(shown, doc_idx, gx, gy)) {
-                res->seen_pixels += 1U;
-            }
-            int m = 0;
-            for (int ch = 0; ch < 3; ++ch) {
-                int d = (int)gp[ch] - (int)tp[ch];
-                if (d < 0) {
-                    d = -d;
-                }
-                if (d > m) {
-                    m = d;
-                }
-            }
-            bool direct_ok = (m <= (int)tol);
-            bool px_ok = shown_ok && (direct_ok || sc_scene_pixel_matches(sc, doc_idx, gx, gy, gp, tp, tol));
-            if (direct_ok || !px_ok) {
-                row_err_sum += (uint64_t)m;
-            }
-            if (!px_ok) {
-                res->diff_pixels += 1U;
-                row_diff_px += 1U;
-            }
+/* How many pixels at the edge of a frame an inexact placement leaves in doubt. */
+static int32_t doubtful_edge(const sc_spec *sp) {
+    return sp->req.require_exact_pixels ? 0 : 1 + (int32_t)ceil(sp->req.max_place_err_px);
+}
+
+/* Where frame lies in the part's own coordinates, less its doubtful edge. */
+static bool frame_box_on_part(const sc_scene *sc, const step_tracker *tr, size_t frame, const sc_part_align *align,
+                              rot_box *out) {
+    const sc_spec *sp = sc_scene_spec(sc);
+    const part_track *pt = tr->placed[frame];
+    sc_step_truth st = sc_scene_step(sc, frame);
+    if (pt == NULL || pt->part_id != align->part_id || st.doc_index != align->doc_index || st.blank_view) {
+        return false;
+    }
+    int32_t slack = doubtful_edge(sp);
+    int32_t x = (int32_t)floor(st.x + 0.5) - align->origin_x;
+    int32_t y = (int32_t)floor(st.y + 0.5) - align->origin_y;
+    *out = (rot_box){x + slack, y + slack, x + (int32_t)sp->view_w - slack, y + (int32_t)sp->view_h - slack};
+    return true;
+}
+
+typedef struct part_check {
+    const sc_scene *sc;
+    const step_tracker *tracker;
+    const sc_part_align *align;
+    rot_box bounds;
+    shown_info *shown;
+    uint8_t *covered; /* the pixels of one row that some frame placed on this part has shown */
+} part_check;
+
+static void find_covered_pixels(const part_check *pc, int32_t y) {
+    memset(pc->covered, 0, (size_t)(pc->bounds.x1 - pc->bounds.x0));
+    for (size_t i = 0; i < sc_scene_frame_count(pc->sc); ++i) {
+        rot_box fb = {0};
+        if (!frame_box_on_part(pc->sc, pc->tracker, i, pc->align, &fb) || y < fb.y0 || y >= fb.y1) {
+            continue;
         }
-        res->total_rows += 1U;
-        bool row_bad =
-            exact_req ? (row_diff_px > 0U) : (row_seen > 0U && row_err_sum > row_seen * (uint64_t)(tol / 2U));
-        if (row_bad) {
-            res->diff_rows += 1U;
+        int32_t x0 = fb.x0 > pc->bounds.x0 ? fb.x0 : pc->bounds.x0;
+        int32_t x1 = fb.x1 < pc->bounds.x1 ? fb.x1 : pc->bounds.x1;
+        if (x0 < x1) {
+            memset(pc->covered + (x0 - pc->bounds.x0), 1, (size_t)(x1 - x0));
         }
     }
 }
 
-static bool verify_break_marks(const rot_row_source *src, const rot_page_part *parts, size_t part_count,
-                               sc_result *res) {
-    if (part_count <= 1U || src->width < 80U) {
-        return true;
+static int max_channel_diff(const uint8_t a[4], const uint8_t b[4]) {
+    int m = 0;
+    for (int ch = 0; ch < 3; ++ch) {
+        int d = abs((int)a[ch] - (int)b[ch]);
+        m = d > m ? d : m;
     }
-    rot_mark_found *found = NULL;
-    size_t found_count = 0U;
-    rot_status st = rot_marks_find(src, &found, &found_count);
-    if (st != ROT_OK) {
-        snprintf(res->reason, sizeof res->reason, "rot_marks_find failed (%s)", rot_status_name(st));
+    return m;
+}
+
+/* Compares one row of a part, y rows below the origin of its coordinates. */
+static void compare_row(const part_check *pc, int32_t y, const uint8_t *got, const uint8_t *truth, sc_result *res) {
+    const sc_requirement *req = &sc_scene_spec(pc->sc)->req;
+    uint8_t tol = req->pixel_tol;
+    uint32_t doc_idx = pc->align->doc_index;
+    int32_t gy = y + pc->align->origin_y;
+    uint32_t pw = (uint32_t)(pc->bounds.x1 - pc->bounds.x0);
+    uint64_t row_diff_px = 0;
+    uint64_t row_err_sum = 0;
+    uint64_t row_seen = 0;
+    bool covered_known = false;
+    for (uint32_t c = 0; c < pw; ++c) {
+        const uint8_t *gp = got + (size_t)c * 4U;
+        const uint8_t *tp = truth + (size_t)c * 4U;
+        int32_t gx = pc->bounds.x0 + (int32_t)c + pc->align->origin_x;
+        if (gp[3] == 0U) {
+            if (!covered_known) {
+                find_covered_pixels(pc, y);
+                covered_known = true;
+            }
+            if (pc->covered[c] == 0U) {
+                continue;
+            }
+        }
+        res->total_pixels += 1U;
+        row_seen += 1U;
+        if (gp[3] != 255U) {
+            row_diff_px += 1U;
+            row_err_sum += 255U;
+            continue;
+        }
+        bool shown_ok = mask_is_shown(pc->shown, doc_idx, gx, gy);
+        if (shown_ok && mark_counted_once(pc->shown, doc_idx, gx, gy)) {
+            res->seen_pixels += 1U;
+        }
+        int m = max_channel_diff(gp, tp);
+        bool direct_ok = (m <= (int)tol);
+        bool px_ok = shown_ok && (direct_ok || sc_scene_pixel_matches(pc->sc, doc_idx, gx, gy, gp, tp, tol));
+        if (direct_ok || !px_ok) {
+            row_err_sum += (uint64_t)m;
+        }
+        row_diff_px += px_ok ? 0U : 1U;
+    }
+    res->diff_pixels += row_diff_px;
+    res->total_rows += 1U;
+    if (req->require_exact_pixels ? row_diff_px > 0U
+                                  : (row_seen > 0U && row_err_sum > row_seen * (uint64_t)(tol / 2U))) {
+        res->diff_rows += 1U;
+    }
+}
+
+/* Parts follow one another without a gap, each but the first below its bar, and nothing comes after the last. */
+static bool verify_layout(const rot_row_source *src, const rot_page_part *parts, size_t part_count, sc_result *res) {
+    uint64_t y = 0U;
+    uint32_t width = 0U;
+    for (size_t k = 0; k < part_count; ++k) {
+        rot_box b = parts[k].bounds;
+        uint32_t bar = k > 0U ? rot_mark_height(src->width, 1.0) : 0U;
+        if (b.x1 <= b.x0 || b.y1 <= b.y0 || parts[k].mark_height != bar || (bar > 0U && parts[k].mark_y != y) ||
+            parts[k].y_start != y + bar) {
+            snprintf(res->reason, sizeof res->reason, "part %zu is out of place in the picture", k);
+            return false;
+        }
+        y += bar + (uint32_t)(b.y1 - b.y0);
+        width = (uint32_t)(b.x1 - b.x0) > width ? (uint32_t)(b.x1 - b.x0) : width;
+    }
+    if (src->width != width || src->height != y) {
+        snprintf(res->reason, sizeof res->reason, "picture is %ux%u, its parts fill %ux%llu", src->width, src->height,
+                 width, (unsigned long long)y);
         return false;
     }
-    uint32_t expected_h = rot_mark_height(src->width, 1.0);
-    bool ok = (found_count == part_count - 1U);
+    return true;
+}
+
+static bool verify_bar_pixels(const rot_row_source *src, const rot_page_part *parts, size_t part_count) {
+    size_t stride = (size_t)src->width * 4U;
+    size_t bytes = stride * rot_mark_height(src->width, 1.0);
+    uint8_t *got = malloc(bytes);
+    uint8_t *want = malloc(bytes);
+    bool ok = got != NULL && want != NULL;
+    uint32_t rows_above = 0U;
     for (size_t k = 1U; ok && k < part_count; ++k) {
-        const rot_mark_found *mf = &found[k - 1U];
-        if (parts[k].mark_height != expected_h || mf->rows.y0 != parts[k].mark_y ||
-            mf->rows.y1 != parts[k].mark_y + parts[k].mark_height || mf->mark.break_number != (uint32_t)k ||
-            mf->mark.break_count != (uint32_t)(part_count - 1U)) {
-            ok = false;
-        }
+        rows_above += (uint32_t)(parts[k - 1U].bounds.y1 - parts[k - 1U].bounds.y0);
+        rot_mark mark = {
+            .break_number = (uint32_t)k,
+            .break_count = (uint32_t)(part_count - 1U),
+            .lost_frames = parts[k].lost_before,
+            .rows_above = rows_above,
+        };
+        ok = src->read(src->context, parts[k].mark_y, parts[k].mark_height, got, stride) == ROT_OK &&
+             rot_mark_draw(&mark, src->width, 1.0, want, stride) == ROT_OK && memcmp(got, want, bytes) == 0;
     }
-    rot_marks_free(found);
+    free(got);
+    free(want);
+    return ok;
+}
+
+static bool verify_break_marks(const rot_row_source *src, const rot_page_part *parts, size_t part_count,
+                               sc_result *res) {
+    if (part_count <= 1U) {
+        return true;
+    }
+    size_t found_count = part_count - 1U;
+    bool ok = verify_bar_pixels(src, parts, part_count);
+    if (ok && src->width >= 80U) {
+        rot_mark_found *found = NULL;
+        rot_status st = rot_marks_find(src, &found, &found_count);
+        if (st != ROT_OK) {
+            snprintf(res->reason, sizeof res->reason, "rot_marks_find failed (%s)", rot_status_name(st));
+            return false;
+        }
+        ok = (found_count == part_count - 1U);
+        for (size_t k = 1U; ok && k < part_count; ++k) {
+            const rot_mark_found *mf = &found[k - 1U];
+            ok = mf->rows.y0 == parts[k].mark_y && mf->rows.y1 == parts[k].mark_y + parts[k].mark_height &&
+                 mf->mark.break_number == (uint32_t)k && mf->mark.break_count == (uint32_t)(part_count - 1U);
+        }
+        rot_marks_free(found);
+    }
     if (!ok) {
         snprintf(res->reason, sizeof res->reason, "break marks invalid (found %zu, expected %zu)", found_count,
                  part_count - 1U);
@@ -766,64 +859,102 @@ static bool verify_break_marks(const rot_row_source *src, const rot_page_part *p
     return ok;
 }
 
-static bool verify_pixels(const sc_scene *sc, const rot_row_source *src, const rot_page_part *parts, size_t part_count,
-                          const sc_part_align *aligns, shown_info *shown, sc_result *res) {
-    if (!verify_break_marks(src, parts, part_count, res)) {
-        return false;
-    }
-    uint8_t tol = sc_scene_spec(sc)->req.pixel_tol;
-    bool exact_req = sc_scene_spec(sc)->req.require_exact_pixels;
-    size_t got_stride = (size_t)src->width * 4U;
-    uint8_t *got_buf = calloc((size_t)VERIFY_BAND_ROWS, got_stride);
-    uint8_t *truth_buf = calloc((size_t)VERIFY_BAND_ROWS, got_stride);
-    if (got_buf == NULL || truth_buf == NULL) {
-        free(got_buf);
-        free(truth_buf);
-        return false;
-    }
-
-    for (size_t k = 0; k < part_count; ++k) {
-        rot_box b = parts[k].bounds;
-        if (b.x1 <= b.x0 || b.y1 <= b.y0) {
-            continue;
+static uint32_t count_clipped_frames(const part_check *pc) {
+    uint32_t clipped = 0U;
+    for (size_t i = 0; i < sc_scene_frame_count(pc->sc); ++i) {
+        rot_box fb = {0};
+        if (frame_box_on_part(pc->sc, pc->tracker, i, pc->align, &fb) &&
+            (fb.x0 < pc->bounds.x0 || fb.y0 < pc->bounds.y0 || fb.x1 > pc->bounds.x1 || fb.y1 > pc->bounds.y1)) {
+            clipped += 1U;
         }
-        uint32_t pw = (uint32_t)(b.x1 - b.x0);
-        uint32_t ph = (uint32_t)(b.y1 - b.y0);
-        if (pw > src->width || parts[k].y_start + ph > src->height) {
-            snprintf(res->reason, sizeof res->reason, "part %zu bounds exceed finished picture", k);
-            free(got_buf);
-            free(truth_buf);
+    }
+    return clipped;
+}
+
+/* The edges of a part at which some pixel is set. Bounds that reach past the content leave one out. */
+enum { EDGE_TOP = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 4, EDGE_RIGHT = 8, EDGE_ALL = 15 };
+
+static bool verify_part(const part_check *pc, const rot_row_source *src, uint32_t y_start, uint8_t *got_buf,
+                        uint8_t *truth_buf, bool *io_unseen, sc_result *res) {
+    size_t got_stride = (size_t)src->width * 4U;
+    uint32_t pw = (uint32_t)(pc->bounds.x1 - pc->bounds.x0);
+    uint32_t ph = (uint32_t)(pc->bounds.y1 - pc->bounds.y0);
+    size_t t_stride = (size_t)pw * 4U;
+    uint32_t inset = (uint32_t)doubtful_edge(sc_scene_spec(pc->sc));
+    int edges = 0;
+    res->clipped_frames += count_clipped_frames(pc);
+    for (uint32_t ry = 0; ry < ph; ry += VERIFY_BAND_ROWS) {
+        uint32_t bh = (ry + VERIFY_BAND_ROWS <= ph) ? VERIFY_BAND_ROWS : (ph - ry);
+        if (src->read(src->context, y_start + ry, bh, got_buf, got_stride) != ROT_OK) {
+            snprintf(res->reason, sizeof res->reason, "row source read failed at row %u", y_start + ry);
             return false;
         }
-        int32_t tx0 = b.x0 + aligns[k].origin_x;
-        int32_t ty0 = b.y0 + aligns[k].origin_y;
-        size_t t_stride = (size_t)pw * 4U;
-        for (uint32_t ry = 0; ry < ph; ry += VERIFY_BAND_ROWS) {
-            uint32_t bh = (ry + VERIFY_BAND_ROWS <= ph) ? VERIFY_BAND_ROWS : (ph - ry);
-            if (src->read(src->context, parts[k].y_start + ry, bh, got_buf, got_stride) != ROT_OK) {
-                snprintf(res->reason, sizeof res->reason, "row source read failed at row %u", parts[k].y_start + ry);
-                free(got_buf);
-                free(truth_buf);
-                return false;
+        sc_scene_truth_band(pc->sc, pc->align->doc_index, pc->bounds.x0 + pc->align->origin_x,
+                            pc->bounds.y0 + pc->align->origin_y + (int32_t)ry, pw, bh, truth_buf, t_stride);
+        for (uint32_t r = 0; r < bh; ++r) {
+            const uint8_t *row = got_buf + (size_t)r * got_stride;
+            compare_row(pc, pc->bounds.y0 + (int32_t)(ry + r), row, truth_buf + (size_t)r * t_stride, res);
+            for (uint32_t c = 0; c < src->width; ++c) {
+                bool set = row[(size_t)c * 4U + 3U] != 0U;
+                *io_unseen = *io_unseen || !set;
+                if (set && c >= pw) {
+                    snprintf(res->reason, sizeof res->reason, "pixels beside the part at row %u", y_start + ry + r);
+                    return false;
+                }
+                if (set) {
+                    edges |= (c == inset ? EDGE_LEFT : 0) | (c + 1U + inset == pw ? EDGE_RIGHT : 0) |
+                             (ry + r == inset ? EDGE_TOP : 0) | (ry + r + 1U + inset == ph ? EDGE_BOTTOM : 0);
+                }
             }
-            sc_scene_truth_band(sc, aligns[k].doc_index, tx0, ty0 + (int32_t)ry, pw, bh, truth_buf, t_stride);
-            compare_band_rows(sc, aligns[k].doc_index, tx0, ty0 + (int32_t)ry, pw, bh, got_buf, got_stride, truth_buf,
-                              t_stride, shown, tol, exact_req, res);
         }
+    }
+    if (edges != EDGE_ALL) {
+        snprintf(res->reason, sizeof res->reason, "the part at row %u ends in empty rows or columns", y_start);
+        return false;
+    }
+    return true;
+}
+
+static bool verify_pixels(const sc_scene *sc, const step_tracker *tracker, const rot_row_source *src,
+                          const rot_page_part *parts, size_t part_count, const sc_part_align *aligns, shown_info *shown,
+                          sc_result *res) {
+    if (!verify_layout(src, parts, part_count, res) || !verify_break_marks(src, parts, part_count, res)) {
+        return false;
+    }
+    size_t band_bytes = (size_t)VERIFY_BAND_ROWS * src->width * 4U;
+    uint8_t *got_buf = calloc(band_bytes, 1U);
+    uint8_t *truth_buf = calloc(band_bytes, 1U);
+    uint8_t *covered = malloc(src->width);
+    bool ok = got_buf != NULL && truth_buf != NULL && covered != NULL;
+    bool unseen = false;
+    for (size_t k = 0; ok && k < part_count; ++k) {
+        part_check pc = {
+            .sc = sc,
+            .tracker = tracker,
+            .align = &aligns[k],
+            .bounds = parts[k].bounds,
+            .shown = shown,
+            .covered = covered,
+        };
+        ok = verify_part(&pc, src, parts[k].y_start, got_buf, truth_buf, &unseen, res);
+    }
+    if (ok && unseen && !src->has_unseen) {
+        snprintf(res->reason, sizeof res->reason, "the picture has unseen pixels and does not say so");
+        ok = false;
     }
     free(got_buf);
     free(truth_buf);
-    return true;
+    free(covered);
+    return ok;
 }
 
 static void evaluate_requirements(sc_result *res, bool ignore_rss) {
     const sc_requirement *req = &res->spec->req;
-    if (res->reason[0] != '\0') {
-        res->passed = false;
-        return;
-    }
     if (res->false_joins > req->max_false_joins) {
         snprintf(res->reason, sizeof res->reason, "false joins %u (max %u)", res->false_joins, req->max_false_joins);
+        return;
+    }
+    if (res->reason[0] != '\0') {
         return;
     }
     uint32_t max_parts = req->max_parts > req->expected_parts ? req->max_parts : req->expected_parts;
@@ -856,9 +987,14 @@ static void evaluate_requirements(sc_result *res, bool ignore_rss) {
         return;
     }
     double seen_frac = res->shown_pixels > 0U ? (double)res->seen_pixels / (double)res->shown_pixels : 0.0;
-    if (seen_frac + 1e-6 < req->min_seen_frac) {
+    bool all_due = req->min_seen_frac >= 1.0;
+    if (all_due ? res->seen_pixels < res->shown_pixels : seen_frac + 1e-9 < req->min_seen_frac) {
         snprintf(res->reason, sizeof res->reason, "seen %.1f%% (min %.1f%%)", seen_frac * 100.0,
                  req->min_seen_frac * 100.0);
+        return;
+    }
+    if (res->clipped_frames > 0U) {
+        snprintf(res->reason, sizeof res->reason, "clipped %u frames", res->clipped_frames);
         return;
     }
     if (!ignore_rss && res->peak_rss_mb > req->max_peak_rss_mb) {
@@ -961,7 +1097,7 @@ static void finish_and_score(const sc_scene *sc, const sc_spec *spec, const sc_p
         return;
     }
     res->shown_pixels = shown.shown_pixels;
-    verify_pixels(sc, &src, parts, part_count, aligns, &shown, res);
+    verify_pixels(sc, tracker, &src, parts, part_count, aligns, &shown, res);
     res->peak_rss_mb = sc_peak_rss_mb();
     evaluate_requirements(res, opts != NULL && opts->ignore_rss_limit);
     if (!res->passed && !res->skipped && opts != NULL && opts->pictures_dir != NULL) {

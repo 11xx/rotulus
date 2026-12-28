@@ -210,6 +210,7 @@ struct sc_scene {
     uint8_t *shrink_small_ref;
     uint8_t *floating_white;
     uint8_t *glass_ref;
+    uint8_t **glass_rows; /* what each frame shows where the glass lies, rendered when first asked for */
     uint32_t hdr_h;
     uint32_t foot_h;
     int32_t carousel_y;
@@ -364,6 +365,10 @@ static bool init_overlay_refs(sc_scene *sc) {
         size_t stride = (size_t)sp->view_w * 4U;
         sc_doc_render_rect(sc->docs[0], 0, 0, sp->view_w, sc->hdr_h, sc->glass_ref, stride, NULL);
         sc_effect_draw_glass_header(sc->glass_ref, sp->view_w, sc->hdr_h, stride, &sc->ui_font, sc->hdr_h);
+        sc->glass_rows = calloc(sc->step_count, sizeof *sc->glass_rows);
+        if (sc->glass_rows == NULL) {
+            return false;
+        }
     }
     if ((sp->effects & SC_EFF_VIDEO) != 0U) {
         sc->video_scratch = malloc((size_t)(sp->view_w + 2U) * (sp->view_h + 2U) * 4U);
@@ -465,6 +470,10 @@ void sc_scene_close(sc_scene *sc) {
     free(sc->shrink_small_ref);
     free(sc->floating_white);
     free(sc->glass_ref);
+    for (size_t i = 0; sc->glass_rows != NULL && i < sc->step_count; ++i) {
+        free(sc->glass_rows[i]);
+    }
+    free(sc->glass_rows);
     free(sc);
 }
 
@@ -493,7 +502,7 @@ static void pointer_pos_for_frame(const sc_spec *sp, size_t index, int32_t *out_
     *out_py = (int32_t)(sp->view_h / 2U);
 }
 
-static void apply_post_effects(sc_scene *sc, size_t index, int32_t ix, int32_t iy, sc_rgba bg, uint8_t *rgba,
+static void apply_post_effects(const sc_scene *sc, size_t index, int32_t ix, int32_t iy, sc_rgba bg, uint8_t *rgba,
                                size_t stride) {
     const sc_spec *sp = sc->spec;
     uint32_t eff = sp->effects;
@@ -545,7 +554,7 @@ static void apply_post_effects(sc_scene *sc, size_t index, int32_t ix, int32_t i
     }
 }
 
-void sc_scene_render_frame(sc_scene *sc, size_t index, uint8_t *rgba, size_t stride) {
+void sc_scene_render_frame(const sc_scene *sc, size_t index, uint8_t *rgba, size_t stride) {
     const sc_spec *sp = sc->spec;
     sc_step_truth st = sc->steps[index];
     const sc_doc *doc = sc->docs[st.doc_index];
@@ -889,6 +898,22 @@ static bool floating_pixel_never_clean_matches(const sc_scene *sc, int32_t gx, i
     return seen_under && matched;
 }
 
+/* Glass mixes in what lies under it, so its pixels differ from frame to frame. */
+static bool glass_pixel_matches(const sc_scene *sc, size_t frame, int32_t vx, int32_t vy, const uint8_t got[4],
+                                uint8_t tol) {
+    size_t stride = (size_t)sc->spec->view_w * 4U;
+    if (sc->glass_rows[frame] == NULL) {
+        uint8_t *view = malloc(stride * sc->spec->view_h);
+        if (view == NULL) {
+            return false;
+        }
+        sc_scene_render_frame(sc, frame, view, stride);
+        uint8_t *rows = realloc(view, stride * sc->hdr_h);
+        sc->glass_rows[frame] = rows != NULL ? rows : view;
+    }
+    return px_within_tol(got, sc->glass_rows[frame] + (size_t)vy * stride + (size_t)vx * 4U, tol);
+}
+
 static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_index, int32_t gx, int32_t gy,
                                              const uint8_t got[4], uint8_t tol) {
     const sc_spec *sp = sc->spec;
@@ -937,7 +962,7 @@ static bool chrome_pixel_never_clean_matches(const sc_scene *sc, uint32_t doc_in
         seen_under = true;
         if (!matched) {
             if (glass) {
-                matched = (got[3] == 255U);
+                matched = glass_pixel_matches(sc, i, vx, vy, got, tol);
             } else if (shrink_small && sc->shrink_small_ref != NULL && vy < SC_SHRINK_SMALL_H) {
                 const uint8_t *ov = sc->shrink_small_ref + ((size_t)vy * sp->view_w + (size_t)vx) * 4U;
                 matched = px_within_tol(got, ov, tol);
