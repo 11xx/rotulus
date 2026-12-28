@@ -8,6 +8,18 @@
 
 #include "presentation-time-client-protocol.h"
 
+bool rot_layer_font(ush_font_set *font) {
+    *font = (ush_font_set){0};
+    for (int fontconfig = 0; fontconfig < 2; fontconfig++) {
+        ush_font_discover_config cfg = {.skip_fontconfig = !fontconfig, .face_limit = 1};
+        if (ush_fonts_discover(&cfg, font) == USH_OK && font->count) {
+            return true;
+        }
+        ush_font_set_deinit(font);
+    }
+    return false;
+}
+
 bool rot_layer_wait(ush_layer *layer, int cancel_fd, int timeout_ms) {
     ush_status st = ush_layer_prepare_read(layer);
     if (st == USH_ERR_BUSY) {

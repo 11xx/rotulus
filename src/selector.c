@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include <linux/input-event-codes.h>
-#include <umber-shell/plat.h>
 #include <wayland-client.h>
 
 #include "cli_capture.h"
@@ -340,14 +339,9 @@ static bool draw_changes(rot_selector *s) {
 }
 
 static bool open_labels(rot_selector *s) {
-    ush_font_set fonts = {0};
-    ush_font_discover_config local = {.skip_fontconfig = true};
-    if (ush_fonts_discover(&local, &fonts) != USH_OK || !fonts.count) {
-        ush_font_set_deinit(&fonts);
-        if (ush_fonts_discover(NULL, &fonts) != USH_OK || !fonts.count) {
-            ush_font_set_deinit(&fonts);
-            return false;
-        }
+    ush_font_set fonts;
+    if (!rot_layer_font(&fonts)) {
+        return false;
     }
     ush_layer_cpu_config cpu = {.transparent = true, .faces = fonts.faces, .face_count = 1};
     bool ok = true;

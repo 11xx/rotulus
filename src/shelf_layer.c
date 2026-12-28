@@ -2,7 +2,6 @@
 
 #include <string.h>
 
-#include <umber-shell/plat.h>
 #include <wayland-client.h>
 
 #include "presentation-time-client-protocol.h"
@@ -80,14 +79,9 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
 bool rot_shelf_view_dress(rot_shelf_layer *layer, rot_shelf_view *view) {
     ush_layer_cpu_target_close(view->target.cpu);
     view->target.cpu = NULL;
-    ush_font_set fonts = {0};
-    ush_font_discover_config local = {.skip_fontconfig = true};
-    if (ush_fonts_discover(&local, &fonts) != USH_OK || !fonts.count) {
-        ush_font_set_deinit(&fonts);
-        if (ush_fonts_discover(NULL, &fonts) != USH_OK || !fonts.count) {
-            ush_font_set_deinit(&fonts);
-            return false;
-        }
+    ush_font_set fonts;
+    if (!rot_layer_font(&fonts)) {
+        return false;
     }
     view->skin = layer->skin;
     int n = layer->skin->fonts;
