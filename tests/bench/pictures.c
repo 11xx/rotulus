@@ -90,6 +90,12 @@ uint8_t *bench_picture(bench_content content, uint32_t width, uint32_t height) {
     case BENCH_DARK:
         draw_document(pixels, width, height, SC_DOC_TERMINAL, 0U, 0U, width);
         break;
+    case BENCH_TABLE:
+        draw_document(pixels, width, height, SC_DOC_IDENTICAL_TABLE, 0U, 0U, width);
+        break;
+    case BENCH_MAP:
+        draw_document(pixels, width, height, SC_DOC_MAP, 0U, 0U, width);
+        break;
     case BENCH_PHOTO:
         draw_photo(pixels, width, height);
         break;

@@ -52,8 +52,10 @@ static void run_sample(const bench_row *row) {
     }
     double kernel = (double)(after.ru_stime.tv_sec - before.ru_stime.tv_sec) * 1000.0 +
                     (double)(after.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1000.0;
-    printf("%.4f %.4f %.4f %.4f %ld %.3f\n", wall, cpu, kernel, (double)instructions / 1e6,
-           after.ru_minflt - before.ru_minflt, (double)bytes / 1000.0);
+    double units = (row->units > 0U) ? (double)row->units : 1.0;
+    printf("%.4f %.4f %.4f %.4f %.1f %.3f\n", wall / units, cpu / units, kernel / units,
+           (double)instructions / 1e6 / units, (double)(after.ru_minflt - before.ru_minflt) / units,
+           (double)bytes / 1000.0);
     fflush(stdout);
 }
 

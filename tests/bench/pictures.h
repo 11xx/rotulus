@@ -8,6 +8,8 @@ typedef enum bench_content {
     BENCH_TEXT,
     BENCH_DARK,
     BENCH_PHOTO,
+    BENCH_TABLE, /* rows that all look alike */
+    BENCH_MAP,
 } bench_content;
 
 /* A synthetic screen in the BGRX order compositors deliver, owned by the caller; exits on failure. */

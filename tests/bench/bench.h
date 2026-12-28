@@ -14,6 +14,7 @@ typedef struct bench_row {
     void (*prepare)(void *context);
     uint64_t (*run)(void *context);
     void *context;
+    uint32_t units; /* times and counts are given for one of this many, 0 for the whole run */
 } bench_row;
 
 int bench_serve(const bench_row *rows, size_t count);

@@ -486,8 +486,8 @@ BENCH_CACHE ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
 BENCH_TREES = $(if $(BENCH_BASE),base=$(BENCH_BASE)) new=.
 BENCH_DRAW_SRCS = tests/bench/bench.c tests/bench/pictures.c $(filter tests/scenes/content%.c tests/scenes/glyphs.c tests/scenes/draw_prim.c,$(SCENES_CORE_SRCS))
 
-.PHONY: bench-png
-bench-png: build/librotulus.a
+.PHONY: bench-png bench-scroll
+bench-png bench-scroll: build/librotulus.a
 	@mkdir -p build/bench
 	@set -e; builds=; for tree in $(BENCH_TREES); do name=$${tree%%=*}; dir=$${tree#*=}; \
 	$(CC) -std=c11 -O2 -I$$dir/include -I$$dir/src -I$$dir/providers -Itests/scenes -Itests/bench $(ENGINE_CFLAGS) $(CLI_CFLAGS) \
