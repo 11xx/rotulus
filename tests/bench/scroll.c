@@ -39,10 +39,11 @@ typedef struct scroll_case {
     uint32_t step_x;
     uint32_t step_y;
     bool header; /* the first rows stay in place */
+    bool between; /* frames lie between two rows of pixels, as with a fractional scale */
     scroll_goal goal;
     uint8_t *pixels;
     size_t stride;
-    uint8_t *view; /* where a frame with a header is composed */
+    uint8_t *view; /* where a frame with a header is composed, or every frame that lies between rows */
     rot_page *page;
     rot_row_source source;
     char path[4096];
@@ -53,6 +54,21 @@ static void fail(const char *what) {
     _exit(1);
 }
 
+/* Mixes each row with the one below, at a different share in every frame. */
+static void compose_between(scroll_case *sc) {
+    size_t row = (size_t)sc->width * 4U;
+    for (uint32_t i = 0; i < sc->frames; ++i) {
+        uint32_t share = i * 3U % 8U;
+        for (uint32_t y = 0; y < sc->height; ++y) {
+            const uint8_t *from = sc->pixels + ((size_t)i * sc->step_y + y) * sc->stride;
+            uint8_t *to = sc->view + ((size_t)i * sc->height + y) * row;
+            for (size_t x = 0; x < row; ++x) {
+                to[x] = (uint8_t)((from[x] * (8U - share) + from[x + sc->stride] * share + 4U) / 8U);
+            }
+        }
+    }
+}
+
 static rot_frame frame_at(const scroll_case *sc, uint32_t i) {
     rot_frame frame = {
         .width = sc->width,
@@ -61,6 +77,10 @@ static rot_frame frame_at(const scroll_case *sc, uint32_t i) {
         .pixels = sc->pixels + (size_t)i * sc->step_y * sc->stride + (size_t)i * sc->step_x * 4U,
         .bgr = true,
     };
+    if (sc->between) {
+        frame.stride = sc->width * 4U;
+        frame.pixels = sc->view + (size_t)i * sc->height * frame.stride;
+    }
     if (sc->header) {
         size_t row = (size_t)sc->width * 4U;
         for (uint32_t y = 0; y < sc->height; ++y) {
@@ -90,10 +110,16 @@ static void capture(scroll_case *sc) {
 static void prepare(void *context) {
     scroll_case *sc = context;
     uint32_t width = sc->width + (sc->frames - 1U) * sc->step_x;
-    uint32_t height = sc->height + (sc->frames - 1U) * sc->step_y;
+    uint32_t height = sc->height + (sc->frames - 1U) * sc->step_y + 1U;
     sc->pixels = bench_picture(sc->content, width, height);
     sc->stride = (size_t)width * 4U;
-    sc->view = malloc((size_t)sc->width * sc->height * 4U);
+    sc->view = malloc((size_t)sc->width * sc->height * 4U * (sc->between ? sc->frames : 1U));
+    if (sc->view == NULL) {
+        fail("preparing a view");
+    }
+    if (sc->between) {
+        compose_between(sc);
+    }
     const char *cache = getenv("XDG_CACHE_HOME");
     snprintf(sc->path, sizeof sc->path, "%s/bench-%ld-%p", cache != NULL ? cache : ".", (long)getpid(), context);
     if (sc->goal == GOAL_FRAMES) {
@@ -214,6 +240,7 @@ int main(void) {
         {"diagonal60 1920x1080", BENCH_MAP, 1920U, 1080U, 16U, 32U, 36U},
         {"repeat165 1920x1080", BENCH_TABLE, 1920U, 1080U, 16U, 0U, 18U},
         {"header60 1920x1080", BENCH_TEXT, 1920U, 1080U, 20U, 0U, 48U, .header = true},
+        {"between60 1920x1080", BENCH_TEXT, 1920U, 1080U, 12U, 0U, 48U, .between = true},
         {"still 1920x1080", BENCH_TEXT, 1920U, 1080U, 40U, 0U, 0U},
         {"still 2560x1440", BENCH_TEXT, 2560U, 1440U, 40U, 0U, 0U},
         {"png 1200x9000", BENCH_TEXT, 1200U, 1000U, 21U, 0U, 400U, .goal = GOAL_PNG},
