@@ -532,3 +532,16 @@ bench-capture: build/bench/capture/run build/bench/capture/probe.so build/shelf/
 	cp build/e2e/scroll_client build/bench/capture/
 	cp tests/bench/capture.py tests/e2e/snip.py tests/e2e/verify.py build/bench/capture/tests/
 	NESTED_TIMEOUT=120 NESTED_SCALE=$(SCALE) $(NESTED_HYPRLAND) tests/bench/capture.sh build/bench/capture $(BENCH) $(OUTPUTS) $(RUNS)
+
+# Measures the pile. BASE names another build of build/bench/rotulus to compare with in the same session.
+build/bench:
+	mkdir -p $@
+
+build/bench/rotulus: VERSION build/proto/shelf_fonts.h $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/bench/pile_probe.c $(USH_ARCHIVES) Makefile | build/bench
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) tests/bench/pile_probe.c $(SELECT_PROTO) build/librotulus.a \
+		-o $@ $(CLI_LINK_LIBS) \
+		-Wl,--wrap=poll,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_arrange
+
+.PHONY: bench-pile
+bench-pile: build/bench/rotulus build/e2e/scroll_client
+	bash tests/bench/pile.sh "$(NESTED_HYPRLAND)" build/bench $(BASE)
