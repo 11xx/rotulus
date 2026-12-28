@@ -34,6 +34,19 @@ static void on_sigterm(int sig) {
     wake_signal_pipe('C');
 }
 
+static void on_file_limit(int sig) {
+    (void)sig;
+}
+
+void rot_sig_survive_file_limit(void) {
+    /* Unlike SIG_IGN, a handler ends with exec, so the programs started from here get the default back. */
+    struct sigaction sa = {0};
+    sa.sa_handler = on_file_limit;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGXFSZ, &sa, NULL);
+}
+
 void rot_sig_install(void) {
     g_finish_requested = 0;
     g_cancel_requested = 0;

@@ -1208,6 +1208,37 @@ static void test_failed_standard_output(void) {
     assert(rmdir(tmp_dir) == 0);
 }
 
+static void test_file_size_limit(void) {
+    char tmp_dir[] = "/tmp/rotulus-limit-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    enum { SIDE = 200 };
+    uint8_t *rgba = calloc((size_t)SIDE * SIDE, 4U);
+    assert(rgba != NULL);
+    fill_pattern_rows(rgba, SIDE, 0U, SIDE, 555U);
+    mem_source ms = {.width = SIDE, .height = SIDE, .rgba = rgba};
+    rot_row_source src = {.width = SIDE, .height = SIDE, .context = &ms, .read = mem_source_read};
+    char path[512], text[256];
+    snprintf(path, sizeof path, "%s/in.png", tmp_dir);
+    assert(rot_picture_write(path, ROT_FMT_PNG, &src) == ROT_OK);
+    free(rgba);
+
+    /* The limit is one block. The write fails, and what was written so far goes away. */
+    assert(run_shell(tmp_dir, "mkdir out; ulimit -c 0; ulimit -f 1; \"$R\" unmark in.png -o out/x.png 2>/dev/null") ==
+           2);
+    assert(run_shell(tmp_dir, "rmdir out") == 0);
+
+    /* A started program must not inherit an ignored SIGXFSZ. */
+    snprintf(path, sizeof path, "%s/slurp", tmp_dir);
+    write_text_file(path, "#!/bin/sh\ngrep SigIgn /proc/self/status >\"$XDG_CONFIG_HOME/ignored\"\nexit 1\n");
+    assert(chmod(path, 0755) == 0);
+    assert(run_shell(tmp_dir, "PATH=$PWD:$PATH \"$R\" shot 2>/dev/null") == 130);
+    snprintf(path, sizeof path, "%s/ignored", tmp_dir);
+    read_text_file(path, text, sizeof text);
+    unsigned long long ignored = 0U;
+    assert(sscanf(text, "SigIgn: %llx", &ignored) == 1 && (ignored & (1ULL << (SIGXFSZ - 1))) == 0U);
+    assert(run_shell(tmp_dir, "rm -r in.png slurp ignored rotulus 2>/dev/null; rmdir \"$PWD\"") == 0);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1315,6 +1346,7 @@ int main(void) {
     test_session_pid_needs_its_record();
     test_named_pipes_never_block();
     test_failed_standard_output();
+    test_file_size_limit();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

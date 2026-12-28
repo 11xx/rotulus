@@ -5,6 +5,7 @@
 #include "cli_capture.h"
 #include "cli_opts.h"
 #include "cli_recent.h"
+#include "cli_signals.h"
 #include "cli_snip.h"
 #include "cli_text.h"
 #include "cli_unmark.h"
@@ -138,6 +139,7 @@ static int run_command(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    rot_sig_survive_file_limit();
     int rc = run_command(argc, argv);
     if (fflush(stdout) != 0 || ferror(stdout)) {
         fprintf(stderr, "rotulus: failed writing standard output\n");
