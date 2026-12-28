@@ -155,6 +155,12 @@ def test(home):
     assert json.loads(run("text", "--json", "--lang", "zh").stdout)["requested"] == ["zh"]
     assert json.loads(run("text", "--json", "--provider", "local/east").stdout)["provider"]["variant"] == "east"
     assert len(list(item.glob("text-*.json"))) == 4
+    # The first choice declines after the picture was replaced, and the second one has a kept answer.
+    run("text", "--lang", "en", "--provider", "local/east")
+    (home / "book").unlink()
+    swapped = run("text", "--lang", "en", TEXT_SWAP="1", code=2)
+    assert "changed while" in swapped.stderr and not swapped.stdout
+    (home / "book").touch()
     for mode in ("id", "crash", "twice", "progress", "flood", "utf8"):
         add("hostile", [offer("bad", [])], tests.parent / "providers/tests/hostile.py", [mode])
         assert not run("text", source, "--provider", "hostile/bad", code=2).stdout

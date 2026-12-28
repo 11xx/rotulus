@@ -166,7 +166,7 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
         }
         result = rot_text_read(choice, params, NULL);
     }
-    if (result && !kept) {
+    if (result) {
         bool changed = !untouched(pic);
         if (changed || !same_size(pic, result)) {
             fprintf(stderr, changed ? "rotulus: the picture changed while its text was read\n"
@@ -174,9 +174,9 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
             json_decref(result);
             result = NULL;
         }
-        if (result && *pic->cache && (!cache || !save_result(path, result))) {
-            fprintf(stderr, "rotulus: could not cache recognized text\n");
-        }
+    }
+    if (result && !kept && *pic->cache && (!cache || !save_result(path, result))) {
+        fprintf(stderr, "rotulus: could not cache recognized text\n");
     }
     json_decref(params);
     return result;
