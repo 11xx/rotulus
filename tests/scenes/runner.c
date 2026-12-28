@@ -243,10 +243,11 @@ static bool run_random_case_isolated(uint64_t case_seed, const char *spill_dir, 
     }
     fail_line[pos] = '\0';
     close(pfd[0]);
-    if (sc_wait_child(pid) == 0) {
+    int code = sc_wait_child(pid);
+    if (code == 0) {
         return true;
     }
-    if (fail_line[0] == '\0') {
+    if (code != 1 || fail_line[0] == '\0') {
         snprintf(fail_line, fail_cap, "FAIL seed=0x%016llx [child exited abnormally]", (unsigned long long)case_seed);
     }
     return false;

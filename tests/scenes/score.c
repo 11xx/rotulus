@@ -720,8 +720,26 @@ typedef struct part_check {
     uint8_t *covered; /* the pixels of one row that some frame placed on this part has shown */
 } part_check;
 
+/* Whether the view only ever moves up and down, or only sideways. Its parts then have no corner that nothing showed. */
+static bool moves_one_way(const sc_scene *sc) {
+    bool same_x = true;
+    bool same_y = true;
+    sc_step_truth first = sc_scene_step(sc, 0);
+    for (size_t i = 1; i < sc_scene_frame_count(sc); ++i) {
+        sc_step_truth st = sc_scene_step(sc, i);
+        same_x = same_x && fabs(st.x - first.x) < 1e-9;
+        same_y = same_y && fabs(st.y - first.y) < 1e-9;
+    }
+    return same_x || same_y;
+}
+
 static void find_covered_pixels(const part_check *pc, int32_t y) {
-    memset(pc->covered, 0, (size_t)(pc->bounds.x1 - pc->bounds.x0));
+    size_t width = (size_t)(pc->bounds.x1 - pc->bounds.x0);
+    if (sc_scene_spec(pc->sc)->req.require_exact_pixels && moves_one_way(pc->sc)) {
+        memset(pc->covered, 1, width);
+        return;
+    }
+    memset(pc->covered, 0, width);
     for (size_t i = 0; i < sc_scene_frame_count(pc->sc); ++i) {
         rot_box fb = {0};
         if (!frame_box_on_part(pc->sc, pc->tracker, i, pc->align, &fb) || y < fb.y0 || y >= fb.y1) {
