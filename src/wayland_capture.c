@@ -724,13 +724,24 @@ rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap) {
     };
 }
 
+/* Hyprland announces a turn by the logical size alone when nothing else changes, so the shape has the last word. */
+static bool output_is_sideways(const rot_wl_output *o) {
+    const bool turned = rot_transform_swaps_axes(o->transform);
+    if (o->logical_w <= 0 || o->logical_h <= 0) {
+        return turned;
+    }
+    const int64_t upright = llabs((int64_t)o->phys_w * o->logical_h - (int64_t)o->phys_h * o->logical_w);
+    const int64_t sideways = llabs((int64_t)o->phys_h * o->logical_h - (int64_t)o->phys_w * o->logical_w);
+    return upright == sideways ? turned : sideways < upright;
+}
+
 uint32_t rot_wl_output_upright_w(const rot_wl_output *o) {
-    int32_t v = rot_transform_swaps_axes(o->transform) ? o->phys_h : o->phys_w;
+    int32_t v = output_is_sideways(o) ? o->phys_h : o->phys_w;
     return v > 0 ? (uint32_t)v : 0U;
 }
 
 uint32_t rot_wl_output_upright_h(const rot_wl_output *o) {
-    int32_t v = rot_transform_swaps_axes(o->transform) ? o->phys_w : o->phys_h;
+    int32_t v = output_is_sideways(o) ? o->phys_w : o->phys_h;
     return v > 0 ? (uint32_t)v : 0U;
 }
 

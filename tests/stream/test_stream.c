@@ -594,11 +594,12 @@ static void test_layout_change(client_proc *cli) {
     static const char *const layouts[] = {
         "position='0x0', scale=2, transform=0",
         "position='0x0', scale=1, transform=0",
+        "position='0x0', scale=1, transform=1",
         "position='40x20', scale=1, transform=0",
     };
     for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; ++i) {
         const uint32_t scale = i == 0 ? 2U : 1U;
-        const uint32_t moved = i == 2 ? 1U : 0U;
+        const uint32_t moved = i == 3 ? 1U : 0U;
         char cmd[256];
         int n = snprintf(cmd, sizeof cmd, "hyprctl eval \"hl.monitor({output='', mode='1280x720@60', %s})\" >/dev/null",
                          layouts[i]);
@@ -628,7 +629,7 @@ static void test_layout_change(client_proc *cli) {
     assert(st == ROT_ERR_UNSUPPORTED);
     rot_screen_stream_close(s);
     rot_wl_close(cap);
-    printf("PASS layout_change: 3 changes found before the first frame, a move after it ends the stream\n");
+    printf("PASS layout_change: 4 changes found before the first frame, a move after it ends the stream\n");
 }
 
 static void test_rotated_output(client_proc *cli) {
