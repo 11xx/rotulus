@@ -44,6 +44,15 @@ if os.getenv("TEXT_HANG"):
     time.sleep(120)
 if os.getenv("TEXT_BAD"):
     width += 1
+refusal = None
+if args["variant"] == "book" and not (home / "book").exists():
+    refusal = "not-enabled"
+elif os.getenv("TEXT_LIMIT") and args["variant"] == "east" and set(args["languages"]) - {"ja"}:
+    refusal = "unsupported-language"
+if refusal:
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"],
+                          error=dict(code=-32000, message=refusal, data=dict(reason=refusal)))), flush=True)
+    sys.exit()
 result = dict(schema=request["method"], image=dict(width=width, height=height, sha256=image["sha256"]),
               provider=dict(id=provider, version="1", variant=args["variant"]), requested=args["languages"],
               text="猫\n고양이", warnings=["low-confidence"], extra={"keep": True})

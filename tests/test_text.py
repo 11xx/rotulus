@@ -101,6 +101,10 @@ def test(home):
     run("config", "set", "text.languages", "zh, ja")
     full = json.loads(run("text", source, "--json").stdout)
     assert full["provider"]["variant"] == "east" and full["requested"] == ["zh", "ja"] and full["extra"]["keep"]
+    # A local provider that is ready starts once for a picture, without a separate check.
+    calls.write_text("")
+    run("text", source)
+    assert calls.read_text() == "local serve\n"
     fallback = run("text", source, "--lang", "ZH,ko,en", "--json")
     assert "leaves out ko" in fallback.stderr and json.loads(fallback.stdout)["requested"] == ["ZH", "en"]
     assert "no matching" in run("text", source, "--lang", "ko,ja", code=2).stderr
@@ -109,7 +113,10 @@ def test(home):
     assert json.loads(run("text", source, "--lang", "ko", "--json").stdout)["provider"]["id"] == "reader"
     run("config", "set", "text.languages", "ko")
     assert "example.invalid" in run("config", "set", "text.provider", "away/net").stderr
+    # A network provider is asked before it gets a picture.
+    calls.write_text("")
     assert "example.invalid" in run("text", source).stderr
+    assert calls.read_text() == "away status\naway serve\n"
     assert "example.invalid" not in run("text", source, "--provider", "reader/hangul").stderr
     run("config", "set", "text.provider", "")
     assert "example.invalid" in run("text", source, "--provider", "away/net").stderr

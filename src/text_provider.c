@@ -143,15 +143,15 @@ static void print_terms(FILE *out, json_t *offer) {
     fprintf(out, ", %s", json_object_get(offer, "license") ? field(offer, "license") : "license unknown");
 }
 
-static bool network(provider_choice choice) {
-    return strcmp(field(choice.offer, "network"), "none") != 0;
+bool rot_text_local(provider_choice choice) {
+    return !strcmp(field(choice.offer, "network"), "none");
 }
 
 void rot_text_pin_notice(const char *pin) {
     json_t *catalog = provider_discover(NULL);
     json_t *empty = json_array();
     provider_choice choice;
-    if (provider_select(catalog, PROVIDER_TEXT, empty, empty, pin, &choice) && network(choice)) {
+    if (provider_select(catalog, PROVIDER_TEXT, empty, empty, pin, &choice) && !rot_text_local(choice)) {
         fprintf(stderr, "rotulus: %s sends pictures to %s\n", pin, field(choice.offer, "network"));
     }
     json_decref(empty);
@@ -160,7 +160,7 @@ void rot_text_pin_notice(const char *pin) {
 
 void rot_text_enable_hint(provider_choice choice) {
     fprintf(stderr, "rotulus: text provider not ready, run rotulus text --enable %s%s/%s\n",
-            network(choice) ? "--provider " : "", field(choice.manifest, "id"), field(choice.offer, "variant"));
+            !rot_text_local(choice) ? "--provider " : "", field(choice.manifest, "id"), field(choice.offer, "variant"));
 }
 
 bool rot_text_enable(provider_choice choice, provider_progress callback, void *user) {
@@ -217,15 +217,19 @@ bool rot_text_ready(json_t *catalog, const char *pin, json_t *languages, provide
     return false;
 }
 
-json_t *rot_text_read(provider_choice choice, json_t *params) {
-    if (network(choice)) {
+json_t *rot_text_read(provider_choice choice, json_t *params, bool *unready) {
+    if (!rot_text_local(choice)) {
         fprintf(stderr, "rotulus: sending picture to %s\n", field(choice.offer, "network"));
     }
     json_t *reply = request(choice, PROVIDER_SERVE, params, NULL, NULL);
     json_t *result = json_incref(json_object_get(reply, "result"));
     json_t *error = json_object_get(reply, "error");
     if (error) {
-        if (!strcmp(field(json_object_get(error, "data"), "reason"), "not-enabled")) {
+        const char *reason = field(json_object_get(error, "data"), "reason");
+        bool missing = !strcmp(reason, "not-enabled");
+        if (unready && (missing || !strcmp(reason, "unsupported-language"))) {
+            *unready = true;
+        } else if (missing) {
             rot_text_enable_hint(choice);
         } else {
             fprintf(stderr, "rotulus: recognition failed (%s)\n", field(error, "message"));
@@ -241,7 +245,7 @@ static json_t *offer_status(provider_choice choice, const char *pin) {
         !contains(json_object_get(offer, "inputs"), "image/png")) {
         return json_pack("{s:s,s:s}", "state", "unavailable", "reason", "unsupported offer");
     }
-    if (network(choice)) {
+    if (!rot_text_local(choice)) {
         json_t *name = json_sprintf("%s/%s", field(choice.manifest, "id"), field(offer, "variant"));
         bool allowed = name && !strcmp(pin, json_string_value(name));
         json_decref(name);

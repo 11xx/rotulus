@@ -138,7 +138,13 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
     char path[PATH_MAX];
     bool cache = *pic->cache && cache_path(pic, id, variant, languages, path);
     json_t *result = cache ? cached(path, pic, params, id) : NULL;
-    if (!result && catalog) {
+    bool kept = result != NULL;
+    /* Local providers check themselves before reading, so asking first would only start them twice. */
+    bool unready = catalog && !rot_text_local(choice);
+    if (!result && !unready) {
+        result = rot_text_read(choice, params, catalog ? &unready : NULL);
+    }
+    if (!result && unready) {
         provider_choice selected = choice;
         if (!rot_text_ready(catalog, pin, languages, &selected)) {
             rot_text_enable_hint(choice);
@@ -149,10 +155,10 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
             json_decref(params);
             return recognize(pic, selected, languages, NULL, pin);
         }
+        result = rot_text_read(choice, params, NULL);
     }
-    if (!result) {
-        result = rot_text_read(choice, params);
-        if (result && !same_size(pic, result)) {
+    if (result && !kept) {
+        if (!same_size(pic, result)) {
             fprintf(stderr, "rotulus: provider returned incorrect image dimensions\n");
             json_decref(result);
             result = NULL;
