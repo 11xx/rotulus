@@ -38,7 +38,7 @@ For the optional [text providers](providers/CONTRACT.md#bundled-offers), `pkg-co
 
 ```sh
 export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-for repo in umber gishur umber-shell rotulus; do
+for repo in titellus umber gishur umber-shell rotulus; do
     git clone https://github.com/11xx/$repo
     make -C $repo install PREFIX="$HOME/.local"
 done
