@@ -148,7 +148,7 @@ build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENE
 	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
 
-build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp
+build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp -Wl,--wrap=mkdir
 
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
 	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)

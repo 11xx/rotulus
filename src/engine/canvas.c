@@ -181,13 +181,17 @@ static char *dup_string(const char *s) {
     return copy;
 }
 
+static rot_status spill_errno_status(int err) {
+    return (err == ENOSPC || err == EDQUOT || err == EFBIG) ? ROT_ERR_NO_SPACE : ROT_ERR_IO;
+}
+
 static rot_status ensure_dir_exists(const char *path) {
     struct stat st;
     if (stat(path, &st) == 0) {
         return S_ISDIR(st.st_mode) ? ROT_OK : ROT_ERR_IO;
     }
     if (mkdir(path, 0700) != 0 && errno != EEXIST) {
-        return ROT_ERR_IO;
+        return spill_errno_status(errno);
     }
     if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
         return ROT_ERR_IO;
@@ -258,10 +262,6 @@ static rot_status resolve_spill_dir(const rot_canvas *c, char **out) {
     memcpy(path + blen, suffix, slen + 1U);
     *out = path;
     return ROT_OK;
-}
-
-static rot_status spill_errno_status(int err) {
-    return (err == ENOSPC || err == EDQUOT || err == EFBIG) ? ROT_ERR_NO_SPACE : ROT_ERR_IO;
 }
 
 static rot_status spill_open_file(rot_canvas *c) {

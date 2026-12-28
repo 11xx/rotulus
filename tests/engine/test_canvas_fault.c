@@ -55,6 +55,7 @@ typedef struct fault_state {
     int otmpfile_rejected;
     int fail_mkostemp_errno;
     int mkostemp_calls;
+    int fail_mkdir_errno;
 } fault_state;
 
 static fault_state fault;
@@ -66,6 +67,7 @@ ssize_t __real_pwrite(int fd, const void *buf, size_t count, off_t offset);
 ssize_t __real_pread(int fd, void *buf, size_t count, off_t offset);
 int __real_open(const char *path, int flags, ...);
 int __real_mkostemp(char *tmpl, int flags);
+int __real_mkdir(const char *path, mode_t mode);
 
 void *__wrap_malloc(size_t size);
 void *__wrap_calloc(size_t nmemb, size_t size);
@@ -74,6 +76,7 @@ ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset);
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset);
 int __wrap_open(const char *path, int flags, ...);
 int __wrap_mkostemp(char *tmpl, int flags);
+int __wrap_mkdir(const char *path, mode_t mode);
 
 static bool should_fail_alloc(void) {
     if (fault.alloc_countdown > 0) {
@@ -206,6 +209,14 @@ int __wrap_mkostemp(char *tmpl, int flags) {
         return -1;
     }
     return __real_mkostemp(tmpl, flags);
+}
+
+int __wrap_mkdir(const char *path, mode_t mode) {
+    if (fault.fail_mkdir_errno != 0) {
+        errno = fault.fail_mkdir_errno;
+        return -1;
+    }
+    return __real_mkdir(path, mode);
 }
 
 static void fault_reset(void) {
@@ -845,6 +856,20 @@ static void test_pread_faults_all_ops(const char *root) {
     }
 }
 
+static void test_spill_folder_on_full_disk(const char *root) {
+    char dir[512];
+    assert(snprintf(dir, sizeof dir, "%s/absent/folder", root) > 0);
+    rot_canvas *c = open_budget4(dir);
+    paint_tile_row(c, 0, 4, 1, 100, false);
+    fault_reset();
+    fault.fail_mkdir_errno = ENOSPC;
+    assert(rot_canvas_set_memory_budget(c, 0) == ROT_ERR_NO_SPACE);
+    fault.fail_mkdir_errno = EACCES;
+    assert(rot_canvas_set_memory_budget(c, 0) == ROT_ERR_IO);
+    fault_reset();
+    rot_canvas_close(c);
+}
+
 static void test_rlimit_fsize(const char *root) {
     pid_t pid = fork();
     assert(pid >= 0);
@@ -1062,6 +1087,7 @@ int main(void) {
     test_alloc_faults_distrust_read(root);
     test_pwrite_faults_all_ops(root);
     test_pread_faults_all_ops(root);
+    test_spill_folder_on_full_disk(root);
     test_rlimit_fsize(root);
     test_zero_pwrite_read_under_enospc(root);
     test_band_reads_fetch_once(root);
