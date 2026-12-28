@@ -1317,6 +1317,24 @@ static void test_fused_shield_and_late_fixed_promotion(void) {
     doc_free(&d);
 }
 
+/* The last spill, which makes room for writing the picture, is counted too. */
+static void test_spill_of_finish_counts(void) {
+    synth_doc d = make_rich_doc(256, 1600, 838, 8);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_page_step s = {0};
+    for (uint32_t y = 0; y <= 1240U; y += 80U) {
+        rot_frame f = doc_view(&d, 0, y, 256, 240);
+        assert(rot_page_add(page, &f, &s) == ROT_OK);
+    }
+    assert(rot_page_statistics(page).spilled_bytes == 0U);
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    assert(rot_page_statistics(page).spilled_bytes > 0U);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
 int main(void) {
     test_rule1_same();
     test_rule2_ambiguity_and_continuity();
@@ -1339,6 +1357,7 @@ int main(void) {
     test_tiny_and_non_mult8_viewports();
     test_multiway_join();
     test_fused_shield_and_late_fixed_promotion();
+    test_spill_of_finish_counts();
     printf("test_page: all tests passed\n");
     return 0;
 }

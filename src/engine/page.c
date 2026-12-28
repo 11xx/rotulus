@@ -1422,6 +1422,7 @@ rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_sou
             (void)rot_canvas_write_resident(rec->canvas);
         }
     }
+    refresh_stats(page);
 
     page->final_parts = fparts;
     page->final_part_ids = fids;
