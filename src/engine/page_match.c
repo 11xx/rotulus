@@ -1013,6 +1013,9 @@ static bool is_doubtful_step(const rot_page *page, const exact_eval *winner, con
     bool weak = winner->eq_ratio < 0.88;
     bool sparse = weak && votes * 2U < (uint64_t)winner->agr.textured * 3U;
     if (!expected) {
+        if (winner->agr.textured < min_textured_blocks(page->width, page->height, 8U)) {
+            return true;
+        }
         /* Repeated anchors never vote, so a match with almost no votes lies wholly on repeating content. */
         if (votes < 16U && votes * 8U < winner->agr.textured) {
             return true;
@@ -2297,7 +2300,8 @@ static rot_status try_approx_part(rot_page *page, uint32_t part_id, const uint8_
     return ROT_OK;
 }
 
-/* An approximate jump is doubtful on a thin overlap, or when a candidate elsewhere shares as many identical blocks. */
+/* An approximate jump is doubtful on a thin overlap, where most blocks do not look alike, or when a candidate elsewhere
+ * shares as many identical blocks. */
 static rot_status drop_doubtful_approx(rot_page *page, const uint8_t *curr_mask, const exact_eval *evals,
                                        size_t eval_count, const rot_match_hit *hit, bool *io_found) {
     if (!*io_found || hit->exact || is_expected_step(page, hit->part, hit->x, hit->y)) {
@@ -2308,7 +2312,7 @@ static rot_status drop_doubtful_approx(rot_page *page, const uint8_t *curr_mask,
         return st;
     }
     rot_agreement own = rot_plane_compare(&page->ref_plane, get_ref_mask(page), &page->curr_plane, curr_mask, 0, 0);
-    if (own.overlap * 4U < (uint64_t)page->width * page->height ||
+    if (own.overlap * 4U < (uint64_t)page->width * page->height || (uint64_t)own.alike * 2U < own.textured ||
         stronger_continuation(page, evals, eval_count, hit->part, own)) {
         *io_found = false;
         return ROT_OK;
