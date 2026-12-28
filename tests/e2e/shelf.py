@@ -264,7 +264,7 @@ def check_card_actions(p):
     wait_label("Copied")
     if SPINES:
         move(p, W - save, H - ROW)
-        assert "Copied" in Path("labels").read_text().splitlines()
+        wait_label("Save")
     shot("picture-copied")
     locked = Path.home() / "locked"
     locked.mkdir(mode=0o500)

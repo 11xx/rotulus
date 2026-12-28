@@ -11,18 +11,25 @@ static rot_shelf_box beside(rot_shelf_box b, bool left, int offset, int w) {
     return rot_area(left ? b.x + b.w + offset : b.x - offset - w, b.y, w, b.h);
 }
 
-static size_t focus(const rot_shelf_layout *l, const rot_shelf_model *m) {
-    const rot_shelf_result *r = m->result;
-    rot_shelf_action action = m->text_reporting ? ROT_SHELF_TEXT : m->hover;
-    if (r && r->label && !strcmp(r->id, m->items[l->selected].id)) {
-        action = r->action;
-    }
+static bool find(const rot_shelf_layout *l, rot_shelf_action action, size_t *out) {
     for (size_t i = 0; i < l->actions; i++) {
         if (l->controls[i].action == action) {
-            return i;
+            *out = i;
+            return true;
         }
     }
-    return 0;
+    return false;
+}
+
+/* The stripe under the pointer comes first: a wide neighbour would cover the place that a press reaches. */
+static size_t focus(const rot_shelf_layout *l, const rot_shelf_model *m) {
+    const rot_shelf_result *r = m->result;
+    rot_shelf_action report = m->text_reporting ? ROT_SHELF_TEXT : ROT_SHELF_NONE;
+    if (r && r->label && !strcmp(r->id, m->items[l->selected].id)) {
+        report = r->action;
+    }
+    size_t i = 0;
+    return find(l, m->hover, &i) || find(l, report, &i) ? i : 0;
 }
 
 static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {

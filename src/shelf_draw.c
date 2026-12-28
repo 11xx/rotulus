@@ -217,9 +217,11 @@ bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *lay
 bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, const rot_shelf_layout *layout) {
     ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
     size_t count = boxes(layout, false, rects);
+    float scale = ush_layer_surface_scale(view->target.surface);
+    /* At a fractional scale the pile and an area beside it can share a pixel. */
+    int pad = rot_shelf_reach(layout) + (scale > floorf(scale));
     for (size_t i = 0; i < count; i++) {
         ush_layer_rect b = rects[i];
-        int pad = rot_shelf_reach(layout);
         int x = b.x < pad ? 0 : b.x - pad, y = b.y < pad ? 0 : b.y - pad;
         int right = b.x + b.width + pad, bottom = b.y + b.height + pad;
         rot_rect area = {

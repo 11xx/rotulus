@@ -809,10 +809,24 @@ static void zones(void) {
             if (m.text) {
                 m.text_reporting = true;
                 m.text = "Working…";
+                m.hover = ROT_SHELF_REMOVE;
+                rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+                assert(l.controls[l.wide].action == ROT_SHELF_REMOVE);
+                m.hover = ROT_SHELF_NONE;
                 rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
                 assert(l.controls[l.wide].action == ROT_SHELF_TEXT);
                 m.text_reporting = false;
             }
+            rot_shelf_result saved = {.action = ROT_SHELF_SAVE};
+            rot_shelf_finish(&saved, true, 0);
+            m.result = &saved;
+            m.hover = ROT_SHELF_REMOVE;
+            rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+            assert(l.controls[l.wide].action == ROT_SHELF_REMOVE);
+            m.hover = ROT_SHELF_NONE;
+            rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
+            assert(l.controls[l.wide].action == ROT_SHELF_SAVE);
+            m.result = NULL;
             json_decref(item.record);
         }
     }

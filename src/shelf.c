@@ -482,7 +482,8 @@ static bool button_ready(shelf *s) {
 
 static bool render(shelf *s) {
     rot_shelf_view *v = &s->pile;
-    bool covered = v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout);
+    /* A drag can outlive the last picture. */
+    bool covered = !s->model.count || (v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout));
     s->early = v->drawn && !covered && s->dirty && rot_shelf_wait(v);
     if (!covered && !s->early && !arrange(s)) {
         return false;
@@ -565,7 +566,9 @@ static int timeout_ms(const shelf *s) {
     if (s->release) {
         ms = deadline(ms, s->release - rot_shelf_now());
     }
-    if (s->model.count) {
+    if (s->bus.refresh) {
+        ms = s->early ? ms : 0;
+    } else if (s->model.count) {
         ms = deadline(ms, s->expiry - rot_session_now_ms());
     }
     return ms;
@@ -649,6 +652,19 @@ static bool wait_events(shelf *s) {
     return ush_layer_dispatch(host) == USH_OK;
 }
 
+/* The rows on the screen name pictures by their place, so the pictures change only when the rows can follow. */
+static bool follow_store(shelf *s) {
+    s->bus.refresh |= s->model.count && rot_session_now_ms() >= s->expiry;
+    if (!s->bus.refresh) {
+        return true;
+    }
+    if (s->layout.rows && s->pile.drawn && rot_shelf_wait(&s->pile)) {
+        s->dirty = true;
+        return true;
+    }
+    return refresh(s);
+}
+
 static int loop(shelf *s) {
     ush_layer_set_pointer_callback(s->layer.host, pointer, s);
     while (!s->done) {
@@ -682,7 +698,7 @@ static int loop(shelf *s) {
                 malloc_trim(0);
             }
         }
-        if ((s->bus.refresh || (s->model.count && rot_session_now_ms() >= s->expiry)) && !refresh(s)) {
+        if (!follow_store(s)) {
             return 2;
         }
         bool over =
@@ -694,11 +710,10 @@ static int loop(shelf *s) {
         if (s->images.ready < 0 && (s->model.expanded || *s->text.pending || s->text.install)) {
             rot_shelf_text_start(&s->text, &s->cfg);
         }
-        if (!s->model.count) {
-            if (!ush_layer_drag_pending(s->layer.host)) {
-                break;
-            }
-        } else if (!render(s)) {
+        if (!s->model.count && !ush_layer_drag_pending(s->layer.host)) {
+            break;
+        }
+        if (!render(s)) {
             return 2;
         }
         rot_settings_save(&s->settings, &s->cfg, s->config_path);
