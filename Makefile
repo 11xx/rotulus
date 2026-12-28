@@ -317,9 +317,15 @@ build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overl
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@ -lm
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
 
-fmt-test: build/stream/test_fmt
+POLL_TEST_SRCS = src/wayland_capture.c src/screen_stream_fmt.c src/image.c tests/stream/test_poll.c
+build/stream/test_poll: $(PROTO_HDRS) $(PROTO_OBJS) $(POLL_TEST_SRCS) src/screen_stream.c src/wayland_capture_internal.h src/screen_stream_fmt.h $(PUBLIC_HDRS) | build/stream
+	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) \
+		$(POLL_TEST_SRCS) $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
+
+fmt-test: build/stream/test_fmt build/stream/test_poll
 	./build/stream/test_fmt
 	./build/stream/test_fmt.asan
+	./build/stream/test_poll
 
 build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h src/screen_stream_fmt.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm

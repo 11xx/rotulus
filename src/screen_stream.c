@@ -984,6 +984,19 @@ static rot_status start_wlr_fallback(rot_screen_stream *stream) {
     return ROT_OK;
 }
 
+static bool needs_all_slots(const rot_screen_stream *stream) {
+    return (!stream->delivered_first || stream->conv_buf_needs_all_slots) && stream->slot_count > 1U;
+}
+
+static bool all_frames_ready(const output_slot *slots, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (!slots[i].frame_ready) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static rot_status step_wlr_fallback(rot_screen_stream *stream, rot_frame *out, bool *out_delivered) {
     *out_delivered = false;
     if (!stream->wlr_fb_active) {
@@ -994,17 +1007,13 @@ static rot_status step_wlr_fallback(rot_screen_stream *stream, rot_frame *out, b
         cancel_wlr_fallback(stream);
         return (st == ROT_ERR_NO_MEMORY || st == ROT_ERR_WAYLAND) ? st : ROT_OK;
     }
-    bool all_ready = true;
     for (size_t i = 0; i < stream->wlr_fb_count; ++i) {
         if (stream->wlr_fb_slots[i].frame_failed) {
             cancel_wlr_fallback(stream);
             return ROT_OK;
         }
-        if (!stream->wlr_fb_slots[i].frame_ready) {
-            all_ready = false;
-        }
     }
-    if (!all_ready) {
+    if (!all_frames_ready(stream->wlr_fb_slots, stream->wlr_fb_count)) {
         if (monotonic_ns() >= stream->wlr_fb_deadline_ns) {
             cancel_wlr_fallback(stream);
         }
@@ -1050,12 +1059,9 @@ static int compute_wait_ms(int timeout_ms, int64_t deadline_ns, int64_t target_n
 
 static rot_status process_ready_slots(rot_screen_stream *stream, bool *out_ready) {
     *out_ready = false;
-    bool need_all = (!stream->delivered_first || stream->conv_buf_needs_all_slots) && stream->slot_count > 1U;
-    if (need_all) {
-        for (size_t i = 0; i < stream->slot_count; ++i) {
-            if (!stream->slots[i].frame_ready) {
-                return ROT_OK;
-            }
+    if (needs_all_slots(stream)) {
+        if (!all_frames_ready(stream->slots, stream->slot_count)) {
+            return ROT_OK;
         }
         for (size_t i = 0; i < stream->slot_count; ++i) {
             output_slot *s = &stream->slots[i];
@@ -1173,13 +1179,17 @@ void rot_screen_stream_cancel_poll(rot_screen_stream *stream) {
     stream->read_prepared = false;
 }
 
+/* Whether a step would get anywhere without waiting. A frame that waits for its neighbours is no work. */
 static bool stream_has_ready_work(const rot_screen_stream *stream) {
     if (stream_needs_rebuild(stream)) {
         return true;
     }
+    if (needs_all_slots(stream) && all_frames_ready(stream->slots, stream->slot_count)) {
+        return true;
+    }
     for (size_t i = 0; i < stream->slot_count; ++i) {
         const output_slot *s = &stream->slots[i];
-        if (s->frame_ready || s->frame_failed) {
+        if (s->frame_failed || (s->frame_ready && !needs_all_slots(stream))) {
             return true;
         }
         if (stream->backend == BACKEND_WLR && wlr_slot_ready_to_copy(stream, s)) {
@@ -1187,9 +1197,12 @@ static bool stream_has_ready_work(const rot_screen_stream *stream) {
         }
     }
     if (stream->wlr_fb_active) {
+        if (all_frames_ready(stream->wlr_fb_slots, stream->wlr_fb_count)) {
+            return true;
+        }
         for (size_t i = 0; i < stream->wlr_fb_count; ++i) {
             const output_slot *fb = &stream->wlr_fb_slots[i];
-            if (fb->frame_ready || fb->frame_failed || wlr_slot_ready_to_copy(stream, fb)) {
+            if (fb->frame_failed || wlr_slot_ready_to_copy(stream, fb)) {
                 return true;
             }
         }
@@ -1386,7 +1399,6 @@ rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot
     }
     int64_t start_ns = monotonic_ns();
     int64_t deadline_ns = (timeout_ms >= 0) ? (start_ns + (int64_t)timeout_ms * (int64_t)NS_PER_MS) : 0;
-    bool polled = false;
 
     for (;;) {
         int fd = -1;
@@ -1397,10 +1409,8 @@ rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot
             return st;
         }
         int64_t now = monotonic_ns();
-        if (polled && timeout_ms >= 0 && now >= deadline_ns && stream_to != 0) {
-            rot_screen_stream_cancel_poll(stream);
-            return ROT_ERR_EMPTY;
-        }
+        /* Past the deadline one step still takes what has come, and work left over earns no other. */
+        const bool last = timeout_ms >= 0 && now >= deadline_ns;
         int wait_ms = stream_to;
         if (timeout_ms >= 0) {
             int rem_ms = compute_wait_ms(timeout_ms, deadline_ns, 0, now);
@@ -1420,9 +1430,8 @@ rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot
         }
         short revents = (rc > 0) ? pfd.revents : 0;
         st = rot_screen_stream_finish_poll(stream, revents, out);
-        if (st != ROT_ERR_EMPTY) {
+        if (st != ROT_ERR_EMPTY || last) {
             return st;
         }
-        polled = true;
     }
 }
