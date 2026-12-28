@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -25,6 +26,9 @@
 #include "shelf_skin.h"
 #include "shelf_text.h"
 
+/* How long a closed pile keeps the buffers it opens with. After that it holds nothing and never wakes. */
+enum { ROT_WARM_MS = 10000 };
+
 typedef struct shelf {
     rot_config cfg;
     const char *config_path;
@@ -44,7 +48,7 @@ typedef struct shelf {
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
-    int64_t collapse, expiry, removed;
+    int64_t collapse, expiry, removed, release;
     uint32_t serial;
     bool early; /* a frame is due as soon as the compositor has used the last one */
     bool aim, dirty, dragging, done, on_card;
@@ -558,6 +562,9 @@ static int timeout_ms(const shelf *s) {
     if (s->collapse) {
         ms = deadline(ms, s->collapse - rot_shelf_now());
     }
+    if (s->release) {
+        ms = deadline(ms, s->release - rot_shelf_now());
+    }
     if (s->model.count) {
         ms = deadline(ms, s->expiry - rot_session_now_ms());
     }
@@ -665,7 +672,15 @@ static int loop(shelf *s) {
             if (s->text.fd < 0 && !*s->text.pending) {
                 s->text.notice = (rot_shelf_text_notice){0};
             }
+            s->release = rot_shelf_now() + ROT_WARM_MS;
             s->dirty = true;
+        }
+        if (s->release && rot_shelf_now() >= s->release) {
+            s->release = 0;
+            if (!s->model.expanded) {
+                ush_layer_cpu_target_resize(s->pile.target.cpu, 0);
+                malloc_trim(0);
+            }
         }
         if ((s->bus.refresh || (s->model.count && rot_session_now_ms() >= s->expiry)) && !refresh(s)) {
             return 2;
