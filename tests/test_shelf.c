@@ -643,6 +643,55 @@ static void reach(const rot_skin *skin, rot_item *items) {
     umber_close(core);
 }
 
+/* What a wheel step, a removal and a frame without news must not cost: a new surface size, or an upload. */
+static void savings(void) {
+    rot_item items[9] = {0};
+    json_t *records[] = {json_pack("{s:i,s:i}", "width", 320, "height", 900),
+                         json_pack("{s:i,s:i}", "width", 900, "height", 300)};
+    rot_shelf_images images = {0};
+    for (size_t i = 0; i < 9; i++) {
+        items[i].record = records[i % 3 == 0];
+        snprintf(items[i].id, sizeof items[i].id, "%zu", i);
+        memcpy(images.slots[i].id, items[i].id, sizeof items[i].id);
+        assert(rot_image_alloc(60, 40, &images.slots[i].image) == ROT_OK);
+    }
+    char why[128];
+    umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(cpu);
+    const rot_skin *skin;
+    for (size_t i = 0; (skin = rot_skin_at(i)); i++) {
+        rot_shelf_model m = {.skin = skin, .items = items, .count = 9, .expanded = true};
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1280, 900, "bottom-right");
+        m.standing = l.height;
+        int height = l.surface_height;
+        for (m.first = 0; m.first < m.count; m.first++) {
+            rot_shelf_arrange(&l, &m, 1280, 900, "bottom-right");
+            assert(l.surface_height == height && l.surface_width <= 720);
+        }
+        m.first = 0;
+        for (m.count = 8; m.count; m.count--) {
+            rot_shelf_arrange(&l, &m, 1280, 900, "bottom-right");
+            assert(l.surface_height == height);
+        }
+    }
+    uint32_t refs[9];
+    for (size_t i = 0; i < 18; i++) {
+        const rot_shelf_thumb *thumb = rot_shelf_image(&images, cpu, &items[i % 9]);
+        assert(thumb && thumb->ref && (i < 9 || thumb->ref == refs[i % 9]));
+        refs[i % 9] = thumb->ref;
+    }
+    assert(images.last == 9);
+    rot_shelf_images_rest(&images);
+    assert(rot_shelf_image(&images, cpu, &items[0])->ref == refs[0]);
+    rot_shelf_images_forget(&images);
+    images.ready = -1;
+    rot_shelf_images_close(&images);
+    umber_cpu_close(cpu);
+    json_decref(records[0]);
+    json_decref(records[1]);
+}
+
 static void ground(void) {
     static uint32_t pixels[100][100];
     const char *corners[] = {"bottom-right", "top-left"};
@@ -1124,6 +1173,7 @@ int main(void) {
     layout();
     messages();
     states();
+    savings();
     puts("shelf tests passed");
     return 0;
 }

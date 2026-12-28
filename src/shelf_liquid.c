@@ -169,6 +169,7 @@ const rot_skin rot_liquid = {
     .fonts = 1,
     .margin = 19,
     .closed = 225,
+    .open = 720,
     .start = 150,
     .gap = 18,
     .card_width = 150,

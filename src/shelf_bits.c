@@ -176,6 +176,7 @@ const rot_skin rot_bits = {
     .fonts = 1,
     .margin = 9,
     .closed = 196,
+    .open = 720,
     .start = 170,
     .gap = 18,
     .card_width = 150,

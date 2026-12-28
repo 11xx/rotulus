@@ -782,7 +782,7 @@ def main():
         time.sleep(0.5)
         shot("small")
         if SPINES:
-            assert b"640 276" in ctl("layers")
+            assert b"440 276" in ctl("layers")
         else:
             assert b"640 " in ctl("layers")
         clear()

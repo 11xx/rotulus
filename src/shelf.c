@@ -100,7 +100,8 @@ static bool refresh(shelf *s) {
                                  .count = n,
                                  .expanded = model.expanded,
                                  .selected = model.selected,
-                                 .first = model.first};
+                                 .first = model.first,
+                                 .standing = model.standing};
     s->aim = model.expanded;
     s->pressed = ROT_SHELF_NONE;
     s->dirty = true;
@@ -218,6 +219,7 @@ static bool arrange(shelf *s) {
     s->aim = false;
     s->model.selected = s->layout.selected;
     s->model.first = s->layout.first;
+    s->model.standing = s->layout.rows && !s->settings.open ? s->layout.height : 0;
     if (!v->target.surface) {
         ush_layer_rect bounds = {.x = left, .y = top, .width = w, .height = h};
         return rot_shelf_view_open(&s->layer, v, &output, bounds, "rotulus-shelf");

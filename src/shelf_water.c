@@ -219,6 +219,7 @@ const rot_skin rot_water = {
     .margin = 22,
     .samples = true,
     .closed = 225,
+    .open = 720,
     .start = 150,
     .gap = 18,
     .card_width = 150,

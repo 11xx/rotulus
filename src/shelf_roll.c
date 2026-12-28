@@ -185,6 +185,7 @@ const rot_skin rot_roll = {
     .fonts = 2,
     .margin = 21,
     .closed = 234,
+    .open = 720,
     .start = 71,
     .gap = 18,
     .card_width = 150,

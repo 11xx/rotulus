@@ -45,7 +45,7 @@ typedef struct rot_skin {
     void (*sample)(rot_canvas *, rot_shelf_box); /* NULL for a sample in the colours of the card. */
     umber_face faces[2];
     int button_height;
-    int fonts, margin, closed, start, gap, center, card_width, tail, bar, inset, bar_height;
+    int fonts, margin, closed, open, start, gap, center, card_width, tail, bar, inset, bar_height;
     int widths[5]; /* of the actions in their order; 0 takes the common width */
     bool samples; /* the look depends on the brightness beneath its controls */
     void (*layout)(rot_shelf_layout *, const rot_shelf_model *);

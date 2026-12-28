@@ -153,6 +153,23 @@ rot_shelf_box rot_shelf_outer(const rot_shelf_layout *l, rot_shelf_box b) {
                     (int)ceilf((float)(b.y + b.h) * l->size) - y);
 }
 
+/* How far the rows reach at most, wherever the list is scrolled to. */
+static int tallest(const rot_shelf_model *m, const rot_skin *s, int height) {
+    int available = height - s->start - s->tail, used = s->start, most = 0;
+    for (size_t first = 0, end = 0; first < m->count; first++) {
+        for (; end < m->count && end - first < ROT_SHELF_ROWS; end++) {
+            int h = shape(&m->items[end], s->card_width, available).h;
+            if (used + h + s->tail > height) {
+                break;
+            }
+            used += h + s->gap;
+        }
+        most = used > most ? used : most;
+        used -= shape(&m->items[first], s->card_width, available).h + s->gap;
+    }
+    return most;
+}
+
 /* The surface keeps whole pixels at every size, so the corner stays the origin in both units. */
 static int whole(int units, float size) {
     return size == 1 ? units : (units + 19) / 20 * 20;
@@ -189,8 +206,9 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         used += b.h + s->gap;
         l->rows++;
     }
-    l->width = l->rows ? 720 : s->closed;
-    l->height = l->rows ? used - s->gap + s->tail : 176;
+    l->width = l->rows ? s->open : s->closed;
+    l->height = l->rows ? tallest(m, s, height) - s->gap + s->tail : 176;
+    l->height = l->rows && m->standing > l->height ? m->standing : l->height;
     l->width = minimum(width, whole(l->width, l->size));
     l->height = minimum(height, whole(l->height, l->size));
     l->surface_width = (int)roundf((float)l->width * l->size);

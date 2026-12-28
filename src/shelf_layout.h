@@ -73,6 +73,7 @@ typedef struct rot_shelf_model {
     const rot_item *items;
     const rot_shelf_result *result;
     size_t count, first, selected;
+    int standing; /* the height an open pile already has, which it keeps. Another size costs a new buffer. */
     bool expanded;
     bool sampling; /* nothing is known yet of the ground beneath the controls */
     const char *text, *terms;

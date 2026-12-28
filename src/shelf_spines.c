@@ -245,6 +245,7 @@ const rot_skin rot_spines = {
     .fonts = 2,
     .button_height = 34,
     .closed = 225,
+    .open = 440,
     .start = 150,
     .gap = 18,
     .card_width = 150,
