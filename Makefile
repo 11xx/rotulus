@@ -416,6 +416,11 @@ all: providers
 check: provider-test text-test
 install: provider-install
 
+# BASELINE names another build directory to alternate with.
+.PHONY: bench-text
+bench-text: build/rotulus
+	$(MAKE) -C providers all
+	python3 tests/bench/text.py build $(BASELINE)
 .PHONY: text-test
 text-test: build/rotulus build/rotulus.asan
 	python3 tests/test_text.py build/rotulus
