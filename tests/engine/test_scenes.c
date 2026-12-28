@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -763,6 +764,22 @@ static void test_scorer_failures_and_diagnostics(void) {
     assert(!sr.passed && sr.false_joins > 0U && sr.first_wrong.valid && sr.first_wrong.frame == 25U);
 }
 
+/* A runner that cannot learn how a child ended must not take that for success. */
+static void test_child_status(void) {
+    for (int ignored = 0; ignored < 2; ++ignored) {
+        void (*before)(int) = signal(SIGCHLD, ignored ? SIG_IGN : SIG_DFL);
+        for (int code = 0; code < 2; ++code) {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                _exit(code);
+            }
+            assert(sc_wait_child(pid) == (ignored ? -1 : code));
+        }
+        signal(SIGCHLD, before);
+    }
+}
+
 static void test_random_consistency_and_pointer_rules(void) {
     /* Every non-fractional random scene must emit strictly integer coordinates. */
     for (uint64_t i = 0; i < 80U; ++i) {
@@ -923,6 +940,7 @@ int main(void) {
     test_oracle_random_scenes();
     test_short_join_credit();
     test_scorer_failures_and_diagnostics();
+    test_child_status();
     test_random_consistency_and_pointer_rules();
     test_table_scrolls();
     test_flicker_placement();

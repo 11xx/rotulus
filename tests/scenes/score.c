@@ -3,11 +3,13 @@
 #include "score.h"
 #include "video_pipe.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 
 enum {
@@ -84,6 +86,15 @@ static const char *event_name(rot_page_event ev) {
         return "joined";
     }
     return "unknown";
+}
+
+int sc_wait_child(pid_t pid) {
+    int st = 0;
+    pid_t got = 0;
+    do {
+        got = waitpid(pid, &st, 0);
+    } while (got < 0 && errno == EINTR);
+    return got == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
 double sc_peak_rss_mb(void) {

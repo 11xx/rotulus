@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -244,10 +243,7 @@ static bool run_random_case_isolated(uint64_t case_seed, const char *spill_dir, 
     }
     fail_line[pos] = '\0';
     close(pfd[0]);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-    }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+    if (sc_wait_child(pid) == 0) {
         return true;
     }
     if (fail_line[0] == '\0') {
@@ -357,9 +353,7 @@ static void cleanup_random_workers(pid_t pids[MAX_WORKERS], int fds[MAX_WORKERS]
     }
     for (int k = 0; k < spawned; ++k) {
         if (pids[k] > 0) {
-            int st = 0;
-            while (waitpid(pids[k], &st, 0) < 0 && errno == EINTR) {
-            }
+            (void)sc_wait_child(pids[k]);
             pids[k] = -1;
         }
     }
@@ -476,10 +470,7 @@ static int run_random_parallel(uint64_t count, uint64_t base_seed, double second
             close(fds[w]);
             fds[w] = -1;
         }
-        int st = 0;
-        while (waitpid(pids[w], &st, 0) < 0 && errno == EINTR) {
-        }
-        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        if (sc_wait_child(pids[w]) != 0) {
             crashed += 1;
         }
     }
@@ -548,10 +539,7 @@ static void finish_child_job(child_job *job) {
     }
     close(job->fd);
     job->fd = -1;
-    int st = 0;
-    while (waitpid(job->pid, &st, 0) < 0 && errno == EINTR) {
-    }
-    job->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+    job->exit_code = sc_wait_child(job->pid);
     job->done = true;
 }
 
@@ -588,9 +576,7 @@ static void abort_active_jobs(child_job *jobs, size_t launched) {
     }
     for (size_t i = 0; i < launched; ++i) {
         if (!jobs[i].done && jobs[i].pid > 0) {
-            int st = 0;
-            while (waitpid(jobs[i].pid, &st, 0) < 0 && errno == EINTR) {
-            }
+            (void)sc_wait_child(jobs[i].pid);
             jobs[i].done = true;
         }
     }
@@ -654,12 +640,12 @@ static int run_all_parallel(const char *self_path, const char *spill_dir, const 
         }
         while (next_print < launched && jobs[next_print].done) {
             puts(jobs[next_print].line);
-            if (strncmp(jobs[next_print].line, "SKIP", 4) == 0) {
-                skipped += 1U;
-            } else if (jobs[next_print].exit_code == 0) {
-                passed += 1U;
-            } else {
+            if (jobs[next_print].exit_code != 0) {
                 failed += 1U;
+            } else if (strncmp(jobs[next_print].line, "SKIP", 4) == 0) {
+                skipped += 1U;
+            } else {
+                passed += 1U;
             }
             next_print += 1U;
         }
@@ -668,10 +654,12 @@ static int run_all_parallel(const char *self_path, const char *spill_dir, const 
     printf("summary: %zu passed, %zu failed, %zu skipped of %zu scenes in %.2fs (4 workers)\n", passed, failed, skipped,
            count, elapsed);
     free(jobs);
-    return failed > 0U ? 1 : 0;
+    return passed + skipped == count ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
+    /* A parent that ignores SIGCHLD passes that on, and then no child leaves a status behind. */
+    signal(SIGCHLD, SIG_DFL);
     const char *scene_name = NULL;
     const char *pictures_dir = NULL;
     char spill_buf[1024];

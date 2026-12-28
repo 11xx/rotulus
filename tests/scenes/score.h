@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 /*
  * Scene runner and judge. Feeds frames from a scene into a rot_page engine,
@@ -84,6 +85,9 @@ bool sc_bench_generator(const sc_spec *spec, size_t *out_frames, double *out_gen
 
 /* Formats a single readable status line for stdout. */
 void sc_format_result_line(const sc_result *res, char *buf, size_t cap);
+
+/* Waits for a child and returns its exit status, or -1 when it did not exit or its status cannot be had. */
+int sc_wait_child(pid_t pid);
 
 /* Reads current process peak RSS in MiB (VmHWM, fallback ru_maxrss). */
 double sc_peak_rss_mb(void);
