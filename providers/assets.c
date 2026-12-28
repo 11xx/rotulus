@@ -4,12 +4,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <archive.h>
@@ -185,11 +187,52 @@ static bool join(char *path, const char *dir, const char *name) {
     return n > 0 && n < PATH_MAX;
 }
 
+static bool intact(const char *path, int bytes, struct stat *st) {
+    return !lstat(path, st) && S_ISREG(st->st_mode) && st->st_size == bytes && !wire_writable_by_others(st) &&
+           (st->st_uid == getuid() || !st->st_uid);
+}
+
 static bool verified(const char *path, int bytes, const char *hash) {
     struct stat st;
     char digest[65];
-    return !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size == bytes && !wire_writable_by_others(&st) &&
-           (st.st_uid == getuid() || !st.st_uid) && wire_hash(path, digest) && !strcmp(digest, hash);
+    return intact(path, bytes, &st) && wire_hash(path, digest) && !strcmp(digest, hash);
+}
+
+/*
+ * A file whose hash matched is trusted until its inode, size or times change. The kernel sets the change time on every
+ * write and no program can choose it, so a note of these numbers beside the file replaces reading it again.
+ */
+static bool trusted(const char *path, int bytes, const char *hash) {
+    struct stat st, note;
+    char mark[160], held[160] = "", name[PATH_MAX], fresh[PATH_MAX];
+    int n = snprintf(name, sizeof name, "%s.ok", path);
+    if (n <= 0 || n >= PATH_MAX || !intact(path, bytes, &st)) {
+        return false;
+    }
+    n = snprintf(mark, sizeof mark, "%ju %ju %jd %jd.%09ld %jd.%09ld\n", (uintmax_t)st.st_dev, (uintmax_t)st.st_ino,
+                 (intmax_t)st.st_size, (intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, (intmax_t)st.st_ctim.tv_sec,
+                 st.st_ctim.tv_nsec);
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        bool own = !fstat(fd, &note) && S_ISREG(note.st_mode) && !wire_writable_by_others(&note) &&
+                   (note.st_uid == getuid() || !note.st_uid) && read(fd, held, sizeof held - 1) == n;
+        close(fd);
+        if (own && !strcmp(mark, held)) {
+            return true;
+        }
+    }
+    if (!verified(path, bytes, hash)) {
+        return false;
+    }
+    /* A write in the same clock tick as this check would keep the same times, so a new file is not noted yet. */
+    if (time(NULL) - st.st_ctim.tv_sec > 2 && snprintf(fresh, sizeof fresh, "%s.XXXXXX", name) < PATH_MAX &&
+        (fd = mkostemp(fresh, O_CLOEXEC)) >= 0) {
+        bool ok = write(fd, mark, (size_t)n) == n;
+        if (close(fd) || !ok || rename(fresh, name)) {
+            unlink(fresh);
+        }
+    }
+    return true;
 }
 
 static void progress(const asset *a, int done) {
@@ -278,7 +321,7 @@ static bool ensure(const char *dir, int index, char *path, bool enable) {
     if (!join(path, dir, hash)) {
         return false;
     }
-    if (verified(path, runtime ? 21042416 : a->bytes, hash)) {
+    if (trusted(path, runtime ? 21042416 : a->bytes, hash)) {
         return true;
     }
     if (!enable) {

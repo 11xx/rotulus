@@ -51,7 +51,8 @@ and `download_bytes` (cold install). Externally managed assets may omit both.
   per file), then one status object and exit. An external dependency may
   need installation by the user.
 * `serve` reads one request at a time until EOF. Keep a warm engine across
-  requests. Never download in this mode. Closing stdin allows the active
+  requests. Never download in this mode. Answer `not-enabled` for a variant
+  that is not ready, because clients may skip `status`. Closing stdin allows the active
   call to finish. A caller can always terminate the process.
 
 Use one compact UTF-8 JSON object per line on standard input and output.
@@ -190,7 +191,8 @@ vertical lines. It handles simple two-column pages with a clear gutter.
 
 Enable uses curl and a writer lock in `$XDG_DATA_HOME/rotulus/text`
 (default `~/.local/share/rotulus/text`). Each immutable file becomes visible
-by rename after verification. Readiness requires the entire pinned set.
+by rename after verification. A note beside each file holds the inode, size
+and times it was verified with, and any change to them verifies it again. Readiness requires the entire pinned set.
 Repeat enable to restart an interrupted file and reuse verified files.
 Tesseract reads installed language packs from the system program. Refresh
 its discovery manifest after package changes with `make -C providers manifests`.
