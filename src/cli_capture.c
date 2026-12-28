@@ -902,6 +902,7 @@ static void run_detached_child(const rot_cli_opts *opts, const rot_config *cfg, 
             (void)ignored;
             close(ready_write_fd);
             int rc = rot_cmd_scroll_foreground(opts, cfg, &session);
+            rot_store_sweep(cfg);
             _exit(rc);
         }
         if (claim == ROT_SESSION_CONFLICT) {

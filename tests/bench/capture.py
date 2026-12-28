@@ -229,6 +229,7 @@ def command_rows(_, runs):
     for _ in range(runs):
         for binary in BINARIES:
             measure(binary, "--version", "--version")
+            measure(binary, "config get, unswept store", "config", "get", "shelf.skin")
             measure(binary, "config get", "config", "get", "shelf.skin")
             measure(binary, "status", "status", code=1)
             measure(binary, "recent list of 200", "recent", "list")

@@ -31,6 +31,48 @@ static int load_config_with_overrides(const rot_cli_opts *opts, rot_config *out)
     return 0;
 }
 
+static int run(rot_cli_opts *opts, const rot_config *cfg) {
+    if (!strcmp(opts->cmd, "text")) {
+        return rot_cmd_text(opts, cfg, NULL);
+    }
+    if (!strcmp(opts->cmd, "config")) {
+        if (opts->positional && !strcmp(opts->positional, "get") && opts->argument && !opts->value &&
+            rot_config_print(cfg, opts->argument)) {
+            return 0;
+        }
+        fprintf(stderr, "rotulus: expected config get KEY or config set KEY VALUE with a known key\n");
+        return 2;
+    }
+    if (strcmp(opts->cmd, "doctor") == 0) {
+        return rot_cmd_doctor(opts, cfg);
+    }
+    if (strcmp(opts->cmd, "finish") == 0) {
+        return rot_cmd_signal(SIGUSR1);
+    }
+    if (strcmp(opts->cmd, "cancel") == 0) {
+        return rot_cmd_signal(SIGTERM);
+    }
+    if (strcmp(opts->cmd, "status") == 0) {
+        return rot_cmd_status();
+    }
+    if (strcmp(opts->cmd, "unmark") == 0) {
+        return rot_cmd_unmark(opts, cfg);
+    }
+    if (strcmp(opts->cmd, "scroll") == 0) {
+        rot_origin target = {0};
+        if (opts->replaces && !rot_prepare_replace(opts, cfg, &target)) {
+            fprintf(stderr, "rotulus: --replaces needs a picture that offers Scroll with the same geometry\n");
+            return 2;
+        }
+        if (opts->foreground || opts->has_duration) {
+            return rot_cmd_scroll_foreground(opts, cfg, NULL);
+        }
+        return rot_cmd_scroll_detached(opts, cfg);
+    }
+    fprintf(stderr, "rotulus: unknown subcommand %s\n", opts->cmd);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     rot_cli_opts opts = {0};
     int parse_rc = rot_cli_parse_args(argc, argv, &opts);
@@ -89,44 +131,8 @@ int main(int argc, char **argv) {
     if (!strcmp(opts.cmd, "shot")) {
         return rot_cmd_shot(&opts, &cfg);
     }
+    int rc = run(&opts, &cfg);
+    fflush(stdout);
     rot_store_sweep(&cfg);
-    if (text) {
-        return rot_cmd_text(&opts, &cfg, NULL);
-    }
-    if (config) {
-        if (opts.positional && !strcmp(opts.positional, "get") && opts.argument && !opts.value &&
-            rot_config_print(&cfg, opts.argument)) {
-            return 0;
-        }
-        fprintf(stderr, "rotulus: expected config get KEY or config set KEY VALUE with a known key\n");
-        return 2;
-    }
-    if (strcmp(opts.cmd, "doctor") == 0) {
-        return rot_cmd_doctor(&opts, &cfg);
-    }
-    if (strcmp(opts.cmd, "finish") == 0) {
-        return rot_cmd_signal(SIGUSR1);
-    }
-    if (strcmp(opts.cmd, "cancel") == 0) {
-        return rot_cmd_signal(SIGTERM);
-    }
-    if (strcmp(opts.cmd, "status") == 0) {
-        return rot_cmd_status();
-    }
-    if (strcmp(opts.cmd, "unmark") == 0) {
-        return rot_cmd_unmark(&opts, &cfg);
-    }
-    if (strcmp(opts.cmd, "scroll") == 0) {
-        rot_origin target = {0};
-        if (opts.replaces && !rot_prepare_replace(&opts, &cfg, &target)) {
-            fprintf(stderr, "rotulus: --replaces needs a picture that offers Scroll with the same geometry\n");
-            return 2;
-        }
-        if (opts.foreground || opts.has_duration) {
-            return rot_cmd_scroll_foreground(&opts, &cfg, NULL);
-        }
-        return rot_cmd_scroll_detached(&opts, &cfg);
-    }
-    fprintf(stderr, "rotulus: unknown subcommand %s\n", opts.cmd);
-    return 2;
+    return rc;
 }

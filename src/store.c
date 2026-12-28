@@ -49,6 +49,20 @@ static int lock_root(char root[4096]) {
     return fd;
 }
 
+static bool lock_store(rot_store *store) {
+    *store = (rot_store){0};
+    store->lock = lock_root(store->root);
+    if (store->lock < 0) {
+        return false;
+    }
+    store->now = rot_session_now_ms();
+    if (store->now <= 0) {
+        close(store->lock);
+        return false;
+    }
+    return true;
+}
+
 static bool walk(const char *path, uint64_t *size) {
     struct stat st = {0};
     if (lstat(path, &st) != 0) {
@@ -161,7 +175,7 @@ bool rot_store_update(rot_store *store, rot_item *item, const char *key, json_t 
     if (!value || json_object_set_new(item->record, key, value) != 0) {
         return false;
     }
-    return join(dir, store->root, item->id) && write_record(dir, item->record);
+    return join(dir, store->root, item->id) && write_record(dir, item->record) && futimens(store->lock, NULL) == 0;
 }
 
 static bool protected_item(const rot_store *store, const rot_item *item) {
@@ -184,12 +198,14 @@ bool rot_store_remove(rot_store *store, rot_item *item) {
     item->hidden = true;
     item->size = 0;
     if (!walk(trash, NULL)) {
+        store->unclean = true;
         fprintf(stderr, "rotulus: discarded files await cleanup\n");
     }
     return true;
 }
 
-static bool recover(const char *path, const char *name) {
+/* A folder in use is left alone, but its owner can still die, so the store is not swept clean. */
+static bool recover(rot_store *store, const char *path, const char *name) {
     if (!strcmp(name, ".discard")) {
         return walk(path, NULL);
     }
@@ -200,7 +216,9 @@ static bool recover(const char *path, const char *name) {
     if (fd < 0) {
         return false;
     }
-    bool ok = flock(fd, LOCK_EX | LOCK_NB) == 0 ? walk(path, NULL) : errno == EWOULDBLOCK;
+    bool locked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    bool ok = locked ? walk(path, NULL) : errno == EWOULDBLOCK;
+    store->unclean |= !locked;
     close(fd);
     return ok;
 }
@@ -230,7 +248,8 @@ static bool scan(rot_store *store) {
             continue;
         }
         if (!valid_id(name)) {
-            if (!recover(path, name)) {
+            if (!recover(store, path, name)) {
+                store->unclean = true;
                 fprintf(stderr, "rotulus: warning: cannot remove stray recent entry\n");
             }
             continue;
@@ -244,6 +263,7 @@ static bool scan(rot_store *store) {
         *item = (rot_item){0};
         if (!read_item(path, name, item)) {
             if (!walk(path, NULL)) {
+                store->unclean = true;
                 fprintf(stderr, "rotulus: warning: cannot discard damaged recent item\n");
             }
             continue;
@@ -271,6 +291,7 @@ static bool prune(rot_store *store, const rot_config *cfg) {
             (number(item, "created_at") <= cutoff || json_is_true(json_object_get(item->record, "removed")))) {
             item->hidden = true;
             if (!protected_item(store, item) && !rot_store_remove(store, item)) {
+                store->unclean = true;
                 fprintf(stderr, "rotulus: warning: cannot discard expired recent item\n");
             }
         }
@@ -291,6 +312,7 @@ static bool prune(rot_store *store, const rot_config *cfg) {
         if (rot_store_remove(store, item)) {
             total -= size;
         } else {
+            store->unclean = true;
             fprintf(stderr, "rotulus: warning: cannot prune recent item\n");
         }
     }
@@ -305,16 +327,44 @@ void rot_store_close(rot_store *store) {
     close(store->lock);
 }
 
+/* The nanoseconds of the date below, so that a sweep under other limits does not count. */
+static long limits(const rot_config *cfg) {
+    return (long)((cfg->max_age_hours * UINT64_C(1000003) + cfg->max_mb) % 1000000000);
+}
+
+/* A clean sweep dates the directory to when the next one has something to do. Whatever adds or removes an
+ * entry dates it back to the present. */
+static void date_next_sweep(const rot_store *store, const rot_config *cfg) {
+    int64_t age = (int64_t)cfg->max_age_hours * 3600000, due = store->now + age;
+    uint64_t total = 0;
+    for (size_t i = 0; i < store->count; i++) {
+        total += store->items[i].size;
+    }
+    for (size_t i = 0; i < store->count; i++) {
+        const rot_item *item = &store->items[i];
+        int64_t created = number(item, "created_at");
+        if (!item->hidden && created < store->now && created + age < due) {
+            due = created + age;
+        }
+        bool waits = item->hidden || total > (uint64_t)cfg->max_mb * 1000000;
+        if (waits && protected_item(store, item) && number(item, "keep_until") < due) {
+            due = number(item, "keep_until");
+        }
+    }
+    (void)futimens(store->lock,
+                   (struct timespec[]){{.tv_nsec = UTIME_OMIT}, {.tv_sec = due / 1000, .tv_nsec = limits(cfg)}});
+}
+
 bool rot_store_open(rot_store *store, const rot_config *cfg) {
-    *store = (rot_store){0};
-    store->lock = lock_root(store->root);
-    if (store->lock < 0) {
+    if (!lock_store(store)) {
         return false;
     }
-    store->now = rot_session_now_ms();
-    if (store->now <= 0 || !scan(store) || !prune(store, cfg)) {
+    if (!scan(store) || !prune(store, cfg)) {
         rot_store_close(store);
         return false;
+    }
+    if (!store->unclean) {
+        date_next_sweep(store, cfg);
     }
     return true;
 }
@@ -322,7 +372,8 @@ bool rot_store_open(rot_store *store, const rot_config *cfg) {
 void rot_store_sweep(const rot_config *cfg) {
     char root[4096];
     struct stat st = {0};
-    if (!store_root(root) || lstat(root, &st) != 0) {
+    if (!store_root(root) || lstat(root, &st) != 0 ||
+        (st.st_mtim.tv_sec > rot_session_now_ms() / 1000 && st.st_mtim.tv_nsec == limits(cfg))) {
         return;
     }
     rot_store store = {0};
@@ -442,6 +493,26 @@ done:
     return fd;
 }
 
+/* Asks every folder for FILE, since reading the records would cost far more. */
+static bool name_taken(const rot_store *store, const char *file, bool *taken) {
+    DIR *dir = opendir(store->root);
+    if (!dir) {
+        return false;
+    }
+    *taken = false;
+    errno = 0;
+    for (struct dirent *entry; !*taken && (entry = readdir(dir));) {
+        char path[ROT_ID_LEN + 82];
+        struct stat st;
+        int n = valid_id(entry->d_name) ? snprintf(path, sizeof path, "%s/%s", entry->d_name, file) : 0;
+        *taken = n > 0 && (size_t)n < sizeof path && !fstatat(store->lock, path, &st, AT_SYMLINK_NOFOLLOW);
+        errno = 0;
+    }
+    bool ok = *taken || errno == 0;
+    closedir(dir);
+    return ok;
+}
+
 static bool choose_name(const rot_store *store, const rot_item *item, char file[80]) {
     time_t sec = number(item, "created_at") / 1000;
     struct tm when = {0};
@@ -449,23 +520,14 @@ static bool choose_name(const rot_store *store, const rot_item *item, char file[
     if (!localtime_r(&sec, &when) || !strftime(stamp, sizeof stamp, "rotulus-%Y%m%d-%H%M%S", &when)) {
         return false;
     }
-    for (size_t i = 1; i <= store->count + 1; i++) {
+    bool taken = true;
+    for (size_t i = 1; taken; i++) {
         int n = i == 1 ? snprintf(file, 80, "%s.png", stamp) : snprintf(file, 80, "%s-%zu.png", stamp, i);
-        if (n < 0 || n >= 80) {
+        if (n < 0 || n >= 80 || !name_taken(store, file, &taken)) {
             return false;
         }
-        bool used = false;
-        for (size_t j = 0; j < store->count; j++) {
-            if (!strcmp(file, rot_item_string(&store->items[j], "file"))) {
-                used = true;
-                break;
-            }
-        }
-        if (!used) {
-            return true;
-        }
     }
-    return false;
+    return true;
 }
 
 static bool admit(rot_store *store, const char *stage, rot_item *item) {
@@ -520,19 +582,16 @@ bool rot_store_begin(const rot_config *cfg, const rot_row_source *src, const rot
     if (fd < 0) {
         return false;
     }
-    bool ok = false;
+    bool ok = false, replaces = scroll && origin->replaces[0];
     if (rot_picture_write_cancel(item.path, ROT_FMT_PNG, src, cancelled, NULL) != ROT_OK ||
-        !record_picture(&item, origin, src, scroll, created) || !rot_store_open(store, cfg)) {
+        !record_picture(&item, origin, src, scroll, created) ||
+        !(replaces ? rot_store_open(store, cfg) : lock_store(store))) {
         goto done;
     }
-    rot_item *items = reallocarray(store->items, store->count + 1, sizeof *items);
-    if (items) {
-        store->items = items;
-        if (scroll && origin->replaces[0] && rot_store_find(store, origin->replaces)) {
-            json_object_set_new(item.record, "replaces", json_string(origin->replaces));
-        }
-        ok = admit(store, stage, &item);
+    if (replaces && rot_store_find(store, origin->replaces)) {
+        json_object_set_new(item.record, "replaces", json_string(origin->replaces));
     }
+    ok = admit(store, stage, &item);
     if (ok) {
         *out = item;
     } else {
@@ -556,12 +615,6 @@ bool rot_store_finish(rot_store *store, const rot_config *cfg, rot_item *item, b
         }
     }
     if (commit) {
-        json_incref(item->record);
-        store->items[store->count++] = *item;
-        qsort(store->items, store->count, sizeof *store->items, newest_first);
-        if (!prune(store, cfg)) {
-            fprintf(stderr, "rotulus: cannot prune recent captures\n");
-        }
         if (item->size > (uint64_t)cfg->max_mb * 1000000) {
             fprintf(stderr, "rotulus: capture exceeds recent.max_mb, kept newest picture\n");
         }

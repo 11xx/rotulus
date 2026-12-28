@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -29,6 +30,7 @@ typedef enum fault {
 } fault;
 
 static fault failure;
+static size_t lookups;
 static int64_t now = 1800000000000;
 static const char root[] = "rotulus/recent";
 
@@ -40,6 +42,7 @@ int64_t __wrap_rot_session_now_ms(void) {
 int __real_lstat(const char *path, struct stat *st);
 int __wrap_lstat(const char *path, struct stat *st);
 int __wrap_lstat(const char *path, struct stat *st) {
+    lookups++;
     if (failure == VANISH && strstr(path, "/text.json")) {
         assert(!unlink(path));
         failure = NORMAL;
@@ -104,7 +107,17 @@ static bool publish(const rot_config *cfg, rot_item *item) {
     rot_row_source src = rot_cli_frame_row_source(&frame);
     rot_origin origin = {.geometry = "0,0 8x8", .scale = 1, .outputs = "test"};
     rot_store store = {0};
-    return rot_store_begin(cfg, &src, &origin, false, &store, item) && rot_store_finish(&store, cfg, item, true);
+    if (!rot_store_begin(cfg, &src, &origin, false, &store, item) || !rot_store_finish(&store, cfg, item, true)) {
+        return false;
+    }
+    rot_store_sweep(cfg);
+    return true;
+}
+
+static size_t sweep_cost(const rot_config *cfg) {
+    lookups = 0;
+    rot_store_sweep(cfg);
+    return lookups;
 }
 
 static void check_items(const rot_config *cfg, size_t count) {
@@ -133,6 +146,55 @@ static void check_items(const rot_config *cfg, size_t count) {
         assert(strncmp(entry->d_name, ".pending-", 9));
     }
     closedir(dir);
+}
+
+/* A sweep with nothing to do looks at the store's directory and at no picture. */
+static void test_settled(rot_config cfg) {
+    rot_item a = {0}, b = {0}, item = {0};
+    assert(publish(&cfg, &a));
+    now += 1000;
+    assert(publish(&cfg, &b));
+    assert(sweep_cost(&cfg) == 1);
+
+    uint8_t pixels[4] = {0};
+    rot_frame frame = {.width = 1, .height = 1, .stride = 4, .pixels = pixels};
+    rot_row_source src = rot_cli_frame_row_source(&frame);
+    rot_origin origin = {.geometry = "0,0 1x1", .scale = 1, .outputs = "test"};
+    rot_store store = {0};
+    assert(rot_store_begin(&cfg, &src, &origin, false, &store, &item) && !store.count);
+    assert(rot_store_finish(&store, &cfg, &item, true));
+    assert(sweep_cost(&cfg) > 3 && sweep_cost(&cfg) == 1);
+
+    char stage[200];
+    int n = snprintf(stage, sizeof stage, "%s/.pending-%s", root, a.id);
+    assert(n > 0 && (size_t)n < sizeof stage && !mkdir(stage, 0700));
+    int fd = open(stage, O_RDONLY | O_DIRECTORY);
+    pid_t pid = fork();
+    assert(fd >= 0 && pid >= 0);
+    if (!pid) {
+        _exit(flock(fd, LOCK_EX) != 0 || sweep_cost(&cfg) <= 3 || sweep_cost(&cfg) <= 3);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    close(fd);
+    assert(sweep_cost(&cfg) > 3 && access(stage, F_OK) != 0);
+
+    cfg.max_age_hours = 23;
+    assert(sweep_cost(&cfg) > 3 && sweep_cost(&cfg) == 1);
+    now += 23 * 3600000 - 1000;
+    assert(sweep_cost(&cfg) > 3 && access(a.path, F_OK) != 0 && !access(b.path, F_OK));
+    assert(sweep_cost(&cfg) == 1);
+    assert(rot_store_open(&store, &cfg));
+    assert(rot_store_update(&store, rot_store_find(&store, b.id), "keep_until", json_integer(now + ROT_KEEP_MS)));
+    rot_store_close(&store);
+    now += 2000;
+    assert(sweep_cost(&cfg) > 3 && !access(b.path, F_OK) && sweep_cost(&cfg) == 1);
+    now += ROT_KEEP_MS;
+    assert(sweep_cost(&cfg) > 3 && access(b.path, F_OK) != 0);
+    check_items(&cfg, 0);
+    json_decref(a.record);
+    json_decref(b.record);
+    json_decref(item.record);
 }
 
 static void test_crashes(rot_config cfg) {
@@ -288,6 +350,7 @@ static void test_oversize(rot_config cfg) {
     rot_store store = {0};
     assert(rot_store_begin(&cfg, &src, &origin, false, &store, &item));
     assert(rot_store_finish(&store, &cfg, &item, true));
+    rot_store_sweep(&cfg);
     free(pixels);
     assert(item.size > 1000000 && !access(item.path, F_OK) && access(old.path, F_OK) != 0);
     check_items(&cfg, 1);
@@ -373,6 +436,7 @@ int main(void) {
     assert(cfg.snip_copy == ROT_COPY_IMAGE && cfg.snip_notify && cfg.max_mb == 500 && cfg.max_age_hours == 24);
     assert(cfg.capture_copy == ROT_COPY_AUTO && cfg.capture_notify);
     test_directory(cfg);
+    test_settled(cfg);
     test_crashes(cfg);
     test_parallel(cfg);
     test_retention(cfg);
