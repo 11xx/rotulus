@@ -1415,7 +1415,7 @@ static void test_refused_join_leaves_parts(void) {
 }
 
 /* A picture that replaces its placeholder on a resting page is confirmed by the next identical frame. */
-static void test_late_image_at_rest(void) {
+static void check_late_image(bool last_look) {
     synth_doc d = make_rich_doc(240, 240, 707, 12);
     fill_rect(&d, 96, 96, 144, 144, 190, 190, 190);
     rot_page *page = NULL;
@@ -1429,10 +1429,29 @@ static void test_late_image_at_rest(void) {
             fill_rect(&d, x, y, x + 1U, y + 1U, v, v, v);
         }
     }
+    rot_page_live live = {0};
+    rot_page_live_info(page, &live);
+    assert(!live.unconfirmed);
     assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED);
-    assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_SAME);
+    rot_page_live_info(page, &live);
+    assert(live.unconfirmed);
+    if (last_look) {
+        rot_frame other = doc_view(&d, 0, 0, 240, 240);
+        uint8_t *px = malloc((size_t)240U * 240U * 4U);
+        assert(px != NULL);
+        memset(px, 90, (size_t)240U * 240U * 4U);
+        other.pixels = px;
+        other.stride = (size_t)240U * 4U;
+        assert(rot_page_confirm(page, &other) == ROT_OK);
+        free(px);
+        rot_page_live_info(page, &live);
+        assert(live.unconfirmed && rot_page_confirm(page, &f) == ROT_OK);
+    } else {
+        assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_SAME);
+    }
+    rot_page_live_info(page, &live);
     rot_page_stats stats = rot_page_statistics(page);
-    assert(stats.frames == 3U && stats.exact == 2U && stats.same == 1U);
+    assert(!live.unconfirmed && stats.exact == 2U && stats.frames == (last_look ? 2U : 3U));
     rot_row_source src = {0};
     assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
     uint8_t *buf = read_whole_source(&src);
@@ -1484,7 +1503,8 @@ int main(void) {
     test_fused_shield_and_late_fixed_promotion();
     test_refused_frame_leaves_page();
     test_refused_join_leaves_parts();
-    test_late_image_at_rest();
+    check_late_image(false);
+    check_late_image(true);
     test_spill_of_finish_counts();
     printf("test_page: all tests passed\n");
     return 0;

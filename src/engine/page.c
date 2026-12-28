@@ -944,6 +944,9 @@ static rot_status join_and_place(rot_page *page, const rot_frame *frame, const r
 
 /* A view that rests shows the page: what changed in place in the last frame is confirmed by seeing it again. */
 static rot_status confirm_resting_view(rot_page *page, const rot_frame *frame) {
+    if (!page->unconfirmed_change) {
+        return ROT_OK;
+    }
     rot_part_rec *part = &page->parts[page->last_step.part];
     int32_t x = page->last_step.x;
     int32_t y = page->last_step.y;
@@ -954,7 +957,15 @@ static rot_status confirm_resting_view(rot_page *page, const rot_frame *frame) {
         rot_page_invalidate_ref_cache(page);
         st = rot_canvas_paint(part->canvas, frame, x, y, &q);
     }
+    if (st == ROT_OK) {
+        page->unconfirmed_change = false;
+        refresh_stats(page);
+    }
     return st;
+}
+
+static bool shows_last_view(const rot_page *page, uint64_t ha, uint64_t hb) {
+    return ha == page->prev_hash_a && hb == page->prev_hash_b && rot_plane_equal(&page->curr_plane, &page->prev_plane);
 }
 
 rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
@@ -1052,14 +1063,10 @@ static rot_status add_frame(rot_page *page, const rot_frame *frame, rot_page_ste
     if (st != ROT_OK) {
         return st;
     }
-    if (ha == page->prev_hash_a && hb == page->prev_hash_b && rot_plane_equal(&page->curr_plane, &page->prev_plane)) {
-        if (page->unconfirmed_change) {
-            st = confirm_resting_view(page, frame);
-            if (st != ROT_OK) {
-                return st;
-            }
-            page->unconfirmed_change = false;
-            refresh_stats(page);
+    if (shows_last_view(page, ha, hb)) {
+        st = confirm_resting_view(page, frame);
+        if (st != ROT_OK) {
+            return st;
         }
         page->stats.frames++;
         if (page->state == ROT_STATE_LOST) {
@@ -1106,22 +1113,37 @@ static rot_status add_frame(rot_page *page, const rot_frame *frame, rot_page_ste
     return st;
 }
 
+static bool frame_fits(const rot_page *page, const rot_frame *frame) {
+    return page != NULL && !page->finished && frame != NULL && frame->pixels != NULL && frame->width > 0U &&
+           frame->height > 0U && frame->stride >= (size_t)frame->width * 4U &&
+           (page->state == ROT_STATE_EMPTY || (frame->width == page->width && frame->height == page->height));
+}
+
 rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out) {
-    if (page == NULL || frame == NULL || out == NULL || page->finished) {
-        return ROT_ERR_INVALID_ARG;
-    }
-    if (frame->pixels == NULL || frame->width == 0U || frame->height == 0U) {
-        return ROT_ERR_INVALID_ARG;
-    }
-    if (frame->stride < (size_t)frame->width * 4U) {
-        return ROT_ERR_INVALID_ARG;
-    }
-    if (page->state != ROT_STATE_EMPTY && (frame->width != page->width || frame->height != page->height)) {
+    if (out == NULL || !frame_fits(page, frame)) {
         return ROT_ERR_INVALID_ARG;
     }
     /* A failure can come between two changes that belong together, so the page ends with what it has. */
     if (page->failed == ROT_OK) {
         page->failed = add_frame(page, frame, out);
+    }
+    return page->failed;
+}
+
+rot_status rot_page_confirm(rot_page *page, const rot_frame *frame) {
+    if (!frame_fits(page, frame)) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (page->failed != ROT_OK || !page->unconfirmed_change) {
+        return page->failed;
+    }
+    page->curr_periods_valid = false;
+    page->curr_blank_valid = false;
+    uint64_t ha = 0U;
+    uint64_t hb = 0U;
+    page->failed = rot_plane_from_frame_hashed(frame, &page->curr_plane, &ha, &hb);
+    if (page->failed == ROT_OK && shows_last_view(page, ha, hb)) {
+        page->failed = confirm_resting_view(page, frame);
     }
     return page->failed;
 }
@@ -1149,6 +1171,7 @@ void rot_page_live_info(const rot_page *page, rot_page_live *out) {
     }
     out->parts = alive;
     out->state = page->state;
+    out->unconfirmed = page->unconfirmed_change;
     if (page->active_part < page->part_count && page->parts[page->active_part].alive &&
         page->parts[page->active_part].canvas != NULL) {
         rot_box b = {0};

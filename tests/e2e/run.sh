@@ -49,6 +49,11 @@ scroll_to() {
     read -r _ <&"${CLIENT[0]}"
 }
 
+page_loaded() {
+    echo "HOLE $((1 - $1))" >&"${CLIENT[1]}"
+    read -r _ <&"${CLIENT[0]}"
+}
+
 proc_cpu_ticks() {
     awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0
 }
@@ -145,8 +150,9 @@ test -f "$work/kept-strips/strips.json"
 test -f "$work/kept-strips/strip-0001.png"
 echo "e2e: refused outputs, ready files and strips that outlive their record"
 
-# 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL).
+# 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL). A part of the page loads last.
 scroll_to 0 0
+page_loaded 0
 rm -f "$work/ready"
 "$rotulus" scroll --foreground --geometry "$region" --ready-file "$work/ready" \
     --strips-dir "$work/vert-strips" --strip-max-height 420 \
@@ -165,6 +171,8 @@ for y in 80 160 240 320 400 480 560 640 720 800 880 960; do
     scroll_to 0 "$y"
     sleep 0.04
 done
+sleep 0.15
+page_loaded 1
 sleep 0.15
 vert_hwm=$(proc_hwm_kb "$cap_pid")
 "$rotulus" finish

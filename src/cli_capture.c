@@ -576,6 +576,23 @@ static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overl
     }
 }
 
+/* An image that loads after the last movement comes with a single frame, and the still screen sends no other. */
+static void take_last_look(rot_wl_capture *wl, rot_rect rect, rot_page *page, scroll_loop_state *state) {
+    rot_page_live live = {0};
+    rot_page_live_info(page, &live);
+    rot_image shot = {0};
+    if (!live.unconfirmed || state->error_status != ROT_OK || rot_sig_cancel_requested() ||
+        rot_wl_grab(wl, rect, &shot) != ROT_OK) {
+        return;
+    }
+    const rot_frame frame = {.pixels = shot.rgba, .stride = shot.stride, .width = shot.width, .height = shot.height};
+    rot_status st = rot_page_confirm(page, &frame);
+    if (st != ROT_OK && st != ROT_ERR_INVALID_ARG) {
+        state->error_status = st;
+    }
+    rot_image_free(&shot);
+}
+
 static bool build_scroll_parts_and_gaps(const rot_page_part *parts, size_t part_count, uint32_t trailing_lost,
                                         rot_cli_part **out_parts, rot_cli_gap **out_gaps, size_t *out_gap_count,
                                         uint32_t *out_content_h) {
@@ -876,6 +893,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     bool ready = opts->ready_file == NULL || touch_atomic(opts->ready_file);
     if (ready) {
         run_scroll_loop(stream, page, ov, opts, &loop_st);
+        take_last_look(wl, rect, page, &loop_st);
     } else {
         fprintf(stderr, "rotulus: could not create ready file %s\n", opts->ready_file);
     }

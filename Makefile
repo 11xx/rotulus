@@ -100,7 +100,7 @@ BASE_PUBLIC_SYMS = rot_status_name rot_cut_kind_name rot_image_alloc rot_image_f
 IO_PUBLIC_SYMS = rot_picture_format rot_picture_write rot_picture_write_cancel rot_strips_write rot_strips_free \
 	rot_picture_open rot_picture_close rot_mark_height rot_mark_draw rot_marks_find rot_marks_free \
 	rot_mark_encode rot_mark_decode
-PAGE_PUBLIC_SYMS = rot_page_open rot_page_close rot_page_add rot_page_statistics rot_page_live_info \
+PAGE_PUBLIC_SYMS = rot_page_open rot_page_close rot_page_add rot_page_confirm rot_page_statistics rot_page_live_info \
 	rot_page_finish rot_page_parts
 STREAM_PUBLIC_SYMS = rot_wl_open rot_wl_close rot_wl_capabilities rot_wl_resolve_output rot_wl_grab \
 	rot_screen_stream_open rot_screen_stream_close rot_screen_stream_scale rot_screen_stream_next \

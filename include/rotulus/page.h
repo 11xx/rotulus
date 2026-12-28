@@ -56,6 +56,7 @@ typedef struct rot_page_live {
     uint32_t active_width;
     uint32_t active_height;
     rot_page_state state;
+    bool unconfirmed; /* the last view shows something new that nothing has confirmed: see rot_page_confirm */
 } rot_page_live;
 
 typedef struct rot_page_stats {
@@ -74,6 +75,9 @@ void rot_page_close(rot_page *page);
 /* All frames of a page have the same size. After any other failure than ROT_ERR_INVALID_ARG the page takes no more
  * frames and returns the same failure again. It can still be finished with what it has. */
 rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out);
+/* Seeing the last view once more proves that something new in it, such as an image that has just loaded, is there to
+ * stay. A frame that shows anything else is ignored. */
+rot_status rot_page_confirm(rot_page *page, const rot_frame *frame);
 rot_page_stats rot_page_statistics(const rot_page *page);
 void rot_page_live_info(const rot_page *page, rot_page_live *out);
 

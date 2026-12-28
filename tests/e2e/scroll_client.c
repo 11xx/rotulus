@@ -53,6 +53,7 @@ typedef struct scroll_app {
     bool ready_sent;
     bool ack_pending;
     bool quit;
+    bool hole;
 
     client_buf bufs[2];
 } scroll_app;
@@ -161,7 +162,13 @@ static void render_view(scroll_app *app, bool report_ack) {
         uint8_t *row = cb->data + (size_t)y * (size_t)cb->width * 4U;
         for (uint32_t x = 0U; x < cb->width; ++x) {
             uint8_t rgb[3];
-            doc_pixel_rgb(app->view_x + x, app->view_y + y, rgb);
+            uint32_t dx = app->view_x + x;
+            uint32_t dy = app->view_y + y;
+            if (app->hole && dx >= 200U && dx < 296U && dy >= 1152U && dy < 1200U) {
+                memset(rgb, 200, sizeof rgb);
+            } else {
+                doc_pixel_rgb(dx, dy, rgb);
+            }
             row[(size_t)x * 4U + 0U] = rgb[2];
             row[(size_t)x * 4U + 1U] = rgb[1];
             row[(size_t)x * 4U + 2U] = rgb[0];
@@ -321,6 +328,10 @@ static void handle_command(scroll_app *app, const char *line) {
     uint32_t y = 0U;
     if (strncmp(line, "QUIT", 4U) == 0) {
         app->quit = true;
+    } else if (sscanf(line, "HOLE %u", &x) == 1) {
+        /* A part of the page that has not loaded yet. */
+        app->hole = x != 0U;
+        render_view(app, true);
     } else if (sscanf(line, "VIEW %u %u", &x, &y) == 2) {
         app->view_x = x;
         app->view_y = y;
