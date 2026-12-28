@@ -17,10 +17,12 @@ else
         nested=$root/../umber-gallery/tools/nested-hyprland
     fi
 fi
-work=${WORK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rotulus/pictures}
+parent=${WORK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rotulus/pictures}
 images=${OUT_DIR:-$root/docs/images}
-rm -rf "$work"
-mkdir -p "$work/tests" "$images"
+mkdir -p "$parent" "$images"
+work=$(mktemp -d "$parent/run.XXXXXX")
+trap 'if [ $? = 0 ]; then rm -rf "$work"; else echo "the files of this run are in $work" >&2; fi' EXIT
+mkdir "$work/tests"
 
 make -s -j2 -C "$root" build/rotulus
 xdg=$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml
