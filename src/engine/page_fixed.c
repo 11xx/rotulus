@@ -1,5 +1,6 @@
 #include "engine/page_internal.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1040,6 +1041,15 @@ static bool cell_row_has_fixed(const rot_page *page, uint32_t cy) {
     return memchr(frow, 1, page->cells_w) != NULL;
 }
 
+#define BYTE_LOW_BITS UINT64_C(0x7F7F7F7F7F7F7F7F)
+static_assert(ROT_FIXED_CELL == 8, "one word holds a row of a cell");
+
+static inline uint64_t cell_row(const uint8_t *p) {
+    uint64_t word;
+    memcpy(&word, p, sizeof word);
+    return word;
+}
+
 static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
                                uint32_t cy, int32_t dx, int32_t dy) {
     size_t idx = (size_t)cy * page->cells_w + cx;
@@ -1055,27 +1065,20 @@ static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t
     uint32_t x1 = x0 + ROT_FIXED_CELL;
     uint32_t y1 = y0 + ROT_FIXED_CELL;
 
-    bool all_seen = true;
-    bool all_unseen = true;
-    bool all_eq_ref = true;
+    uint64_t seen_everywhere = UINT64_MAX;
+    uint64_t seen_somewhere = 0U;
+    uint64_t differs = 0U;
     for (uint32_t y = y0; y < y1; ++y) {
         size_t off = (size_t)y * page->width + x0;
-        const uint8_t *pq = page->ref_qual + off;
-        for (uint32_t x = 0U; x < ROT_FIXED_CELL; ++x) {
-            if (pq[x] >= 2U) {
-                all_unseen = false;
-            } else {
-                all_seen = false;
-            }
-        }
-        if (all_seen && memcmp(page->curr_plane.luma + off, page->ref_plane.luma + off, ROT_FIXED_CELL) != 0) {
-            all_eq_ref = false;
-        }
-        if (!all_seen && !all_unseen) {
-            return false;
-        }
+        uint64_t seen = cell_row(page->ref_qual + off) & UINT64_C(0xFEFEFEFEFEFEFEFE);
+        seen = (((seen & BYTE_LOW_BITS) + BYTE_LOW_BITS) | seen) & ~BYTE_LOW_BITS;
+        seen_everywhere &= seen;
+        seen_somewhere |= seen;
+        differs |= cell_row(page->curr_plane.luma + off) ^ cell_row(page->ref_plane.luma + off);
     }
-    if (all_seen && !all_eq_ref) {
+    bool all_seen = seen_everywhere == ~BYTE_LOW_BITS;
+    bool all_unseen = seen_somewhere == 0U;
+    if ((!all_seen && !all_unseen) || (all_seen && differs != 0U)) {
         return false;
     }
     if (all_unseen && cs->contra_count != 0U) {
@@ -1089,7 +1092,7 @@ static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t
             const uint8_t *pp = page->prev_plane.luma + (size_t)y * page->width + x0;
             const uint8_t *pb = page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)bdy) * page->width +
                                 (size_t)((int64_t)x0 - (int64_t)bdx);
-            if (memcmp(pp, pb, ROT_FIXED_CELL) != 0) {
+            if (cell_row(pp) != cell_row(pb)) {
                 return false;
             }
         }

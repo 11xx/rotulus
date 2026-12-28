@@ -435,6 +435,20 @@ typedef struct periodic_lag_set {
     size_t count;
 } periodic_lag_set;
 
+static inline uint32_t step_size(uint32_t a, uint32_t b) {
+    return a > b ? a - b : b - a;
+}
+
+/* Sums how far two profiles differ from themselves lag further on, at every step-th place. */
+ROT_AVX2_CLONES
+static uint64_t lag_error(const uint32_t *s1, const uint32_t *s2, uint32_t n, uint32_t lag, uint32_t step) {
+    uint64_t err = 0U;
+    for (uint32_t i = 0U; i < n; i += step) {
+        err += step_size(s1[i], s1[i + lag]) + step_size(s2[i], s2[i + lag]);
+    }
+    return err;
+}
+
 static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t len, uint32_t out_lags[4],
                              size_t *out_count) {
     *out_count = 0U;
@@ -452,16 +466,8 @@ static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t le
     uint32_t step = len > 512U ? 2U : 1U;
     for (uint32_t lag = 4U; lag <= max_lag; ++lag) {
         uint32_t n = len - lag;
-        uint64_t err = 0U;
-        uint32_t cnt = 0U;
-        for (uint32_t i = 0U; i < n; i += step) {
-            uint32_t a1 = s1[i];
-            uint32_t b1 = s1[i + lag];
-            uint32_t a2 = s2[i];
-            uint32_t b2 = s2[i + lag];
-            err += (a1 > b1 ? a1 - b1 : b1 - a1) + (a2 > b2 ? a2 - b2 : b2 - a2);
-            cnt++;
-        }
+        uint32_t cnt = (n + step - 1U) / step;
+        uint64_t err = lag_error(s1, s2, n, lag, step);
         double score = cnt > 0U ? (double)err / (double)cnt : 1e30;
         /* Keep well-separated minima (>= 4 px apart) so a wide flat valley does not consume all slots. */
         bool merged = false;
@@ -515,6 +521,50 @@ static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t le
     *out_count = found;
 }
 
+typedef struct period_sums {
+    uint32_t *level; /* brightness of every column */
+    uint32_t *change; /* brightness steps down every column */
+    uint32_t row_level;
+    uint32_t row_change;
+} period_sums;
+
+/* Adds usable pixels x0 to x1 of a row. before is the last usable brightness to their left. */
+ROT_AVX2_CLONES
+static void add_period_run(period_sums *sums, const uint8_t *row, const uint8_t *up, uint32_t x0, uint32_t x1,
+                           uint32_t before) {
+    uint32_t *restrict level = sums->level;
+    uint32_t *restrict change = sums->change;
+    uint32_t row_level = 0U;
+    uint32_t row_change = step_size(row[x0], before);
+    for (uint32_t x = x0; x < x1; ++x) {
+        row_level += row[x];
+        level[x] += row[x];
+    }
+    for (uint32_t x = x0 + 1U; x < x1; ++x) {
+        row_change += step_size(row[x], row[x - 1U]);
+    }
+    for (uint32_t x = x0; up != NULL && x < x1; ++x) {
+        change[x] += step_size(row[x], up[x]);
+    }
+    sums->row_level += row_level;
+    sums->row_change += row_change;
+}
+
+/* Returns the end of the usable pixels that start at x. */
+static uint32_t usable_run_end(const uint8_t *mask, uint32_t x, uint32_t width) {
+    uint64_t word = 0U;
+    for (; x + sizeof word <= width; x += (uint32_t)sizeof word) {
+        memcpy(&word, mask + x, sizeof word);
+        if (word != 0U) {
+            break;
+        }
+    }
+    while (x < width && mask[x] == 0U) {
+        ++x;
+    }
+    return x;
+}
+
 static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
     if (page->curr_periods_valid) {
         return ROT_OK;
@@ -537,25 +587,21 @@ static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
     for (uint32_t y = 0U; y < h; ++y) {
         const uint8_t *row = page->curr_plane.luma + (size_t)y * w;
         const uint8_t *mrow = mask != NULL ? mask + (size_t)y * w : NULL;
-        uint32_t s1 = 0U;
-        uint32_t s2 = 0U;
-        uint32_t prev = row[0];
-        for (uint32_t x = 0U; x < w; ++x) {
+        const uint8_t *up = y > 0U ? row - w : NULL;
+        period_sums sums = {.level = cs1, .change = cs2};
+        uint32_t before = row[0];
+        for (uint32_t x = 0U; x < w;) {
             if (mrow != NULL && mrow[x] != 0U) {
+                ++x;
                 continue;
             }
-            uint32_t v = row[x];
-            s1 += v;
-            s2 += v > prev ? v - prev : prev - v;
-            cs1[x] += v;
-            if (y > 0U) {
-                uint32_t up = page->curr_plane.luma[(size_t)(y - 1U) * w + x];
-                cs2[x] += v > up ? v - up : up - v;
-            }
-            prev = v;
+            uint32_t end = mrow != NULL ? usable_run_end(mrow, x, w) : w;
+            add_period_run(&sums, row, up, x, end, before);
+            before = row[end - 1U];
+            x = end;
         }
-        rs1[y] = s1;
-        rs2[y] = s2;
+        rs1[y] = sums.row_level;
+        rs2[y] = sums.row_change;
     }
     find_1d_min_lags(rs1, rs2, h, page->curr_ylags, &page->curr_yn);
     find_1d_min_lags(cs1, cs2, w, page->curr_xlags, &page->curr_xn);
