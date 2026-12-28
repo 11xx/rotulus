@@ -1285,6 +1285,21 @@ static void test_meeting_destinations(void) {
     assert(run_shell(tmp_dir, "rm -r real link down b.png err rotulus; rmdir \"$PWD\"") == 0);
 }
 
+static void test_picture_to_standard_output(void) {
+    char tmp_dir[] = "/tmp/rotulus-stdout-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char err[1024], err_path[512];
+    snprintf(err_path, sizeof err_path, "%s/err", tmp_dir);
+    assert(run_shell(tmp_dir, "\"$R\" scroll -o - --format png --geometry '0,0 9x9' 2>err") == 2);
+    read_text_file(err_path, err, sizeof err);
+    assert(strstr(err, "-o - requires --foreground or --duration") != NULL);
+    assert(run_shell(tmp_dir, "test ! -e rotulus") == 0); /* no session was claimed */
+    assert(run_shell(tmp_dir, "\"$R\" scroll --foreground -o - --format jxl --geometry '0,0 9x9' 2>err") == 2);
+    read_text_file(err_path, err, sizeof err);
+    assert(strstr(err, "only supports PNG") != NULL);
+    assert(run_shell(tmp_dir, "rm err; rmdir \"$PWD\"") == 0);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1394,6 +1409,7 @@ int main(void) {
     test_failed_standard_output();
     test_file_size_limit();
     test_meeting_destinations();
+    test_picture_to_standard_output();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

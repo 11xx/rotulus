@@ -28,7 +28,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 - `0`: completed cleanly.
 - `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
-- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, outputs that meet, `--format jxl -o -`, or `unmark` targeting its own input).
+- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file`, `--no-session` or `-o -` in detached mode, outputs that meet, `--format jxl -o -`, or `unmark` targeting its own input).
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed).
 - `4`: incomplete capture saved after a late error (such as output mode or scale change, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Also returned when the picture was written but the strips or the result JSON could not be: the picture stays, and no strips are listed. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
 - `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled region selection).
@@ -195,7 +195,7 @@ Transient unplaced frames that later rejoin earlier content continuously are cou
 
 ## Result Record (`--json` / `--result-json FILE`)
 
-Use `--json` with file-output `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so use `--result-json FILE` for those.
+Use `--json` with file-output `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so they refuse `-o -`. Use `--result-json FILE` for their record.
 
 The emitted `rotulus/capture-1` JSON object carries:
 

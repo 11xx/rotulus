@@ -307,7 +307,16 @@ static rot_image_format resolve_requested_format(const rot_cli_opts *opts, const
 }
 
 bool rot_check_destinations(const rot_cli_opts *opts, const rot_config *cfg) {
-    (void)cfg;
+    if (opts->output != NULL && strcmp(opts->output, "-") == 0) {
+        if (!strcmp(opts->cmd, "scroll") && !opts->foreground && !opts->has_duration) {
+            fprintf(stderr, "rotulus: -o - requires --foreground or --duration\n");
+            return false;
+        }
+        if (resolve_requested_format(opts, cfg) == ROT_FMT_JXL) {
+            fprintf(stderr, "rotulus: standard output only supports PNG format\n");
+            return false;
+        }
+    }
     return rot_cli_destinations_apart(opts);
 }
 
