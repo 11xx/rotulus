@@ -1300,6 +1300,27 @@ static void test_picture_to_standard_output(void) {
     assert(run_shell(tmp_dir, "rm err; rmdir \"$PWD\"") == 0);
 }
 
+/* The marker of an earlier capture is gone before the selection opens, and stays gone after a cancel. */
+static void test_ready_file_before_capture(void) {
+    char tmp_dir[] = "/tmp/rotulus-ready-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char path[512];
+    snprintf(path, sizeof path, "%s/slurp", tmp_dir);
+    write_text_file(path,
+                    "#!/bin/sh\ncd \"$XDG_CONFIG_HOME\"; echo ran >ran; test -e ready && echo stale >ran\nexit 1\n");
+    assert(chmod(path, 0755) == 0);
+    assert(run_shell(tmp_dir, "echo old >ready; PATH=$PWD:$PATH \"$R\" scroll --foreground --ready-file ready -o a.png "
+                              "2>/dev/null") == 130);
+    assert(run_shell(tmp_dir, "test \"$(cat ran)\" = ran && test ! -e ready && rm ran") == 0);
+
+    /* One that cannot go stops the capture before anybody draws a box. */
+    assert(run_shell(tmp_dir, "mkdir ready; PATH=$PWD:$PATH \"$R\" scroll --foreground --ready-file ready -o a.png "
+                              "2>err") == 2);
+    assert(run_shell(tmp_dir, "grep -q 'could not remove ready file ready' err && test ! -e ran") == 0);
+    assert(run_shell(tmp_dir, "\"$R\" status >/dev/null") == 1);
+    assert(run_shell(tmp_dir, "rm -r ready slurp err rotulus; rmdir \"$PWD\"") == 0);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1410,6 +1431,7 @@ int main(void) {
     test_file_size_limit();
     test_meeting_destinations();
     test_picture_to_standard_output();
+    test_ready_file_before_capture();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

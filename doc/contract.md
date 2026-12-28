@@ -166,7 +166,7 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 When invoked with `scroll --foreground`:
 
 - The process participates in the global session protocol unless `--no-session` is passed.
-- If `--ready-file FILE` is supplied, any pre-existing file at `FILE` is unlinked after session claim succeeds, created atomically immediately after the initial unscrolled frame is captured, and removed on process exit.
+- If `--ready-file FILE` is supplied, any pre-existing file at `FILE` is unlinked as soon as the session is claimed, before a region is selected. `FILE` is created atomically immediately after the initial unscrolled frame is captured, and removed when capturing ends. If it cannot be removed at the start or created, the command exits `2` without a picture. A killed process leaves it behind until the next capture.
 - Signal handlers remain active until all outputs finish writing:
   - `SIGUSR1` finishes capture cleanly, writes optional strips, the archive image, and optional result JSON, and exits `0` (or `4` if a late capture error occurred). Repeated `SIGUSR1` signals while finishing are idempotent.
   - `SIGTERM` or `SIGINT` cancels capture cleanly (aborting in-progress PNG/JPEG XL writes before replacing any target path), removes any partial strips and auto-reserved output files while preserving untouched pre-existing explicit `-o` and `--result-json` files, and exits `130`.

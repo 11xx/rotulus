@@ -95,6 +95,14 @@ static bool touch_atomic(const char *path) {
     return true;
 }
 
+static bool remove_ready_file(const char *path) {
+    if (unlink(path) == 0 || errno == ENOENT) {
+        return true;
+    }
+    fprintf(stderr, "rotulus: could not remove ready file %s (%s)\n", path, strerror(errno));
+    return false;
+}
+
 static bool tool_in_path(const char *name) {
     const char *path_env = getenv("PATH");
     if (path_env == NULL) {
@@ -812,7 +820,10 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     }
 
     int rc = 2;
-    bool ready_armed = false;
+    /* A marker left by a killed capture says nothing about this one. */
+    if (opts->ready_file != NULL && !remove_ready_file(opts->ready_file)) {
+        goto cleanup;
+    }
     if (opts->geometry == NULL) {
         if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
             fprintf(stderr, "rotulus: region selection cancelled\n");
@@ -830,11 +841,6 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
         rc = 130;
         goto cleanup;
     }
-    if (opts->ready_file != NULL) {
-        (void)unlink(opts->ready_file);
-        ready_armed = true;
-    }
-
     rot_wl_capture *wl = NULL;
     rot_screen_stream *stream = NULL;
     rot_page *page = NULL;
@@ -853,23 +859,23 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     if (session != NULL && rot_session_update(session, "capturing", geom_buf) != ROT_SESSION_OK) {
         fprintf(stderr, "rotulus: warning: failed to update session phase to capturing\n");
     }
-    if (opts->ready_file != NULL) {
-        (void)touch_atomic(opts->ready_file);
+    bool ready = opts->ready_file == NULL || touch_atomic(opts->ready_file);
+    if (ready) {
+        run_scroll_loop(stream, page, ov, opts, &loop_st);
+    } else {
+        fprintf(stderr, "rotulus: could not create ready file %s\n", opts->ready_file);
     }
-
-    run_scroll_loop(stream, page, ov, opts, &loop_st);
     double scale = rot_screen_stream_scale(stream);
 
     rot_overlay_close(ov);
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
-    if (ready_armed && opts->ready_file != NULL) {
-        (void)unlink(opts->ready_file);
-        ready_armed = false;
+    if (ready && opts->ready_file != NULL) {
+        (void)remove_ready_file(opts->ready_file);
     }
-    if (rot_sig_cancel_requested()) {
+    if (!ready || rot_sig_cancel_requested()) {
         rot_page_close(page);
-        rc = 130;
+        rc = ready ? 130 : 2;
         goto cleanup;
     }
 
@@ -882,9 +888,6 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
 cleanup:
     rot_shelf_release(shelf);
     rot_selector_close(selector);
-    if (ready_armed && opts->ready_file != NULL) {
-        (void)unlink(opts->ready_file);
-    }
     rot_session_release(session);
     rot_sig_close();
     return rc;

@@ -113,6 +113,30 @@ layers=$(hyprctl layers)
 rmdir "$recent/.discard"
 echo "e2e: file shots, strips and result JSON left recent pictures, pile and clipboard alone"
 
+# A direct scroll can write its picture to standard output. A background one has none.
+"$rotulus" scroll --duration 0.3 --geometry "$region" -o - >"$work/piped.png"
+cmp -n 8 "$work/piped.png" "$work/detail.png"
+if "$rotulus" scroll --geometry "$region" -o - --format png 2>"$work/background.err"; then
+    echo "FAIL: a background scroll accepted standard output" >&2
+    exit 1
+fi
+status=0
+"$rotulus" status >"$work/idle.out" || status=$?
+test "$status" = 1
+
+# A ready file that cannot be created ends the capture. The dangling link stops even the superuser.
+ln -s missing-dir "$work/dangling"
+status=0
+"$rotulus" scroll --duration 0.3 --geometry "$region" --ready-file "$work/dangling/ready" -o "$work/unready.png" \
+    2>"$work/unready.err" || status=$?
+test "$status" = 2
+grep -q 'could not create ready file' "$work/unready.err"
+test ! -e "$work/unready.png"
+"$rotulus" scroll --duration 0.3 --geometry "$region" --ready-file "$work/ready" -o "$work/marked.png" >/dev/null
+test ! -e "$work/ready"
+
+echo "e2e: refused outputs and ready files"
+
 # 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL).
 scroll_to 0 0
 rm -f "$work/ready"
