@@ -978,6 +978,20 @@ static bool is_conclusive(const rot_page *page, const exact_eval *ev, const exac
     return true;
 }
 
+/* Lines of text also draw candidates onto common rows and columns. On a real grid at least half the view agrees with
+ * itself one cell on both ways, or nearly all of it one way. */
+static bool view_shows_grid(const rot_page *page, const uint8_t *mask, rot_grid grid) {
+    const rot_plane *view = &page->curr_plane;
+    rot_agreement across = rot_plane_compare(view, mask, view, mask, (int32_t)grid.x, 0);
+    rot_agreement down = rot_plane_compare(view, mask, view, mask, 0, (int32_t)grid.y);
+    if (across.textured == 0U || down.textured == 0U) {
+        return true;
+    }
+    double a = (double)across.equal / (double)across.textured;
+    double d = (double)down.equal / (double)down.textured;
+    return fmin(a, d) >= 0.5 || fmax(a, d) >= 0.8;
+}
+
 /* Candidates with real votes that share a row and others that share a column show content that repeats both ways. */
 static rot_grid find_candidate_grid(const exact_eval *evals, size_t eval_count) {
     uint32_t top = 0U;
@@ -1451,6 +1465,9 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exac
 
     *out_eval_count = eval_count;
     rot_grid grid = find_candidate_grid(evals, eval_count);
+    if (grid.x > 0U && !view_shows_grid(page, curr_mask, grid)) {
+        grid = (rot_grid){0};
+    }
     bool any_ambiguous = false;
     for (size_t p = 0; p < page->part_count; ++p) {
         if (!page->parts[p].alive) {

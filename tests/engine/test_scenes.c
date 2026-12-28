@@ -894,16 +894,20 @@ static void test_repeating_content(void) {
         uint64_t seed;
         uint32_t parts; /* most that may remain */
         uint32_t lost;
+        bool passes;
     } cases[] = {
         /* a calendar that jumps by several cells */
-        {UINT64_C(0x7613d872b612aa76), 2U, 3U},
+        {UINT64_C(0x7613d872b612aa76), 2U, 3U, true},
         /* a terminal and a chat of which a thin strip also fits elsewhere */
-        {UINT64_C(0x0c5706153e27c23e), 1U, 0U},
-        {UINT64_C(0x03814401371e3370), 1U, 0U},
+        {UINT64_C(0x0c5706153e27c23e), 1U, 0U, true},
+        {UINT64_C(0x03814401371e3370), 1U, 0U, true},
         /* a chat with a thin, unlike copy in an earlier part */
-        {UINT64_C(0xe58f91ff71481423), 4U, 19U},
+        {UINT64_C(0xe58f91ff71481423), 4U, 19U, false},
         /* a flickering article whose parts contradict each other */
-        {UINT64_C(0x22ee241e68c98bc5), 1U, 1U},
+        {UINT64_C(0x22ee241e68c98bc5), 1U, 1U, true},
+        /* two chats whose lines share columns and rows with other lines, but are no grid */
+        {UINT64_C(0x7675280b8ff2e806), 1U, 0U, true},
+        {UINT64_C(0xa3e11e4346f95ccc), 1U, 0U, true},
     };
     sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
@@ -911,7 +915,7 @@ static void test_repeating_content(void) {
         sc_scene *sc = NULL;
         assert(sc_random_open(cases[i].seed, name, sizeof name, &sc));
         sc_result res = sc_run_scene_open(sc, &opts);
-        assert(res.false_joins == 0U);
+        assert(res.false_joins == 0U && res.parts > 0U && res.passed == cases[i].passes);
         assert(res.parts <= cases[i].parts && res.lost_frames <= cases[i].lost);
         sc_scene_close(sc);
     }
@@ -948,14 +952,24 @@ static void test_sparse_sheet(void) {
     int x = 0;
     int y = 0;
     int lost = 0;
+    /* A part counts from its own first view. */
+    bool known[STEPS] = {false};
+    int origin_x[STEPS] = {0};
+    int origin_y[STEPS] = {0};
     for (int i = 0; i < STEPS; ++i) {
         rot_frame frame = {
             .width = VIEW_W, .height = VIEW_H, .stride = stride, .pixels = doc + (size_t)y * stride + (size_t)x * 4U};
         rot_page_step step = {0};
         assert(rot_page_add(page, &frame, &step) == ROT_OK);
         lost += step.event == ROT_PAGE_LOST ? 1 : 0;
-        if (step.event != ROT_PAGE_LOST && step.part == 0U) {
-            assert(step.x == x && step.y == y);
+        if (step.event != ROT_PAGE_LOST) {
+            assert(step.part < STEPS);
+            if (!known[step.part]) {
+                known[step.part] = true;
+                origin_x[step.part] = x - step.x;
+                origin_y[step.part] = y - step.y;
+            }
+            assert(step.x + origin_x[step.part] == x && step.y + origin_y[step.part] == y);
         }
         x += (int)sc_rng_u32(&rng, 50U);
         y += 8 + (int)sc_rng_u32(&rng, 72U);
