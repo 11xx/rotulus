@@ -28,7 +28,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 - `0`: completed cleanly.
 - `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
-- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, `--format jxl -o -`, or `unmark` targeting its own input).
+- `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file` or `--no-session` in detached mode, outputs that meet, `--format jxl -o -`, or `unmark` targeting its own input).
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed).
 - `4`: incomplete capture saved after a late error (such as output mode or scale change, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Also returned when the picture was written but the strips or the result JSON could not be: the picture stays, and no strips are listed. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error.
 - `130`: cancelled (`SIGINT`, `SIGTERM`, or cancelled region selection).
@@ -56,6 +56,8 @@ Use dotted names, for example `rotulus config set capture.copy path` and `rotulu
 Without `-o`, permanent files go to `output.directory` or, when unset, `~/Pictures/Screenshots`. Names follow `rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`. The file is claimed exclusively with `O_CREAT | O_EXCL`, adding `-2`, `-3` and so on before the extension to prevent collisions.
 
 When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL, and PNG only for a page beyond what JPEG XL readers accept: 65,536 groups of up to 1024 by 1024 pixels, a few of which describe the whole. `rotulus` itself opens pictures of up to 4,000,000 pixels a side and 4 GiB unpacked. It still saves a larger page, but shows no preview of it and cannot read its text, unmark it or convert it. Standard output (`-`) always writes PNG.
+
+The picture, the result JSON, the ready file and the strips need places of their own. If one would replace another, or stand where another needs a folder, the command exits 2 before it captures anything. Paths are compared by where they lead, through symbolic links and `..`. Other files may share the strips folder if they are not named `strips.json` or `strip-NNNN.png`.
 
 ## Screenshots and recent pictures
 

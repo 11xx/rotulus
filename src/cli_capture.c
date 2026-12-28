@@ -306,6 +306,11 @@ static rot_image_format resolve_requested_format(const rot_cli_opts *opts, const
     return fmt;
 }
 
+bool rot_check_destinations(const rot_cli_opts *opts, const rot_config *cfg) {
+    (void)cfg;
+    return rot_cli_destinations_apart(opts);
+}
+
 int rot_report_slurp_failure(rot_slurp_status st) {
     if (st == ROT_SLURP_NOT_FOUND) {
         fprintf(stderr, "rotulus: slurp not found in PATH\n");

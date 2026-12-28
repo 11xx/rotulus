@@ -1239,6 +1239,52 @@ static void test_file_size_limit(void) {
     assert(run_shell(tmp_dir, "rm -r in.png slurp ignored rotulus 2>/dev/null; rmdir \"$PWD\"") == 0);
 }
 
+static void test_meeting_destinations(void) {
+    char tmp_dir[] = "/tmp/rotulus-meet-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    assert(run_shell(tmp_dir, "mkdir -p real/deep; ln -s real link; ln -s real/deep down; ln -s a.png b.png") == 0);
+    const char *meeting[] = {
+        "shot -o same.png --result-json ./same.png",
+        "shot -o real/same.png --result-json link/same.png",
+        "shot -o real/same.png --result-json down/../same.png",
+        "shot -o new/x/../same.png --result-json new/same.png",
+        "shot -o new/strips.json --strips-dir new",
+        "shot -o link/strip-0001.png --strips-dir real/",
+        "shot -o a.png --result-json link/strip-12345.png --strips-dir down/..",
+        "shot -o new --strips-dir new",
+        "shot -o new --strips-dir new/strips",
+        "shot -o new --result-json new/result.json",
+        "scroll --foreground -o a.png --ready-file $PWD/a.png",
+        "scroll --duration 1 --result-json a --ready-file a",
+        "scroll -o a.png --result-json a.png",
+    };
+    const char *apart[] = {
+        "shot -o a.png --result-json b.png",
+        "shot -o real/a.png --result-json link/a.json --strips-dir real",
+        "shot -o new/strip-1.png --result-json new/strips.json.bak --strips-dir new",
+        "shot -o new/more/strips.json --strips-dir new",
+        "shot -o news --strips-dir new",
+        "scroll --foreground -o - --result-json ./-",
+    };
+    char command[512], err[1024], err_path[512];
+    snprintf(err_path, sizeof err_path, "%s/err", tmp_dir);
+    for (size_t i = 0U; i < sizeof meeting / sizeof *meeting; ++i) {
+        snprintf(command, sizeof command, "\"$R\" %s --geometry '0,0 9x9' 2>err", meeting[i]);
+        assert(run_shell(tmp_dir, command) == 2);
+        read_text_file(err_path, err, sizeof err);
+        assert(strstr(err, "get in each other's way") != NULL);
+    }
+    for (size_t i = 0U; i < sizeof apart / sizeof *apart; ++i) {
+        snprintf(command, sizeof command, "\"$R\" %s --geometry '0,0 9x9' 2>err", apart[i]);
+        assert(run_shell(tmp_dir, command) == 2);
+        read_text_file(err_path, err, sizeof err);
+        assert(strcmp(err, "rotulus: could not connect to Wayland display\n") == 0);
+    }
+    /* Nothing is created on the way to a refusal. */
+    assert(run_shell(tmp_dir, "test ! -e new") == 0);
+    assert(run_shell(tmp_dir, "rm -r real link down b.png err rotulus; rmdir \"$PWD\"") == 0);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1347,6 +1393,7 @@ int main(void) {
     test_named_pipes_never_block();
     test_failed_standard_output();
     test_file_size_limit();
+    test_meeting_destinations();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

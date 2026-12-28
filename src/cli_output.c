@@ -1,10 +1,11 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "cli_output.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -30,6 +31,105 @@ rot_status rot_cli_choose_format(rot_image_format requested, const char *out_pat
     }
     *out = rot_picture_format(out_path, requested, source);
     return ROT_OK;
+}
+
+/* Finds where path leads. Folders that are missing will be created as they are written, so only the existing part can
+ * hold links. The last name of a file is replaced and not followed. */
+static bool locate(const char *path, bool is_dir, char out[PATH_MAX]) {
+    char head[PATH_MAX];
+    size_t cut = strlen(path);
+    if (cut == 0U || cut >= sizeof head) {
+        return false;
+    }
+    for (bool look = is_dir;; look = true) {
+        memcpy(head, path, cut);
+        head[cut] = '\0';
+        if (look && realpath(cut > 0U ? head : ".", out) != NULL) {
+            break;
+        }
+        if (cut == 0U || (look && errno != ENOENT && errno != ENOTDIR)) {
+            return false;
+        }
+        while (cut > 0U && path[cut - 1U] == '/') {
+            cut -= 1U;
+        }
+        while (cut > 0U && path[cut - 1U] != '/') {
+            cut -= 1U;
+        }
+    }
+    size_t len = strlen(out);
+    for (const char *name = path + cut; *name != '\0';) {
+        size_t n = strcspn(name, "/");
+        if (n == 2U && memcmp(name, "..", 2U) == 0) {
+            while (len > 1U && out[--len] != '/') {
+            }
+        } else if (n > 0U && !(n == 1U && *name == '.')) {
+            if (len + n + 2U > PATH_MAX) {
+                return false;
+            }
+            if (out[len - 1U] != '/') {
+                out[len++] = '/';
+            }
+            memcpy(out + len, name, n);
+            len += n;
+        }
+        name += n + (name[n] == '/');
+    }
+    out[len] = '\0';
+    return true;
+}
+
+/* The rest of path after dir and a slash, or an empty string for dir itself. NULL if path is elsewhere. */
+static const char *path_below(const char *path, const char *dir) {
+    size_t n = dir[1] != '\0' ? strlen(dir) : 0U;
+    if (strncmp(path, dir, n) != 0 || (path[n] != '\0' && path[n] != '/')) {
+        return NULL;
+    }
+    return path + n + (path[n] == '/');
+}
+
+static bool strip_file_name(const char *name) {
+    size_t n = strcspn(name, "/");
+    if (n == strlen("strips.json") && memcmp(name, "strips.json", n) == 0) {
+        return true;
+    }
+    if (strncmp(name, "strip-", 6U) != 0) {
+        return false;
+    }
+    size_t digits = strspn(name + 6, "0123456789");
+    return digits >= 4U && n == 6U + digits + 4U && memcmp(name + 6U + digits, ".png", 4U) == 0;
+}
+
+bool rot_cli_destinations_apart(const rot_cli_opts *opts) {
+    const struct {
+        const char *option;
+        const char *path;
+    } all[] = {
+        {.option = "--output", .path = opts->output != NULL && strcmp(opts->output, "-") != 0 ? opts->output : NULL},
+        {.option = "--result-json", .path = opts->result_json},
+        {.option = "--ready-file", .path = opts->ready_file},
+        {.option = "--strips-dir", .path = opts->strips_dir},
+    };
+    enum { COUNT = sizeof all / sizeof *all, STRIPS = COUNT - 1 };
+    char where[COUNT][PATH_MAX];
+    bool known[COUNT] = {false};
+    for (size_t i = 0U; i < COUNT; ++i) {
+        known[i] = all[i].path != NULL && locate(all[i].path, i == STRIPS, where[i]);
+        for (size_t k = 0U; known[i] && k < i; ++k) {
+            if (!known[k]) {
+                continue;
+            }
+            const char *inside = path_below(where[k], where[i]);
+            bool meet = path_below(where[i], where[k]) != NULL ||
+                        (inside != NULL && (i != STRIPS || *inside == '\0' || strip_file_name(inside)));
+            if (meet) {
+                fprintf(stderr, "rotulus: %s %s and %s %s get in each other's way\n", all[k].option, all[k].path,
+                        all[i].option, all[i].path);
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 rot_status rot_cli_reserve_output_path(const char *dir, const char *kind, const char *ext, char *out_path,

@@ -65,6 +65,9 @@ typedef struct rot_cli_result {
 rot_status rot_cli_choose_format(rot_image_format requested, const char *out_path, const rot_row_source *source,
                                  rot_image_format *out);
 
+/* Refuses outputs of which one would replace another or stand where its folder has to be. */
+bool rot_cli_destinations_apart(const rot_cli_opts *opts);
+
 /* Exclusively claims a unique timestamped filename under dir (or default Screenshots dir). */
 rot_status rot_cli_reserve_output_path(const char *dir, const char *kind, const char *ext, char *out_path,
                                        size_t out_cap);

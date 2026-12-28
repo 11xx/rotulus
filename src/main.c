@@ -129,6 +129,9 @@ static int run_command(int argc, char **argv) {
         }
         return rot_cmd_snip(&opts, &cfg);
     }
+    if ((!strcmp(opts.cmd, "shot") || !strcmp(opts.cmd, "scroll")) && !rot_check_destinations(&opts, &cfg)) {
+        return 2;
+    }
     if (!strcmp(opts.cmd, "shot")) {
         return rot_cmd_shot(&opts, &cfg);
     }
