@@ -160,6 +160,23 @@ def check_drag(p):
     print("one and three files, PNG bytes, order, protection, close and reopen passed")
 
 
+def check_clear_in_drag(p):
+    """The pile leaves the screen with its last picture, and the drag keeps the file."""
+    source = snip(ELSEWHERE)
+    until(badge, "pile before the drag")
+    move(p, W - 100, H - 80)
+    move(p, W - 112, H - ROW)
+    p.event(2, 272, 1)
+    time.sleep(0.08)
+    move(p, W - 128, H - ROW)
+    move(p, 535, 120)
+    rot("recent", "clear")
+    until(lambda: not badge(), "pile gone during the drag")
+    assert pid() and Path(source["path"]).exists()
+    p.event(2, 272, 0)
+    until(lambda: not pid(), "end of the drag")
+
+
 def wait_label(text):
     labels = Path("labels")
     until(lambda: labels.exists() and text in labels.read_text().splitlines(), f"missing label {text}")
@@ -804,6 +821,7 @@ def main():
         check_large(p)
         return
     check_drag(p)
+    check_clear_in_drag(p)
     check_plain_shot(p)
     check_card_actions(p)
     check_removal(p)
