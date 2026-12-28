@@ -266,7 +266,7 @@ static void test_format_selection(const char *dir) {
     }
 }
 
-static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h) {
+static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, bool lossless) {
     JxlEncoder *enc = JxlEncoderCreate(NULL);
     assert(enc != NULL);
     JxlBasicInfo info;
@@ -274,7 +274,7 @@ static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h) {
     info.xsize = w;
     info.ysize = h;
     info.bits_per_sample = 8;
-    info.uses_original_profile = JXL_TRUE;
+    info.uses_original_profile = lossless;
     info.num_color_channels = 3;
     assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
     JxlColorEncoding ce;
@@ -282,7 +282,7 @@ static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h) {
     assert(JxlEncoderSetColorEncoding(enc, &ce) == JXL_ENC_SUCCESS);
 
     JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
-    assert(JxlEncoderSetFrameLossless(fs, JXL_TRUE) == JXL_ENC_SUCCESS);
+    assert(JxlEncoderSetFrameLossless(fs, lossless) == JXL_ENC_SUCCESS);
     assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 1) == JXL_ENC_SUCCESS);
     assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, 0) == JXL_ENC_SUCCESS);
     assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_GROUP_ORDER, 1) == JXL_ENC_SUCCESS);
@@ -326,10 +326,11 @@ static void test_spilled_center_first_jxl(const char *dir) {
     uint32_t h = 2800U;
     char path[2048];
     assert(snprintf(path, sizeof path, "%s/center_spill.jxl", dir) < (int)sizeof path);
-    write_center_first_jxl(path, w, h);
-
     rot_picture *pic = NULL;
     rot_row_source src = {0};
+    write_center_first_jxl(path, 300U, 200U, false);
+    assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
+    write_center_first_jxl(path, w, h, true);
     assert(rot_picture_open(path, &pic, &src) == ROT_OK);
     assert(src.width == w && src.height == h && !src.has_unseen);
 
@@ -952,22 +953,28 @@ static void wait_child_ok(pid_t pid, const char *path) {
 }
 
 static void test_peak_memory(const char *dir) {
-    /* Encoder budget is 60 MiB in plain builds (leaving 40 MiB for the live page under 100 MiB). */
+    /* Encoder budget is 60 MiB in plain builds (leaving 40 MiB for the live page under 100 MiB). titellus holds all
+     * of the pages that it gets, of which 900x28000 is nearly the largest. */
     long cap_kb = 60L * 1024L;
+    long whole_page_kb = 400L * 1024L;
     char p1[2048];
     char p2[2048];
     char p3[2048];
     char p4[2048];
 
-    /* Balance the six forked checks across two lanes (at most two children active at once). */
+    /* Balance the seven forked checks across two lanes (at most two children active at once). */
     assert(snprintf(p1, sizeof p1, "%s/mem_900x28000.jxl", dir) < (int)sizeof p1);
     assert(snprintf(p2, sizeof p2, "%s/mem_2500x40000.jxl", dir) < (int)sizeof p2);
-    pid_t lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 28000U, cap_kb, false);
+    pid_t lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 28000U, whole_page_kb, false);
     pid_t lane_b = spawn_peak_memory(p2, ROT_FMT_JXL, 2500U, 40000U, cap_kb, false);
     wait_child_ok(lane_a, p1);
 
+    assert(snprintf(p1, sizeof p1, "%s/mem_900x40000.jxl", dir) < (int)sizeof p1);
+    lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 40000U, cap_kb, false);
+    wait_child_ok(lane_a, p1);
+
     assert(snprintf(p3, sizeof p3, "%s/mem_900x5000.jxl", dir) < (int)sizeof p3);
-    lane_a = spawn_peak_memory(p3, ROT_FMT_JXL, 900U, 5000U, cap_kb, true);
+    lane_a = spawn_peak_memory(p3, ROT_FMT_JXL, 900U, 5000U, 80L * 1024L, true);
     wait_child_ok(lane_b, p2);
 
     assert(snprintf(p4, sizeof p4, "%s/mem_2500x40000.png", dir) < (int)sizeof p4);

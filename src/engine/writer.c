@@ -13,21 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <titellus.h>
 #include <unistd.h>
 
-enum {
-    JXL_MM_MMAP_THRESHOLD = 256 * 1024,
-    JXL_MM_HDR_BYTES = 64,
-};
-
-typedef struct jxl_alloc_hdr {
-    size_t total;
-    bool is_mmap;
-} jxl_alloc_hdr;
-static_assert(sizeof(jxl_alloc_hdr) <= JXL_MM_HDR_BYTES, "jxl_alloc_hdr fits in 64-byte header prefix");
+/* titellus makes much smaller files, but holds the whole page and more. Longer pages are written as they are read. */
+enum { TITELLUS_MAX_PIXELS = 32 * 1024 * 1024 };
 
 rot_status rot_writer_status_from_errno(int err) {
     if (err == ENOSPC || err == EDQUOT || err == EFBIG) {
@@ -231,45 +223,49 @@ rot_status rot_writer_png_band(const char *path, const rot_row_source *source, u
     return rot_writer_png_band_cancel(path, source, y0, height, composite_white, NULL, NULL);
 }
 
-void *rot_writer_jxl_alloc(void *opaque, size_t size) {
-    (void)opaque;
-    if (size == 0U) {
-        size = 1U;
-    }
-    if (size > SIZE_MAX - JXL_MM_HDR_BYTES) {
-        return NULL;
-    }
-    size_t total = size + JXL_MM_HDR_BYTES;
-    if (size >= JXL_MM_MMAP_THRESHOLD) {
-        void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) {
-            return NULL;
-        }
-        jxl_alloc_hdr hdr = {.total = total, .is_mmap = true};
-        memcpy(p, &hdr, sizeof hdr);
-        return (uint8_t *)p + JXL_MM_HDR_BYTES;
-    }
-    void *p = malloc(total);
-    if (p == NULL) {
-        return NULL;
-    }
-    jxl_alloc_hdr hdr = {.total = total, .is_mmap = false};
-    memcpy(p, &hdr, sizeof hdr);
-    return (uint8_t *)p + JXL_MM_HDR_BYTES;
+typedef struct jxl_stream {
+    const rot_row_source *source;
+    FILE *fp;
+    rot_status status; /* of the first call that failed */
+} jxl_stream;
+
+static bool read_jxl_rows(void *context, uint32_t y, uint32_t rows, uint8_t *pixels, size_t stride) {
+    jxl_stream *stream = context;
+    stream->status = stream->source->read(stream->source->context, y, rows, pixels, stride);
+    return stream->status == ROT_OK;
 }
 
-void rot_writer_jxl_free(void *opaque, void *address) {
-    (void)opaque;
-    if (address == NULL) {
-        return;
+static bool write_jxl_bytes(void *context, const uint8_t *data, size_t size) {
+    jxl_stream *stream = context;
+    if (fwrite(data, 1U, size, stream->fp) != size) {
+        stream->status = rot_writer_status_from_errno(errno);
     }
-    uint8_t *base = (uint8_t *)address - JXL_MM_HDR_BYTES;
-    jxl_alloc_hdr hdr = {0};
-    memcpy(&hdr, base, sizeof hdr);
-    if (hdr.is_mmap) {
-        (void)munmap(base, hdr.total);
-    } else {
-        free(base);
+    return stream->status == ROT_OK;
+}
+
+static rot_status write_with_titellus(FILE *fp, const rot_row_source *source, rot_cancel_fn cancelled,
+                                      void *cancel_ctx) {
+    jxl_stream stream = {.source = source, .fp = fp};
+    const titellus_rows rows = {
+        .read = read_jxl_rows,
+        .context = &stream,
+        .width = source->width,
+        .height = source->height,
+        .layout = source->has_unseen ? TITELLUS_RGBA : TITELLUS_RGBX,
+    };
+    const titellus_options options = {.cancelled = cancelled, .cancel_context = cancel_ctx};
+    const titellus_sink sink = {.write = write_jxl_bytes, .context = &stream};
+    switch (titellus_write_rows(&rows, &options, &sink)) {
+    case TITELLUS_OK:
+        return ROT_OK;
+    case TITELLUS_CANCELLED:
+        return ROT_ERR_CANCELLED;
+    case TITELLUS_NO_MEMORY:
+        return ROT_ERR_NO_MEMORY;
+    case TITELLUS_TOO_LARGE:
+        return ROT_ERR_OVERFLOW;
+    default:
+        return (stream.status != ROT_OK) ? stream.status : ROT_ERR_IO;
     }
 }
 
@@ -284,7 +280,11 @@ static rot_status write_jxl_atomic(const char *path, const rot_row_source *sourc
     if (st != ROT_OK) {
         return st;
     }
-    st = rot_jxl_encode(fp, &(rot_jxl_job){.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx});
+    if ((uint64_t)source->width * source->height <= TITELLUS_MAX_PIXELS) {
+        st = write_with_titellus(fp, source, cancelled, cancel_ctx);
+    } else {
+        st = rot_jxl_encode(fp, &(rot_jxl_job){.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx});
+    }
     return commit_temp_file(fp, tmp_path, path, st, cancelled, cancel_ctx);
 }
 

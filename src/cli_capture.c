@@ -279,15 +279,9 @@ int rot_cmd_doctor(const rot_cli_opts *opts, const rot_config *cfg) {
     printf("%-8s zxdg-output-manager-v1\n", caps.has_xdg_output ? "ok" : "optional");
     printf("%-8s zwlr-layer-shell-v1\n", layer_ok ? "ok" : "optional");
     printf("%-8s slurp\n", tool_in_path("slurp") ? "ok" : "optional");
-    static const char *const libraries[] = {ROT_SONAME_JXL, ROT_SONAME_CRYPTO};
-    bool libraries_ok = true;
-    for (size_t i = 0; i < sizeof libraries / sizeof *libraries; i++) {
-        bool ok = rot_lazy_loads(libraries[i]);
-        printf("%-8s %s\n", ok ? "ok" : "missing", libraries[i]);
-        libraries_ok &= ok;
-    }
-    return (wl_ok && (caps.has_ext_image_copy || caps.has_wlr_screencopy) && cache_ok && cfg_ok && libraries_ok) ? 0
-                                                                                                                 : 1;
+    bool crypto_ok = rot_lazy_loads(ROT_SONAME_CRYPTO);
+    printf("%-8s %s\n", crypto_ok ? "ok" : "missing", ROT_SONAME_CRYPTO);
+    return (wl_ok && (caps.has_ext_image_copy || caps.has_wlr_screencopy) && cache_ok && cfg_ok && crypto_ok) ? 0 : 1;
 }
 
 int rot_cmd_signal(int sig) {

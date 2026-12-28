@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "engine/jxl_encode.h"
 #include "engine/writer.h"
 
 #include <assert.h>
@@ -129,7 +130,13 @@ static rot_status read_rows(void *context, uint32_t y, uint32_t rows, uint8_t *r
     return ROT_OK;
 }
 
-/* Returns the size of the file after libjxl has found every pixel in it. */
+/* The writer of long pages, whatever the size. */
+static void write_page(const char *path, const rot_row_source *source) {
+    FILE *fp = fopen(path, "w+b");
+    assert(fp != NULL && rot_jxl_encode(fp, &(rot_jxl_job){.source = source}) == ROT_OK && fclose(fp) == 0);
+}
+
+/* Returns the size of the file after titellus has found every pixel in it. */
 static uint64_t check_drawn(const char *path, picture *p) {
     rot_row_source source = {
         .width = p->width,
@@ -138,7 +145,7 @@ static uint64_t check_drawn(const char *path, picture *p) {
         .context = p,
         .read = read_rows,
     };
-    assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
+    write_page(path, &source);
     assert(p->next_row == p->height);
     struct stat st = {0};
     assert(stat(path, &st) == 0);
@@ -259,7 +266,7 @@ static void test_level(const char *path) {
     for (size_t i = 0; i < sizeof heights / sizeof *heights; ++i) {
         picture p = draw(PATTERN_ICONS, 0U, 3U, heights[i], false);
         rot_row_source source = {.width = 3U, .height = heights[i], .context = &p, .read = read_rows};
-        assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
+        write_page(path, &source);
         uint8_t head[41];
         FILE *fp = fopen(path, "rb");
         assert(fp != NULL && fread(head, 1U, sizeof head, fp) == sizeof head);
@@ -342,8 +349,8 @@ static bool cancelled_midway(void *context) {
 }
 
 /* Fails while several threads code the picture. The status is the first failure's and the old file stays alone. */
-static void check_failure(const char *dir, const char *path, uint32_t width, failure kind, rot_status expected) {
-    const uint32_t height = ((width == WIDE) ? 27000000U : 7200000U) / width;
+static void check_failure(const char *dir, const char *path, uint32_t width, uint32_t height, failure kind,
+                          rot_status expected) {
     failing_source f = {
         .picture = {.kind = PATTERN_NOISE, .width = width, .height = height},
         .kind = kind,
@@ -374,11 +381,11 @@ static void check_failure(const char *dir, const char *path, uint32_t width, fai
 
 static void test_failures(const char *dir, const char *path) {
     assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
-    static const uint32_t widths[] = {1200U, 1200U, WIDE};
-    for (size_t i = 0; i < sizeof widths / sizeof *widths; ++i) {
-        check_failure(dir, path, widths[i], FAIL_READ, ROT_ERR_OVERFLOW);
-        check_failure(dir, path, widths[i], FAIL_CANCEL, ROT_ERR_CANCELLED);
-        check_failure(dir, path, widths[i], FAIL_SPACE, ROT_ERR_NO_SPACE);
+    static const uint32_t shapes[][2] = {{1200U, 6000U}, {1200U, 30000U}, {WIDE, 800U}}; /* titellus writes the first */
+    for (size_t i = 0; i < sizeof shapes / sizeof *shapes; ++i) {
+        check_failure(dir, path, shapes[i][0], shapes[i][1], FAIL_READ, ROT_ERR_OVERFLOW);
+        check_failure(dir, path, shapes[i][0], shapes[i][1], FAIL_CANCEL, ROT_ERR_CANCELLED);
+        check_failure(dir, path, shapes[i][0], shapes[i][1], FAIL_SPACE, ROT_ERR_NO_SPACE);
     }
 }
 
@@ -405,10 +412,10 @@ static void test_memory(const char *path) {
                 .context = &p,
                 .read = read_rows,
             };
-            const rot_status status = rot_picture_write(path, ROT_FMT_JXL, &source);
+            write_page(path, &source);
             struct rusage used = {0};
-            if (status != ROT_OK || getrusage(RUSAGE_SELF, &used) != 0 || used.ru_maxrss > MEMORY_LIMIT_KB) {
-                fprintf(stderr, "pattern %d: %s, %ld kB\n", turn, rot_status_name(status), used.ru_maxrss);
+            if (getrusage(RUSAGE_SELF, &used) != 0 || used.ru_maxrss > MEMORY_LIMIT_KB) {
+                fprintf(stderr, "pattern %d: %ld kB\n", turn, used.ru_maxrss);
                 _exit(1);
             }
             _exit(0);

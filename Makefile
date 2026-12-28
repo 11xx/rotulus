@@ -26,13 +26,13 @@ PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
 PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
 PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
-PKG_JXL_CFLAGS := $(shell pkg-config --cflags libjxl)
-PKG_JXL_LIBS := $(shell pkg-config --libs libjxl)
+PKG_TITELLUS_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags titellus)
+PKG_TITELLUS_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs titellus)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
 # The siblings are linked statically, so a newer archive needs a new link.
-USH_ARCHIVES := $(foreach dir,$(sort $(patsubst -L%,%,$(filter -L%,$(PKG_USH_LIBS)))),$(wildcard $(dir)/libush_*.a $(dir)/libumber*.a $(dir)/libgishur*.a))
+USH_ARCHIVES := $(foreach dir,$(sort $(patsubst -L%,%,$(filter -L%,$(PKG_USH_LIBS)))),$(wildcard $(dir)/libush_*.a $(dir)/libumber*.a $(dir)/libgishur*.a $(dir)/libtitellus.a))
 
 WL_PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 ifeq ($(WL_PROTO_DIR),)
@@ -68,8 +68,8 @@ PROTO_OBJS = \
 ENGINE_SRCS := $(wildcard src/engine/*.c)
 ENGINE_HDRS := $(wildcard src/engine/*.h)
 ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engine/test_*.c))
-ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4) $(PKG_JXL_LIBS)
-ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4) $(PKG_JXL_CFLAGS)
+ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4) $(PKG_TITELLUS_LIBS)
+ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4) $(PKG_TITELLUS_CFLAGS)
 
 SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/content_map.c \
 	tests/scenes/content_grid.c tests/scenes/content.c tests/scenes/video_pipe.c \
@@ -118,11 +118,11 @@ build/proto/shelf_fonts.h: $(wildcard fonts/*.ttf) Makefile | build/proto
 
 build/rotulus build/rotulus.asan build/test_shelf build/shelf/rotulus: build/proto/shelf_fonts.h
 
-# The command loads these libraries when it first calls them. src/lazy_*.c stand in for them in its link.
+# The command loads this library when it first calls it. src/lazy_crypto.c stands in for it in its link.
 soname = '"$(shell objdump -p $$(pkg-config --variable=libdir $(1))/$(1).so | awk '/SONAME/ { print $$2 }')"'
-LAZY_CFLAGS := -DROT_SONAME_JXL=$(call soname,libjxl) -DROT_SONAME_CRYPTO=$(call soname,libcrypto)
-LAZY_SRCS = src/lazy.c src/lazy_codecs.c
-CLI_LINK_LIBS = -Wl,--as-needed $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 jansson) $(PKG_WL_LIBS) $(PKG_USH_LIBS) \
+LAZY_CFLAGS := -DROT_SONAME_CRYPTO=$(call soname,libcrypto)
+LAZY_SRCS = src/lazy.c src/lazy_crypto.c
+CLI_LINK_LIBS = -Wl,--as-needed $(PKG_TITELLUS_LIBS) $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 jansson) $(PKG_WL_LIBS) $(PKG_USH_LIBS) \
 	-lm -ldl -lpthread
 
 SHELF_SRCS = $(wildcard src/shelf*.c)
@@ -150,6 +150,8 @@ build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENE
 
 build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp -Wl,--wrap=mkdir
 build/engine/test_page: TEST_LDFLAGS = -Wl,--wrap=pwrite
+# Files of another writer, and another reader.
+build/engine/test_writer build/engine/test_jxl: TEST_LDFLAGS = $(shell pkg-config --cflags --libs libjxl)
 
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
 	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
@@ -283,7 +285,7 @@ build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/ro
 	$(AR) rcs $@ $^
 
 build/rotulus.pc: Makefile VERSION | build/lib
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
 build/proto/presentation-time.c build/proto/presentation-time-client-protocol.h &: $(WL_PROTO_DIR)/stable/presentation-time/presentation-time.xml | build/proto
 	wayland-scanner client-header $< build/proto/presentation-time-client-protocol.h
@@ -383,7 +385,7 @@ build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 
 core-test: build/test_rotulus build/rotulus build/test_store
 	test "$$(./build/rotulus --version)" = "rotulus $(VERSION)"
-	! LD_TRACE_LOADED_OBJECTS=1 ./build/rotulus | grep -E 'libjxl|libcrypto'
+	! LD_TRACE_LOADED_OBJECTS=1 ./build/rotulus | grep libcrypto
 	./build/test_rotulus
 	./build/test_store
 
@@ -401,7 +403,7 @@ lib-abi-test: build/librotulus.a build/rotulus.pc $(PROTO_HDRS) $(PROTO_OBJS) $(
 	nm -g --defined-only build/librotulus.a | awk 'NF == 3 { print $$3 }' | sort > build/abi/actual.syms; \
 	diff -u build/abi/expected.syms build/abi/actual.syms; \
 	if grep -iE 'umber|sdl3' build/rotulus.pc; then echo "FAIL: rotulus.pc mentions umber or sdl3"; exit 1; fi; \
-	PKG_CONFIG_PATH=build pkg-config --validate rotulus; \
+	PKG_CONFIG_PATH=build:$(PKG_CONFIG_SEARCH) pkg-config --validate rotulus; \
 	printf '#include <rotulus/rotulus.h>\n#include <rotulus/page.h>\n#include <rotulus/writer.h>\n#include <rotulus/mark.h>\n#include <rotulus/stream.h>\nint main(void) { rot_page *p = NULL; rot_page_live_info(p, NULL); rot_page_close(p); rot_wl_close(NULL); rot_strips_free(NULL); rot_marks_free(NULL); return rot_status_name(ROT_OK) == NULL; }\n' > build/abi/c11_check.c; \
 	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Wstrict-prototypes -Werror -Iinclude build/abi/c11_check.c build/librotulus.a -o build/abi/c11_check $(ENGINE_LIBS) $(PKG_WL_LIBS) -lm -lpthread; \
 	./build/abi/c11_check; \
@@ -412,7 +414,7 @@ lib-abi-test: build/librotulus.a build/rotulus.pc $(PROTO_HDRS) $(PROTO_OBJS) $(
 	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -isystem build/proto $(PKG_WL_CFLAGS) build/abi/wl_coexist.c $(PROTO_OBJS) build/librotulus.a -o build/abi/wl_coexist $(ENGINE_LIBS) $(PKG_WL_LIBS) -lm -lpthread; \
 	./build/abi/wl_coexist; \
 	printf '#include <rotulus/rotulus.h>\n#include <rotulus/writer.h>\n#include <rotulus/mark.h>\nint main(void) { rot_picture *pic = NULL; rot_row_source src = {0}; if (rot_picture_open("/nonexistent-rotulus-abi-test.png", &pic, &src) == ROT_OK) { rot_picture_close(pic); } rot_marks_free(NULL); return rot_status_name(ROT_ERR_NO_SPACE) == NULL; }\n' > build/abi/headless_check.c; \
-	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Werror -Wl,--gc-sections -Iinclude build/abi/headless_check.c build/librotulus.a -o build/abi/headless_check $(PKG_PNG_LIBS) $(PKG_JXL_LIBS) -lm -lpthread; \
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -Werror -Wl,--gc-sections -Iinclude build/abi/headless_check.c build/librotulus.a -o build/abi/headless_check $(PKG_PNG_LIBS) $(PKG_TITELLUS_LIBS) -lm -lpthread; \
 	./build/abi/headless_check; \
 	echo "lib-abi-test: OK"
 
@@ -425,7 +427,7 @@ install: build/rotulus build/librotulus.a build/rotulus.pc
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
 	chmod 0644 $(PREFIX)/lib/pkgconfig/rotulus.pc
 
 clean:
@@ -507,8 +509,8 @@ bench:
 
 BENCH_ROUNDS ?= 15
 BENCH_CACHE ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
-# Checkouts whose writer is libjxl need its threads.
-BENCH_LIBS = $(shell pkg-config --libs --silence-errors libjxl_threads)
+# Older checkouts need libjxl.
+BENCH_LIBS = $(shell pkg-config --libs --silence-errors libjxl libjxl_threads)
 BENCH_TREES = $(if $(BENCH_BASE),base=$(BENCH_BASE)) new=.
 BENCH_DRAW_SRCS = tests/bench/bench.c tests/bench/pictures.c $(filter tests/scenes/content%.c tests/scenes/glyphs.c tests/scenes/draw_prim.c,$(SCENES_CORE_SRCS))
 

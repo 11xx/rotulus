@@ -20,7 +20,7 @@ For compatibility, `rotulus snip` accepts the same capture options and always ta
 - `cancel`: discard the active global scroll capture (`SIGTERM`).
 - `status`: report the active global scroll capture state as `rotulus/session-1` JSON, or exit `1` when idle.
 - `unmark IMAGE -o OUT`: find break bars in a lossless PNG or JPEG XL capture and write a copy without them, streaming row bands without loading the whole image. Refuses to overwrite its input (including symlinks and hardlinks) and prints the count of removed bars (`stderr` when `-o -`).
-- `doctor`: report configuration path and status (honoring `--config`), cache directory writability, Wayland output, capture protocol, and `zwlr-layer-shell-v1` support, `slurp` availability, and whether the libraries it loads on demand can be loaded (JPEG XL and libcrypto).
+- `doctor`: report configuration path and status (honoring `--config`), cache directory writability, Wayland output, capture protocol, and `zwlr-layer-shell-v1` support, `slurp` availability, and whether libcrypto, which it loads on demand, can be loaded.
 
 Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to end option parsing before a positional path.
 
@@ -55,7 +55,7 @@ Use dotted names, for example `rotulus config set capture.copy path` and `rotulu
 
 Without `-o`, permanent files go to `output.directory` or, when unset, `~/Pictures/Screenshots`. Names follow `rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`. The file is claimed exclusively with `O_CREAT | O_EXCL`, adding `-2`, `-3` and so on before the extension to prevent collisions.
 
-When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL, and PNG only for a page beyond what JPEG XL readers accept: 65,536 groups of up to 1024 by 1024 pixels, a few of which describe the whole. `rotulus` itself opens pictures of up to 4,000,000 pixels a side and 4 GiB unpacked. It still saves a larger page, but shows no preview of it and cannot unmark or convert it. Whether its text can be read is up to the provider. Standard output (`-`) always writes PNG.
+When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL, and PNG only for a page beyond what JPEG XL readers accept: 65,536 groups of up to 1024 by 1024 pixels, a few of which describe the whole. `rotulus` itself opens pictures of up to 4,000,000 pixels a side and 4 GiB unpacked. It still saves a larger page, but shows no preview of it and cannot unmark or convert it. Whether its text can be read is up to the provider. Pages of up to 32 Mi (33,554,432) pixels are written by titellus, which holds them in memory while it writes. That takes about 400 MB for the longest of them, and up to 1.5 GB if a map or a photograph fills the whole page. Longer ones are written as they are read, in under 60 MB, and make larger files. JPEG XL files from other programs open if they are lossless with up to 8 bits a channel. Others are refused as `unsupported`. Standard output (`-`) always writes PNG.
 
 The picture, the result JSON, the ready file and the strips need places of their own. If one would replace another, or stand where another needs a folder, the command exits 2 before it captures anything. Paths are compared by where they lead, through symbolic links and `..`. Other files may share the strips folder if they are not named `strips.json` or `strip-NNNN.png`.
 
@@ -275,4 +275,4 @@ Notes:
 
 ## Static Library (`librotulus.a` / `rotulus.pc`)
 
-`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `libjxl`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not pull in `wayland-client`.
+`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `titellus`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not pull in `wayland-client`.

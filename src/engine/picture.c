@@ -11,18 +11,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <jxl/decode.h>
-#include <jxl/memory_manager.h>
 #include <png.h>
 #include <sys/stat.h>
+#include <titellus.h>
 #include <unistd.h>
 
 enum {
     PICTURE_MEM_LIMIT_BYTES = 16 * 1024 * 1024,
-    PICTURE_IO_CHUNK_BYTES = 64 * 1024,
-    PICTURE_IO_MAX_BYTES = 4 * 1024 * 1024,
     PICTURE_BAND_TARGET_BYTES = 2 * 1024 * 1024,
     PICTURE_MAX_SIDE = 4000000,
+    JXL_BAND_ROWS = 1024,
+    JXL_BAND_BYTES = 16 * 1024 * 1024,
 };
 
 static const uint64_t picture_max_spill_bytes = UINT64_C(4) * 1024U * 1024U * 1024U;
@@ -41,18 +40,6 @@ typedef struct png_read_ctx {
     uint8_t *band_buf;
     rot_status status;
 } png_read_ctx;
-
-typedef struct jxl_read_ctx {
-    rot_picture *pic;
-    bool check_alpha;
-    bool failed;
-    rot_status status;
-    uint32_t band_rows;
-    uint32_t cur_band;
-    bool has_band;
-    uint8_t *band_buf;
-    uint8_t *band_touched;
-} jxl_read_ctx;
 
 static rot_status io_status_from_errno(int err) {
     if (err == ENOSPC || err == EDQUOT || err == EFBIG) {
@@ -370,209 +357,91 @@ static rot_status decode_png_file(FILE *fp, rot_picture *pic) {
     return st;
 }
 
-static rot_status jxl_band_init(jxl_read_ctx *ctx) {
-    rot_picture *pic = ctx->pic;
-    ctx->band_rows = pick_spill_band_rows(pic->width, pic->height);
-    uint64_t num_bands = ((uint64_t)pic->height + (uint64_t)ctx->band_rows - 1U) / (uint64_t)ctx->band_rows;
-    uint64_t touched_bytes = (num_bands + 7U) / 8U;
-    if (touched_bytes > SIZE_MAX) {
-        return ROT_ERR_OVERFLOW;
-    }
-    ctx->band_buf = malloc((size_t)ctx->band_rows * pic->row_stride);
-    ctx->band_touched = calloc((size_t)touched_bytes, 1U);
-    if (ctx->band_buf == NULL || ctx->band_touched == NULL) {
-        free(ctx->band_buf);
-        free(ctx->band_touched);
-        ctx->band_buf = NULL;
-        ctx->band_touched = NULL;
+static rot_status status_from_titellus(titellus_status status) {
+    switch (status) {
+    case TITELLUS_OK:
+        return ROT_OK;
+    case TITELLUS_NO_MEMORY:
         return ROT_ERR_NO_MEMORY;
+    case TITELLUS_TOO_LARGE:
+        return ROT_ERR_OVERFLOW;
+    case TITELLUS_NOT_JXL:
+    case TITELLUS_UNSUPPORTED:
+        return ROT_ERR_UNSUPPORTED;
+    default:
+        return ROT_ERR_IO;
     }
-    return ROT_OK;
 }
 
-static rot_status jxl_band_flush(jxl_read_ctx *ctx) {
-    if (!ctx->has_band) {
-        return ROT_OK;
+static bool band_has_transparent(const uint8_t *rgba, uint32_t width, uint32_t rows) {
+    for (uint32_t y = 0; y < rows; ++y) {
+        if (row_has_transparent(rgba + (size_t)y * width * 4U, width)) {
+            return true;
+        }
     }
-    rot_picture *pic = ctx->pic;
-    uint32_t y0 = ctx->cur_band * ctx->band_rows;
-    uint32_t rows = (pic->height - y0 < ctx->band_rows) ? (pic->height - y0) : ctx->band_rows;
-    off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
-    rot_status st = rot_spill_write(pic->spill_fd, ctx->band_buf, (size_t)rows * pic->row_stride, off);
-    ctx->band_touched[ctx->cur_band >> 3U] |= (uint8_t)(1U << (ctx->cur_band & 7U));
-    ctx->has_band = false;
+    return false;
+}
+
+/* Bands as tall as the groups that writers use spare most groups a second decoding. */
+static rot_status read_jxl_to_spill(titellus_reader *reader, rot_picture *pic, bool may_have_alpha) {
+    const size_t most_rows = JXL_BAND_BYTES / pic->row_stride;
+    const uint32_t band_rows = (most_rows >= JXL_BAND_ROWS) ? JXL_BAND_ROWS
+                               : (most_rows > 0U)           ? (uint32_t)most_rows
+                                                            : 1U;
+    uint8_t *band = malloc((size_t)band_rows * pic->row_stride);
+    if (band == NULL) {
+        return ROT_ERR_NO_MEMORY;
+    }
+    rot_status st = ROT_OK;
+    for (uint32_t y = 0; y < pic->height && st == ROT_OK; y += band_rows) {
+        const uint32_t rows = (pic->height - y < band_rows) ? pic->height - y : band_rows;
+        const titellus_rectangle part = {.top = y, .width = pic->width, .height = rows};
+        st = status_from_titellus(titellus_reader_read(reader, part, TITELLUS_RGBA, band, pic->row_stride));
+        if (st == ROT_OK) {
+            pic->has_unseen = pic->has_unseen || (may_have_alpha && band_has_transparent(band, pic->width, rows));
+            st = rot_spill_write(pic->spill_fd, band, (size_t)rows * pic->row_stride,
+                                 (off_t)((uint64_t)y * (uint64_t)pic->row_stride));
+        }
+    }
+    free(band);
     return st;
 }
 
-static rot_status jxl_band_select(jxl_read_ctx *ctx, uint32_t band) {
-    if (ctx->has_band && ctx->cur_band == band) {
-        return ROT_OK;
+static rot_status decode_jxl(const uint8_t *file, size_t size, rot_picture *pic) {
+    titellus_info info;
+    rot_status st = status_from_titellus(titellus_read_info(file, size, &info));
+    if (st == ROT_OK) {
+        st = picture_alloc_storage(pic, info.width, info.height);
     }
-    rot_status st = jxl_band_flush(ctx);
     if (st != ROT_OK) {
         return st;
     }
-    rot_picture *pic = ctx->pic;
-    uint32_t y0 = band * ctx->band_rows;
-    uint32_t rows = (pic->height - y0 < ctx->band_rows) ? (pic->height - y0) : ctx->band_rows;
-    size_t bytes = (size_t)rows * pic->row_stride;
-    if ((ctx->band_touched[band >> 3U] & (1U << (band & 7U))) != 0U) {
-        off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
-        st = rot_spill_read(pic->spill_fd, ctx->band_buf, bytes, off);
-        if (st != ROT_OK) {
-            return st;
-        }
-    } else {
-        memset(ctx->band_buf, 0, bytes);
-    }
-    ctx->cur_band = band;
-    ctx->has_band = true;
-    return ROT_OK;
-}
-
-static void jxl_image_out_cb(void *opaque, size_t x, size_t y, size_t num_pixels, const void *pixels) {
-    jxl_read_ctx *ctx = opaque;
-    rot_picture *pic = ctx->pic;
-    if (ctx->failed || y >= pic->height || x > pic->width || num_pixels > pic->width - x) {
-        ctx->failed = true;
-        return;
-    }
-    const uint8_t *src = pixels;
-    size_t bytes = num_pixels * 4U;
-    if (ctx->check_alpha && !pic->has_unseen && row_has_transparent(src, (uint32_t)num_pixels)) {
-        pic->has_unseen = true;
-    }
     if (pic->pixels != NULL) {
-        memcpy(pic->pixels + y * pic->row_stride + x * 4U, src, bytes);
-        return;
+        st = status_from_titellus(titellus_read(file, size, NULL, TITELLUS_RGBA, pic->pixels, pic->row_stride));
+        pic->has_unseen = st == ROT_OK && info.has_alpha && band_has_transparent(pic->pixels, pic->width, pic->height);
+        return st;
     }
-    uint32_t band = (uint32_t)y / ctx->band_rows;
-    rot_status st = jxl_band_select(ctx, band);
-    if (st != ROT_OK) {
-        ctx->failed = true;
-        ctx->status = st;
-        return;
+    titellus_reader *reader = NULL;
+    st = status_from_titellus(titellus_reader_open(file, size, NULL, &reader));
+    if (st == ROT_OK) {
+        st = read_jxl_to_spill(reader, pic, info.has_alpha);
     }
-    size_t rel_y = y - (size_t)band * ctx->band_rows;
-    memcpy(ctx->band_buf + rel_y * pic->row_stride + x * 4U, src, bytes);
-}
-
-static rot_status feed_jxl_input(JxlDecoder *dec, FILE *fp, uint8_t **inbuf, size_t *cap, size_t *avail, bool *eof) {
-    size_t rem = JxlDecoderReleaseInput(dec);
-    if (rem > 0U) {
-        memmove(*inbuf, *inbuf + (*avail - rem), rem);
-    }
-    if (rem == *cap) {
-        if (*cap >= PICTURE_IO_MAX_BYTES) {
-            return ROT_ERR_IO;
-        }
-        size_t next_cap = (*cap <= PICTURE_IO_MAX_BYTES / 2U) ? (*cap * 2U) : PICTURE_IO_MAX_BYTES;
-        uint8_t *grown = realloc(*inbuf, next_cap);
-        if (grown == NULL) {
-            return ROT_ERR_NO_MEMORY;
-        }
-        *inbuf = grown;
-        *cap = next_cap;
-    }
-    size_t got = fread(*inbuf + rem, 1U, *cap - rem, fp);
-    if (ferror(fp)) {
-        return ROT_ERR_IO;
-    }
-    *avail = rem + got;
-    if (got == 0U) {
-        if (*eof) {
-            return ROT_ERR_IO;
-        }
-        *eof = true;
-        if (rem > 0U && JxlDecoderSetInput(dec, *inbuf, rem) != JXL_DEC_SUCCESS) {
-            return ROT_ERR_IO;
-        }
-        JxlDecoderCloseInput(dec);
-        return ROT_OK;
-    }
-    return (JxlDecoderSetInput(dec, *inbuf, *avail) == JXL_DEC_SUCCESS) ? ROT_OK : ROT_ERR_IO;
+    titellus_reader_close(reader);
+    return st;
 }
 
 static rot_status decode_jxl_file(FILE *fp, rot_picture *pic) {
-    size_t inbuf_cap = PICTURE_IO_CHUNK_BYTES;
-    uint8_t *inbuf = malloc(inbuf_cap);
-    if (inbuf == NULL) {
+    struct stat sb;
+    if (fstat(fileno(fp), &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
+        return ROT_ERR_IO;
+    }
+    const size_t size = (size_t)sb.st_size;
+    uint8_t *file = malloc(size);
+    if (file == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
-    JxlMemoryManager mm = {
-        .opaque = NULL,
-        .alloc = rot_writer_jxl_alloc,
-        .free = rot_writer_jxl_free,
-    };
-    JxlDecoder *dec = JxlDecoderCreate(&mm);
-    if (dec == NULL) {
-        free(inbuf);
-        return ROT_ERR_NO_MEMORY;
-    }
-
-    jxl_read_ctx ctx = {.pic = pic, .status = ROT_OK};
-    rot_status st = ROT_ERR_IO;
-    if (JxlDecoderSetUnpremultiplyAlpha(dec, JXL_TRUE) != JXL_DEC_SUCCESS ||
-        JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
-        goto done;
-    }
-
-    JxlPixelFormat fmt = {
-        .num_channels = 4U,
-        .data_type = JXL_TYPE_UINT8,
-        .endianness = JXL_NATIVE_ENDIAN,
-        .align = 0U,
-    };
-    size_t avail = 0;
-    bool eof = false;
-    bool got_image = false;
-
-    for (;;) {
-        JxlDecoderStatus dst = JxlDecoderProcessInput(dec);
-        if (dst == JXL_DEC_NEED_MORE_INPUT) {
-            st = feed_jxl_input(dec, fp, &inbuf, &inbuf_cap, &avail, &eof);
-            if (st != ROT_OK) {
-                break;
-            }
-        } else if (dst == JXL_DEC_BASIC_INFO) {
-            JxlBasicInfo info;
-            if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS) {
-                st = ROT_ERR_IO;
-                break;
-            }
-            ctx.check_alpha = info.alpha_bits > 0U;
-            st = picture_alloc_storage(pic, info.xsize, info.ysize);
-            if (st == ROT_OK && pic->pixels == NULL) {
-                st = jxl_band_init(&ctx);
-            }
-            if (st != ROT_OK) {
-                break;
-            }
-        } else if (dst == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
-            if (JxlDecoderSetImageOutCallback(dec, &fmt, jxl_image_out_cb, &ctx) != JXL_DEC_SUCCESS) {
-                st = ROT_ERR_IO;
-                break;
-            }
-        } else if (dst == JXL_DEC_FULL_IMAGE) {
-            got_image = true;
-            rot_status flush_st =
-                ctx.failed ? ((ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO) : jxl_band_flush(&ctx);
-            st = flush_st;
-            break;
-        } else if (dst == JXL_DEC_SUCCESS) {
-            st = (got_image && !ctx.failed) ? ROT_OK : ((ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO);
-            break;
-        } else {
-            st = (ctx.status != ROT_OK) ? ctx.status : ROT_ERR_IO;
-            break;
-        }
-    }
-
-done:
-    free(ctx.band_buf);
-    free(ctx.band_touched);
-    JxlDecoderDestroy(dec);
-    free(inbuf);
+    const rot_status st = (fread(file, 1U, size, fp) == size) ? decode_jxl(file, size, pic) : ROT_ERR_IO;
+    free(file);
     return st;
 }
 
@@ -628,8 +497,9 @@ rot_status rot_picture_open(const char *path, rot_picture **out, rot_row_source 
     }
 
     bool is_png = (sig_len >= 8U && png_sig_cmp(sig, 0U, 8U) == 0);
-    JxlSignature jxl_sig = is_png ? JXL_SIG_INVALID : JxlSignatureCheck(sig, sig_len);
-    bool is_jxl = (jxl_sig == JXL_SIG_CODESTREAM || jxl_sig == JXL_SIG_CONTAINER);
+    static const uint8_t container[12] = {0U, 0U, 0U, 12U, 'J', 'X', 'L', ' ', 13U, 10U, 0x87U, 10U};
+    bool is_jxl = (sig[0] == 0xFFU && sig[1] == 0x0AU) ||
+                  (sig_len >= sizeof container && memcmp(sig, container, sizeof container) == 0);
     if (!is_png && !is_jxl) {
         fclose(fp);
         return ROT_ERR_UNSUPPORTED;

@@ -30,7 +30,7 @@ If you keep going, rotulus can start a separate part further down the page. The 
 
 On Linux, your Wayland compositor needs `zwlr-screencopy-manager-v1` or `ext-image-copy-capture-v1` with an output capture source. The border, built-in selector and corner pile use `zwlr-layer-shell-v1`. The selector and pile also need `wp_presentation`. If the selector is unavailable, rotulus tries `slurp`. Install `wl-copy` for clipboard support. Run `rotulus doctor` after installation to check capture support.
 
-Building `librotulus.a` takes a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4` and `libjxl`.
+Building `librotulus.a` takes a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4` and [titellus](https://github.com/11xx/titellus).
 
 The command-line tool also needs `xxd`, Jansson, OpenSSL’s `libcrypto`, [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur) and [umber-shell](https://github.com/11xx/umber-shell). Building the three sibling libraries takes SDL3, Vulkan headers, FreeType, HarfBuzz and `libjpeg`.
 
