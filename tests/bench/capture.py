@@ -185,12 +185,14 @@ def drawn():
 def shelf_rows(count, runs):
     client, _ = outputs(count)
     table = Table()
-    region = f"{round(100 / SCALE)},{round(100 / SCALE)} {round(1920 / SCALE)}x{round(1080 / SCALE)}"
     for _ in range(runs):
         for binary in BINARIES:
             for state in ("cold", "woken"):
                 if state == "cold":
                     quiet_shelf()
+                # A button that stays as it was draws nothing, so the second picture moves it.
+                x, y = (100, 100) if state == "cold" else (220, 140)
+                region = "%d,%d %dx%d" % tuple(round(v / SCALE) for v in (x, y, 1920, 1080))
                 DRAWN.unlink(missing_ok=True)
                 app = launch(binary, "--geometry", region, "--json")
                 app.stdout.read()

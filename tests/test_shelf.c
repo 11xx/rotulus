@@ -21,16 +21,17 @@ static void messages(void) {
     rot_shelf_message m = {.version = 1, .op = ROT_SHELF_FRAME, .region = {.width = 1, .height = 2}};
     rot_shelf_message packet[2] = {m, m};
     rot_shelf_message out = {0};
+    int file;
     assert(send(fds[0], packet, sizeof m - 1, 0) > 0);
-    assert(!rot_shelf_receive(fds[1], getuid(), &out));
+    assert(!rot_shelf_receive(fds[1], getuid(), &out, &file));
     assert(send(fds[0], packet, sizeof packet, 0) > 0);
-    assert(!rot_shelf_receive(fds[1], getuid(), &out));
+    assert(!rot_shelf_receive(fds[1], getuid(), &out, &file));
     assert(send(fds[0], &m, sizeof m, 0) > 0);
-    assert(!rot_shelf_receive(fds[1], getuid() ^ 1U, &out));
-    assert(rot_shelf_receive(fds[1], getuid(), &out) && out.region.height == 2);
+    assert(!rot_shelf_receive(fds[1], getuid() ^ 1U, &out, &file));
+    assert(rot_shelf_receive(fds[1], getuid(), &out, &file) && out.region.height == 2);
     m.region.width = 0;
     assert(send(fds[0], &m, sizeof m, 0) > 0);
-    assert(!rot_shelf_receive(fds[1], getuid(), &out));
+    assert(!rot_shelf_receive(fds[1], getuid(), &out, &file));
     close(fds[0]);
     close(fds[1]);
 }
@@ -40,6 +41,46 @@ static void drive(rot_shelf_bus *bus) {
     rot_shelf_prepare(bus, fds);
     assert(poll(fds, 1 + ROT_SHELF_CLIENTS, 500) > 0);
     rot_shelf_dispatch(bus, fds);
+}
+
+static void announce(rot_shelf_bus *bus, const char *id, rot_image image) {
+    bus->refresh = bus->snip = false;
+    assert(rot_shelf_announce(id, image));
+    drive(bus);
+    drive(bus);
+    assert(bus->refresh && bus->snip);
+}
+
+/* A thumbnail arrives with every pixel, and whatever does not fit changes nothing. */
+static void arrivals(rot_shelf_bus *bus) {
+    rot_image image = {0};
+    assert(rot_image_alloc(ROT_SHELF_THUMB_WIDTH, 7, &image) == ROT_OK);
+    for (size_t i = 0; i < image.stride * image.height; i++) {
+        image.rgba[i] = (uint8_t)(i * 31 >> 3);
+    }
+    const char *id = "1800000000000000000";
+    announce(bus, id, (rot_image){0});
+    assert(!bus->arrival.image.rgba);
+    announce(bus, id, image);
+    const rot_image *got = &bus->arrival.image;
+    assert(!strcmp(bus->arrival.id, id) && got->width == image.width && got->height == image.height);
+    for (uint32_t y = 0; y < image.height; y++) {
+        assert(!memcmp(got->rgba + y * got->stride, image.rgba + y * image.stride, (size_t)image.width * 4));
+    }
+    char short_id[ROT_ID_LEN + 1] = "180";
+    announce(bus, short_id, image);
+    rot_image_free(&image);
+    assert(rot_image_alloc(ROT_SHELF_THUMB_WIDTH + 1, 7, &image) == ROT_OK);
+    announce(bus, "1800000000000000001", image);
+    assert(!strcmp(bus->arrival.id, id));
+    rot_image_free(&image);
+    rot_shelf_images images;
+    rot_shelf_images_init(&images);
+    rot_shelf_images_add(&images, id, bus->arrival.image);
+    bus->arrival = (rot_shelf_arrival){0};
+    rot_item item = {.id = "1800000000000000000"};
+    assert(rot_shelf_find(&images, &item) && images.ready < 0);
+    rot_shelf_images_close(&images);
 }
 
 static void states(void) {
@@ -74,6 +115,7 @@ static void states(void) {
     close(fd);
     drive(&bus);
     assert(!rot_shelf_covered(&bus, r) && bus.refresh);
+    arrivals(&bus);
     int64_t begin = rot_shelf_now();
     assert(rot_shelf_frame(-1, r, false) < 0);
     int64_t elapsed = rot_shelf_now() - begin;

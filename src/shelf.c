@@ -105,6 +105,10 @@ static bool refresh(shelf *s) {
     s->pressed = ROT_SHELF_NONE;
     s->dirty = true;
     s->bus.refresh = false;
+    if (s->bus.arrival.image.rgba) {
+        rot_shelf_images_add(&s->images, s->bus.arrival.id, s->bus.arrival.image);
+        s->bus.arrival = (rot_shelf_arrival){0};
+    }
     rot_shelf_button_update(&s->button, n ? items : NULL, s->bus.snip);
     s->bus.snip = false;
     return true;
@@ -695,7 +699,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
                .settings = {.saved = *cfg, .child_fd = -1, .chooser_fd = -1},
                .model.selected = ROT_SHELF_NO_ROW};
     if (!rot_shelf_listen(&s.bus)) {
-        return rot_shelf_notify(id ? ROT_SHELF_SNIP : ROT_SHELF_SHOW) ? 0 : 2;
+        return (id ? rot_shelf_announce(id, preview) : rot_shelf_notify(ROT_SHELF_SHOW)) ? 0 : 2;
     }
     /* A scroll can predate this listener, so its process is the only live end of that capture. */
     rot_session_info info = {0};
@@ -707,11 +711,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
     s.bus.snip = id != NULL;
     rot_shelf_images_init(&s.images);
     if (id && preview.rgba) {
-        rot_shelf_thumb *first = &s.images.slots[0];
-        first->image = preview;
-        first->colour = rot_thumbnail_colour(preview);
-        memcpy(first->id, id, sizeof first->id);
-        first->used = ++s.images.generation;
+        rot_shelf_images_add(&s.images, id, preview);
     }
     int rc = rot_shelf_layer_open(&s.layer) ? loop(&s) : 2;
     if (s.button.view.drawn && !ush_layer_surface_is_closed(s.button.view.target.surface)) {
@@ -740,7 +740,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
 }
 
 void rot_shelf_publish(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview) {
-    if (rot_shelf_notify(ROT_SHELF_SNIP) || fork() != 0) {
+    if (rot_shelf_announce(id, preview) || fork() != 0) {
         return;
     }
     setsid();

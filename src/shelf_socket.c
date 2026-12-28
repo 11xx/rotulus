@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -55,7 +56,24 @@ void rot_shelf_release(int fd) {
     }
 }
 
-static int submit(int fd, rot_shelf_op op, rot_rect rect, bool wait) {
+static bool send_message(int fd, rot_shelf_message msg, int file) {
+    union {
+        struct cmsghdr header;
+        char room[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct iovec body = {.iov_base = &msg, .iov_len = sizeof msg};
+    struct msghdr packet = {.msg_iov = &body, .msg_iovlen = 1};
+    if (file >= 0) {
+        packet.msg_control = &control;
+        packet.msg_controllen = sizeof control;
+        control.header =
+            (struct cmsghdr){.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS, .cmsg_len = CMSG_LEN(sizeof file)};
+        memcpy(CMSG_DATA(&control.header), &file, sizeof file);
+    }
+    return sendmsg(fd, &packet, MSG_NOSIGNAL) == sizeof msg;
+}
+
+static int submit(int fd, rot_shelf_op op, rot_rect rect, bool wait, int file) {
     int64_t deadline = rot_shelf_now() + LIMIT_MS;
     if (fd < 0) {
         struct sockaddr_un addr = {0};
@@ -68,7 +86,7 @@ static int submit(int fd, rot_shelf_op op, rot_rect rect, bool wait) {
         }
     }
     rot_shelf_message msg = {.version = VERSION, .op = op, .region = rect};
-    if (send(fd, &msg, sizeof msg, MSG_NOSIGNAL) != sizeof msg) {
+    if (!send_message(fd, msg, file)) {
         goto fail;
     }
     if (!wait) {
@@ -96,23 +114,91 @@ fail:
 }
 
 int rot_shelf_select(void) {
-    return submit(-1, ROT_SHELF_SELECT, (rot_rect){0}, false);
+    return submit(-1, ROT_SHELF_SELECT, (rot_rect){0}, false, -1);
 }
 
 int rot_shelf_frame(int selection, rot_rect region, bool scroll) {
-    return submit(selection, scroll ? ROT_SHELF_SCROLL : ROT_SHELF_FRAME, region, true);
+    return submit(selection, scroll ? ROT_SHELF_SCROLL : ROT_SHELF_FRAME, region, true, -1);
 }
 
 bool rot_shelf_notify(rot_shelf_op op) {
-    int fd = submit(-1, op, (rot_rect){0}, op == ROT_SHELF_HIDE || op == ROT_SHELF_SHOW);
+    int fd = submit(-1, op, (rot_rect){0}, op == ROT_SHELF_HIDE || op == ROT_SHELF_SHOW, -1);
     rot_shelf_release(fd);
     return fd >= 0;
 }
 
-bool rot_shelf_receive(int fd, uid_t owner, rot_shelf_message *out) {
+/* The file holds the ID, the width and height, and then the pixels without gaps. */
+typedef struct file_head {
+    char id[ROT_ID_LEN + 1];
+    uint32_t width, height;
+} file_head;
+
+bool rot_shelf_announce(const char *id, rot_image thumbnail) {
+    int file = thumbnail.rgba ? memfd_create("rotulus-thumbnail", MFD_CLOEXEC) : -1;
+    if (file >= 0) {
+        file_head head = {.width = thumbnail.width, .height = thumbnail.height};
+        memcpy(head.id, id, sizeof head.id);
+        size_t row = (size_t)thumbnail.width * 4;
+        bool ok = write(file, &head, sizeof head) == sizeof head;
+        for (uint32_t y = 0; ok && y < thumbnail.height; y++) {
+            ok = write(file, thumbnail.rgba + y * thumbnail.stride, row) == (ssize_t)row;
+        }
+        if (!ok) {
+            close(file);
+            file = -1;
+        }
+    }
+    int fd = submit(-1, ROT_SHELF_SNIP, (rot_rect){0}, false, file);
+    rot_shelf_release(file);
+    rot_shelf_release(fd);
+    return fd >= 0;
+}
+
+/* Another version may send anything, so a file that does not fit is ignored and the pile decodes the picture.
+ * A positioned read never waits on a pipe. */
+static void take_thumbnail(rot_shelf_arrival *arrival, int file) {
+    file_head head;
+    rot_image image = {0};
+    if (pread(file, &head, sizeof head, 0) != sizeof head || strnlen(head.id, sizeof head.id) != ROT_ID_LEN ||
+        !head.width || head.width > ROT_SHELF_THUMB_WIDTH || !head.height || head.height > ROT_SHELF_THUMB_HEIGHT ||
+        rot_image_alloc(head.width, head.height, &image) != ROT_OK) {
+        return;
+    }
+    size_t row = (size_t)image.width * 4;
+    for (uint32_t y = 0; y < image.height; y++) {
+        if (pread(file, image.rgba + y * image.stride, row, (off_t)(sizeof head + y * row)) != (ssize_t)row) {
+            rot_image_free(&image);
+            return;
+        }
+    }
+    rot_image_free(&arrival->image);
+    arrival->image = image;
+    memcpy(arrival->id, head.id, sizeof head.id);
+}
+
+static bool receive_message(int fd, uid_t owner, rot_shelf_message *msg, int *file) {
+    union {
+        struct cmsghdr header;
+        char room[CMSG_SPACE(sizeof(int))];
+    } control = {0};
+    struct iovec body = {.iov_base = msg, .iov_len = sizeof *msg};
+    struct msghdr packet = {
+        .msg_iov = &body, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    if (!owned(fd, owner)) {
+        return false;
+    }
+    ssize_t n = recvmsg(fd, &packet, MSG_TRUNC | MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n >= 0 && packet.msg_controllen && control.header.cmsg_type == SCM_RIGHTS) {
+        memcpy(file, CMSG_DATA(&control.header), sizeof *file);
+    }
+    return n == sizeof *msg;
+}
+
+bool rot_shelf_receive(int fd, uid_t owner, rot_shelf_message *out, int *file) {
     rot_shelf_message msg;
-    if (!owned(fd, owner) || recv(fd, &msg, sizeof msg, MSG_TRUNC | MSG_DONTWAIT) != sizeof msg ||
-        msg.version != VERSION || msg.op < ROT_SHELF_SELECT || msg.op > ROT_SHELF_SNIP) {
+    *file = -1;
+    if (!receive_message(fd, owner, &msg, file) || msg.version != VERSION || msg.op < ROT_SHELF_SELECT ||
+        msg.op > ROT_SHELF_SNIP) {
         return false;
     }
     rot_rect r = msg.region;
@@ -163,6 +249,7 @@ void rot_shelf_disconnect(rot_shelf_bus *bus) {
     for (size_t i = 0; i < ROT_SHELF_CLIENTS; i++) {
         rot_shelf_release(bus->peers[i].fd);
     }
+    rot_image_free(&bus->arrival.image);
     struct sockaddr_un addr = {0};
     if (address(&addr)) {
         unlink(addr.sun_path);
@@ -186,9 +273,14 @@ static void drop(rot_shelf_bus *bus, rot_shelf_peer *peer) {
 
 static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
     rot_shelf_message msg;
-    if (!rot_shelf_receive(peer->fd, getuid(), &msg) ||
-        (peer->request.op &&
-         (peer->request.op != ROT_SHELF_SELECT || (msg.op != ROT_SHELF_FRAME && msg.op != ROT_SHELF_SCROLL)))) {
+    int file;
+    bool ok = rot_shelf_receive(peer->fd, getuid(), &msg, &file);
+    if (file >= 0) {
+        take_thumbnail(&bus->arrival, file);
+        close(file);
+    }
+    if (!ok || (peer->request.op &&
+                (peer->request.op != ROT_SHELF_SELECT || (msg.op != ROT_SHELF_FRAME && msg.op != ROT_SHELF_SCROLL)))) {
         drop(bus, peer);
         return;
     }

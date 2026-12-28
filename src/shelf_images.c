@@ -8,6 +8,7 @@
 
 #include "shelf.h"
 #include "shelf_colour.h"
+#include "shelf_socket.h"
 
 /* Limit memory for long scrolls to a row and the visible crop, independent of page length. */
 bool rot_shelf_thumbnail(rot_row_source src, rot_image *out) {
@@ -18,7 +19,7 @@ bool rot_shelf_thumbnail(rot_row_source src, rot_image *out) {
     if (w > 3 * h) {
         w = 3 * h;
     }
-    uint32_t tw = w > 320 ? 320 : w;
+    uint32_t tw = w > ROT_SHELF_THUMB_WIDTH ? ROT_SHELF_THUMB_WIDTH : w;
     uint32_t th = h * tw / w;
     uint8_t *row = malloc((size_t)src.width * 4);
     if (!row || rot_image_alloc(tw, th ? th : 1, out) != ROT_OK) {
@@ -59,10 +60,7 @@ void rot_shelf_images_init(rot_shelf_images *images) {
     *images = (rot_shelf_images){.ready = -1};
 }
 
-void rot_shelf_images_finish(rot_shelf_images *images) {
-    pthread_join(images->worker, NULL);
-    close(images->ready);
-    images->ready = -1;
+static void keep(rot_shelf_images *images, const rot_shelf_thumb *thumb) {
     rot_shelf_thumb *oldest = &images->slots[0];
     for (size_t i = 1; i < sizeof images->slots / sizeof *images->slots; i++) {
         if (images->slots[i].used < oldest->used) {
@@ -70,9 +68,22 @@ void rot_shelf_images_finish(rot_shelf_images *images) {
         }
     }
     rot_image_free(&oldest->image);
-    *oldest = images->pending;
+    *oldest = *thumb;
     oldest->used = ++images->generation;
+}
+
+void rot_shelf_images_finish(rot_shelf_images *images) {
+    pthread_join(images->worker, NULL);
+    close(images->ready);
+    images->ready = -1;
+    keep(images, &images->pending);
     images->pending = (rot_shelf_thumb){0};
+}
+
+void rot_shelf_images_add(rot_shelf_images *images, const char *id, rot_image image) {
+    rot_shelf_thumb thumb = {.image = image, .colour = rot_thumbnail_colour(image)};
+    memcpy(thumb.id, id, sizeof thumb.id);
+    keep(images, &thumb);
 }
 
 void rot_shelf_images_close(rot_shelf_images *images) {

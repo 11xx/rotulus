@@ -232,7 +232,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
             st = ROT_ERR_OVERFLOW;
         } else if (rot_store_begin(cfg, &src, &origin, false, &store, item)) {
             rot_store_finish(&store, cfg, item, true);
-            if (*show && shelf < 0) {
+            if (*show) {
                 rot_shelf_thumbnail(src, preview);
             }
         } else if (rot_store_fallback(&src, &origin, false, item)) {

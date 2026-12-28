@@ -26,6 +26,8 @@ typedef struct rot_shelf_images {
 
 void rot_shelf_images_init(rot_shelf_images *images);
 void rot_shelf_images_finish(rot_shelf_images *images);
+/* Takes over IMAGE as the thumbnail of picture ID. */
+void rot_shelf_images_add(rot_shelf_images *images, const char *id, rot_image image);
 void rot_shelf_images_close(rot_shelf_images *images);
 /* The decoded thumbnail, or NULL while a worker reads it. */
 rot_shelf_thumb *rot_shelf_find(rot_shelf_images *images, const rot_item *item);
