@@ -25,6 +25,17 @@ sleep 0.3
 
 # 1. Doctor check inside live compositor.
 "$rotulus" doctor >"$work/doctor.txt"
+mkdir "$work/broken-lib"
+for library in $(grep -oE 'lib[a-z_]+\.so.*' "$work/doctor.txt"); do
+    : >"$work/broken-lib/$library"
+    status=0
+    LD_LIBRARY_PATH="$work/broken-lib" "$rotulus" doctor >"$work/broken.txt" || status=$?
+    test "$status" = 1
+    test "$(grep -c '^missing ' "$work/broken.txt")" = 1
+    grep -q "^missing  $library\$" "$work/broken.txt"
+    rm "$work/broken-lib/$library"
+done
+echo "e2e: doctor reports each library that cannot load"
 
 # Launch scrolling client.
 coproc CLIENT { exec "$client"; }

@@ -2,10 +2,12 @@
 #define ROTULUS_LAZY_H
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <string.h>
 
 /* The function NAME of SONAME, loading the library at the first request. Ends the process if there is none. */
 void *rot_lazy_find(const char *soname, const char *name);
+bool rot_lazy_loads(const char *soname);
 
 /* Defines NAME to call the library's own function, so that starting costs nothing for a library nobody uses.
  * RETURN is empty for a function without a result. */

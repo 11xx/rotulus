@@ -20,7 +20,7 @@ For compatibility, `rotulus snip` accepts the same capture options and always ta
 - `cancel`: discard the active global scroll capture (`SIGTERM`).
 - `status`: report the active global scroll capture state as `rotulus/session-1` JSON, or exit `1` when idle.
 - `unmark IMAGE -o OUT`: find break bars in a lossless PNG or JPEG XL capture and write a copy without them, streaming row bands without loading the whole image. Refuses to overwrite its input (including symlinks and hardlinks) and prints the count of removed bars (`stderr` when `-o -`).
-- `doctor`: report configuration path and status (honoring `--config`), cache directory writability, Wayland output, capture protocol, and `zwlr-layer-shell-v1` support, `slurp` availability, and built-in JPEG XL support.
+- `doctor`: report configuration path and status (honoring `--config`), cache directory writability, Wayland output, capture protocol, and `zwlr-layer-shell-v1` support, `slurp` availability, and whether the libraries it loads on demand can be loaded (JPEG XL and libcrypto).
 
 Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to end option parsing before a positional path.
 

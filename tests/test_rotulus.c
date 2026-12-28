@@ -890,7 +890,7 @@ static void test_doctor_and_help_cli(void) {
     assert(strstr(out_buf, custom_cfg) != NULL);
     assert(strstr(out_buf, "zwlr-layer-shell-v1") != NULL);
     assert(strstr(out_buf, "cache: ok") != NULL);
-    assert(strstr(out_buf, "libjxl (built-in)") != NULL);
+    assert(strstr(out_buf, "\nok       libjxl.so.") != NULL);
     assert(strstr(out_buf, "cjxl") == NULL);
 
     const char *doc_argv[] = {"rotulus", "doctor", NULL};

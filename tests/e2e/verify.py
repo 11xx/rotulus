@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -275,7 +276,8 @@ def main() -> int:
     doctor = (run_dir / "doctor.txt").read_text(encoding="utf-8")
     assert "wayland: ok" in doctor, doctor
     assert "cache: ok" in doctor, doctor
-    assert "libjxl (built-in)" in doctor, doctor
+    libraries = re.findall(r"^ok +(libjxl|libjxl_threads|libcrypto)\.so", doctor, re.M)
+    assert libraries == ["libjxl", "libjxl_threads", "libcrypto"], doctor
     assert "cjxl" not in doctor, doctor
 
     # 2. Simultaneous shots produced two distinct files with exact expected pixels.
