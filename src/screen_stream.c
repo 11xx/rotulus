@@ -801,6 +801,9 @@ static rot_status advance_wlr_slot_list(rot_screen_stream *stream, output_slot *
         bool swap = rot_transform_swaps_axes(s->frame_transform);
         uint32_t upright_w = swap ? s->wlr_h : s->wlr_w;
         uint32_t upright_h = swap ? s->wlr_w : s->wlr_h;
+        if (swap && upright_w == upright_h) {
+            return ROT_ERR_UNSUPPORTED; /* a square output: see grab_around */
+        }
         if (upright_w != s->grab.pw || upright_h != s->grab.ph) {
             rot_grab whole = whole_output(&stream->cap->outputs[s->output_idx]);
             if (s->grab.w == whole.w && s->grab.h == whole.h) {

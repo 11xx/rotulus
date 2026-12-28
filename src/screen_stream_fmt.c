@@ -831,9 +831,14 @@ bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint3
     return true;
 }
 
-/* Rounding on two grids can put the end one pixel past the output. Returns the end. */
-static int64_t fit_slice(int64_t *start, int64_t length, uint32_t size) {
-    if (size > 0U && *start > 0 && *start + length == (int64_t)size + 1) {
+/* Rounding on two grids can put the end one pixel past what the slice covers on its own output, up to logical END. The
+ * slice then starts with the pixel that it covers in part. Returns the end. */
+static int64_t fit_slice(int64_t *start, int64_t length, int64_t end, double scale, uint32_t size) {
+    int64_t limit = (int64_t)ceil((double)end * scale - PIXEL_MARGIN);
+    if (size > 0U && limit > (int64_t)size) {
+        limit = (int64_t)size;
+    }
+    if (*start > 0 && *start + length == limit + 1) {
         *start -= 1;
     }
     return *start + length;
@@ -878,8 +883,8 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
     }
 
     /* The slices meet on the common grid, but where one starts in its output is counted on that output alone. */
-    int64_t sx1 = fit_slice(&sx0, ipx1 - ipx0, out_upright_w);
-    int64_t sy1 = fit_slice(&sy0, ipy1 - ipy0, out_upright_h);
+    int64_t sx1 = fit_slice(&sx0, ipx1 - ipx0, ix1 - ox0, grid->scale_x, out_upright_w);
+    int64_t sy1 = fit_slice(&sy0, ipy1 - ipy0, iy1 - oy0, grid->scale_y, out_upright_h);
     int64_t dx0 = ipx0 - reg_px0;
     int64_t dy0 = ipy0 - reg_py0;
 
