@@ -15,7 +15,7 @@ if [ "${XDG_RUNTIME_DIR:-}" = /run/nested ]; then
 fi
 harness=$1 out=$2 base=${3:-}
 rm -rf "$out/runs"
-running=0
+running=0 status=0
 for look in ${LOOKS:-spines one-bit roll liquid-glass water}; do
     for scale in ${SCALES:-1 1.25 2}; do
         dir=$out/runs/$look-$scale
@@ -29,14 +29,17 @@ for look in ${LOOKS:-spines one-bit roll liquid-glass water}; do
         if [ "${GLASS:-}" ]; then cp "$GLASS" "$dir/umber-glass-hyprland.so"; fi
         cp tests/bench/pile.py tests/e2e/{selector,snip,verify}.py "$dir/tests/"
         if ((running == ${JOBS:-3})); then
-            wait -n || true
+            wait -n || status=1
             running=$((running - 1))
         fi
         NESTED_SCALE=$scale NESTED_TIMEOUT=170 "$harness" tests/bench/pile.sh "$dir" "$look" "${SIZES:-small,medium,large}" >"$dir/log" 2>&1 ||
-            { echo "Failed $dir"; tail -5 "$dir/log"; } &
+            { echo "Failed $dir"; tail -5 "$dir/log"; exit 1; } &
         running=$((running + 1))
         sleep 3
     done
 done
-wait
+for ((; running; running--)); do
+    wait -n || status=1
+done
 python3 tests/bench/pile.py table "$out"/runs/*/results.json
+exit "$status"
