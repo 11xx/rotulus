@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "engine/writer.h"
 #include "engine/writer_internal.h"
@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -250,40 +252,51 @@ static bool pick_quiet_cut(const bool *quiet_rows, uint32_t len, uint32_t *out_r
     return true;
 }
 
-/* A set grows in a hidden folder inside its directory. Its files are numbered from 0, and the record comes last. */
+static const size_t SET_RECORD = SIZE_MAX;
+
+/* A set grows in a hidden folder inside its directory, with one folder for the new files and one for the earlier ones.
+ * The strips are numbered from 0. */
 typedef struct strip_set {
     const char *directory;
     const char *record;
     char *staging;
+    char *fresh;
+    char *earlier;
     char *from;
     char *to;
     size_t path_cap;
     size_t count;
 } strip_set;
 
-static bool set_path(const strip_set *set, char *out, const char *folder, const char *prefix, size_t i) {
-    int n = i < set->count ? snprintf(out, set->path_cap, "%s/%sstrip-%04zu.png", folder, prefix, i + 1U)
-                           : snprintf(out, set->path_cap, "%s/%s%s", folder, prefix, set->record);
+static bool set_path(const strip_set *set, char *out, const char *folder, size_t i) {
+    int n = i == SET_RECORD ? snprintf(out, set->path_cap, "%s/%s", folder, set->record)
+                            : snprintf(out, set->path_cap, "%s/strip-%04zu.png", folder, i + 1U);
     return n > 0 && (size_t)n < set->path_cap;
-}
-
-static size_t set_files(const strip_set *set) {
-    return set->count + (set->record != NULL ? 1U : 0U);
 }
 
 static void set_free(strip_set *set) {
     free(set->staging);
+    free(set->fresh);
+    free(set->earlier);
     free(set->from);
     free(set->to);
+}
+
+static void set_rmdirs(const strip_set *set) {
+    (void)rmdir(set->fresh);
+    (void)rmdir(set->earlier);
+    (void)rmdir(set->staging);
 }
 
 static rot_status set_open(const char *directory, const char *record, strip_set *out) {
     size_t record_len = record != NULL ? strlen(record) : 0U;
     strip_set set = {.directory = directory, .record = record, .path_cap = strlen(directory) + record_len + 64U};
     set.staging = malloc(set.path_cap);
+    set.fresh = malloc(set.path_cap);
+    set.earlier = malloc(set.path_cap);
     set.from = malloc(set.path_cap);
     set.to = malloc(set.path_cap);
-    if (set.staging == NULL || set.from == NULL || set.to == NULL) {
+    if (set.staging == NULL || set.fresh == NULL || set.earlier == NULL || set.from == NULL || set.to == NULL) {
         set_free(&set);
         return ROT_ERR_NO_MEMORY;
     }
@@ -293,62 +306,116 @@ static rot_status set_open(const char *directory, const char *record, strip_set 
         set_free(&set);
         return st;
     }
+    snprintf(set.fresh, set.path_cap, "%s/new", set.staging);
+    snprintf(set.earlier, set.path_cap, "%s/old", set.staging);
+    if (mkdir(set.fresh, 0700) != 0 || mkdir(set.earlier, 0700) != 0) {
+        rot_status st = rot_writer_status_from_errno(errno);
+        set_rmdirs(&set);
+        set_free(&set);
+        return st;
+    }
     *out = set;
     return ROT_OK;
 }
 
-static void set_unlink(strip_set *set, const char *folder, const char *prefix, size_t files) {
-    for (size_t i = 0; i < files; ++i) {
-        if (set_path(set, set->from, folder, prefix, i)) {
+static rot_status set_move(strip_set *set, const char *from, const char *to, size_t i) {
+    if (!set_path(set, set->from, from, i) || !set_path(set, set->to, to, i)) {
+        return ROT_ERR_IO;
+    }
+    return rename(set->from, set->to) == 0 ? ROT_OK : rot_writer_status_from_errno(errno);
+}
+
+static void set_unlink(strip_set *set, const char *folder, size_t strips) {
+    for (size_t i = 0; i < strips; ++i) {
+        if (set_path(set, set->from, folder, i)) {
             (void)unlink(set->from);
         }
     }
+    if (set->record != NULL && set_path(set, set->from, folder, SET_RECORD)) {
+        (void)unlink(set->from);
+    }
 }
 
-/* Moves the earlier set aside, its record first, and the new one in, its record last. */
-static rot_status set_replace(strip_set *set) {
-    const size_t files = set_files(set);
-    size_t placed = 0;
-    rot_status st = ROT_OK;
-    for (size_t i = 0; i < files; ++i) {
-        struct stat sb;
-        if (!set_path(set, set->to, set->directory, "", i) || (lstat(set->to, &sb) == 0 && S_ISDIR(sb.st_mode))) {
+/* Strips of the earlier set, which are numbered without a hole. */
+static rot_status set_earlier(strip_set *set, size_t *out) {
+    struct stat sb;
+    if (set->record != NULL && set_path(set, set->to, set->directory, SET_RECORD) && lstat(set->to, &sb) == 0 &&
+        S_ISDIR(sb.st_mode)) {
+        return ROT_ERR_IO;
+    }
+    size_t n = 0;
+    for (bool found = true; found || n < set->count; ++n) {
+        found = set_path(set, set->to, set->directory, n) && lstat(set->to, &sb) == 0;
+        if (found && S_ISDIR(sb.st_mode)) {
             return ROT_ERR_IO;
         }
     }
-    for (size_t i = files; st == ROT_OK && i-- > 0U;) {
-        (void)set_path(set, set->from, set->directory, "", i);
-        (void)set_path(set, set->to, set->staging, "old-", i);
-        if (rename(set->from, set->to) != 0 && errno != ENOENT) {
-            st = rot_writer_status_from_errno(errno);
+    *out = n;
+    return ROT_OK;
+}
+
+/* Moves the earlier set aside, its record first, and the new one in, its record last. */
+static rot_status set_swap(strip_set *set) {
+    size_t earlier = 0;
+    rot_status st = set_earlier(set, &earlier);
+    if (st != ROT_OK) {
+        return st;
+    }
+    const size_t first = set->record != NULL ? 0U : 1U;
+    struct stat sb;
+    for (size_t i = first; st == ROT_OK && i <= earlier; ++i) {
+        size_t file = i == 0U ? SET_RECORD : earlier - i;
+        if (set_path(set, set->to, set->directory, file) && lstat(set->to, &sb) == 0) {
+            st = set_move(set, set->directory, set->earlier, file);
         }
     }
-    while (st == ROT_OK && placed < files) {
-        (void)set_path(set, set->from, set->staging, "", placed);
-        (void)set_path(set, set->to, set->directory, "", placed);
-        if (rename(set->from, set->to) != 0) {
-            st = rot_writer_status_from_errno(errno);
-        } else {
-            placed += 1U;
-        }
+    size_t placed = 0;
+    while (st == ROT_OK && placed < set->count) {
+        st = set_move(set, set->fresh, set->directory, placed);
+        placed += st == ROT_OK ? 1U : 0U;
+    }
+    if (st == ROT_OK && set->record != NULL) {
+        st = set_move(set, set->fresh, set->directory, SET_RECORD);
     }
     if (st == ROT_OK) {
-        set_unlink(set, set->staging, "old-", files);
+        set_unlink(set, set->earlier, earlier);
         return ROT_OK;
     }
-    set_unlink(set, set->directory, "", placed);
-    for (size_t i = 0; i < files; ++i) {
-        (void)set_path(set, set->from, set->staging, "old-", i);
-        (void)set_path(set, set->to, set->directory, "", i);
-        (void)rename(set->from, set->to);
+    for (size_t i = 0; i < placed; ++i) {
+        if (set_path(set, set->from, set->directory, i)) {
+            (void)unlink(set->from);
+        }
     }
+    for (size_t i = 0; i < earlier; ++i) {
+        (void)set_move(set, set->earlier, set->directory, i);
+    }
+    if (set->record != NULL) {
+        (void)set_move(set, set->earlier, set->directory, SET_RECORD);
+    }
+    return st;
+}
+
+/* Two writers of one directory take turns, so that a record always describes the strips beside it. */
+static rot_status set_replace(strip_set *set, bool (*cancelled)(void)) {
+    int fd = open(set->directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return rot_writer_status_from_errno(errno);
+    }
+    rot_status st = ROT_OK;
+    while (st == ROT_OK && flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+        st = cancelled != NULL && cancelled() ? ROT_ERR_CANCELLED : ROT_OK;
+    }
+    if (st == ROT_OK) {
+        st = set_swap(set);
+    }
+    close(fd);
     return st;
 }
 
 /* The folder stays when it still holds a file of an earlier set that could not be put back. */
 static void set_close(strip_set *set) {
-    set_unlink(set, set->staging, "", set_files(set));
-    (void)rmdir(set->staging);
+    set_unlink(set, set->fresh, set->count);
+    set_rmdirs(set);
     set_free(set);
 }
 
@@ -458,7 +525,7 @@ static rot_status write_strip_range(strip_writer_state *w, rot_row_range range, 
         }
         uint32_t idx = (uint32_t)w->count + 1U;
         w->set->count = idx;
-        if (!set_path(w->set, w->set->to, w->set->staging, "", idx - 1U)) {
+        if (!set_path(w->set, w->set->to, w->set->fresh, idx - 1U)) {
             return ROT_ERR_IO;
         }
         st = rot_writer_png_band(w->set->to, w->source, y, strip_end - y, true);
@@ -534,12 +601,12 @@ rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config
         st = write_strip_range(&ws, ranges[ri], ri == last_nonempty);
     }
     if (st == ROT_OK && cfg->record != NULL) {
-        st = set_path(&set, set.to, set.staging, "", set.count)
+        st = set_path(&set, set.to, set.fresh, SET_RECORD)
                  ? cfg->write_record(cfg->record_context, set.to, ws.items, ws.count)
                  : ROT_ERR_IO;
     }
     if (st == ROT_OK) {
-        st = set_replace(&set);
+        st = set_replace(&set, cfg->cancelled);
     }
     set_close(&set);
     scratch_free(&scratch);

@@ -10,9 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <jxl/encode.h>
 #include <png.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -738,6 +740,29 @@ static void test_strips_keep_earlier_set(const char *dir) {
     assert_file_text(sdir, "set.json", "new");
     assert_picture_matches(path[0], 64U, strips[0].y_end, px, false);
     rot_strips_free(strips);
+
+    /* A shorter set leaves no strip of the longer one, and waits while another writer replaces its own. */
+    int fd = open(sdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(fd >= 0 && flock(fd, LOCK_EX) == 0);
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char next_record[] = "next";
+        close(fd);
+        cfg.record_context = next_record;
+        cfg.max_height = 256U;
+        _exit(rot_strips_write(&rs, &cfg, &strips, &count) == ROT_OK && count == 1U ? 0 : 1);
+    }
+    const struct timespec pause = {.tv_nsec = 200000000};
+    nanosleep(&pause, NULL);
+    assert_file_text(sdir, "set.json", "new");
+    int status = 0;
+    assert(waitpid(pid, &status, WNOHANG) == 0);
+    close(fd);
+    assert(waitpid(pid, &status, 0) == pid && status == 0);
+    assert_file_text(sdir, "set.json", "next");
+    assert(count_dir_entries(sdir) == 2U);
     free(px);
 }
 

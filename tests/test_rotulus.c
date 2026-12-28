@@ -655,14 +655,14 @@ static void test_commit_cancel_preserves_explicit_files(void) {
     assert(strcmp(check, "ORIGINAL-IMAGE") == 0);
     read_text_file(res_json, check, sizeof check);
     assert(strcmp(check, "ORIGINAL-JSON") == 0);
-    assert(!file_exists(strips_manifest) && !file_exists(strip1));
+    assert(file_exists(strips_manifest) && file_exists(strip1));
 
-    /* Non-cancel picture write failure must also clean up written strips. */
+    /* A complete set of strips outlives the picture. */
     ms.cancel_after_watch_reads = 0;
     ms.fail_after_watch = true;
     rot_cli_result fail_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
     assert(rot_cli_commit_capture(&opts, &cfg, &src, &fail_res, ROT_FMT_PNG, "shot") == 2);
-    assert(!file_exists(strips_manifest) && !file_exists(strip1));
+    assert(file_exists(strips_manifest) && file_exists(strip1));
     read_text_file(out_img, check, sizeof check);
     assert(strcmp(check, "ORIGINAL-IMAGE") == 0);
 

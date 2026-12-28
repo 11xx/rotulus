@@ -359,29 +359,6 @@ static bool picture_write_cancelled(void *ctx) {
     return rot_sig_cancel_requested();
 }
 
-static void cleanup_partial(const char *out_path, bool unlink_out, const char *strips_dir, size_t strip_count,
-                            const char *res_json, bool unlink_res_json) {
-    if (unlink_out && out_path != NULL && strcmp(out_path, "-") != 0) {
-        (void)unlink(out_path);
-    }
-    if (strips_dir != NULL) {
-        char spath[4096];
-        int n = snprintf(spath, sizeof spath, "%s/strips.json", strips_dir);
-        if (n > 0 && (size_t)n < sizeof spath) {
-            (void)unlink(spath);
-        }
-        for (size_t i = 1U; i <= strip_count; ++i) {
-            n = snprintf(spath, sizeof spath, "%s/strip-%04zu.png", strips_dir, i);
-            if (n > 0 && (size_t)n < sizeof spath) {
-                (void)unlink(spath);
-            }
-        }
-    }
-    if (unlink_res_json && res_json != NULL) {
-        (void)unlink(res_json);
-    }
-}
-
 static bool write_json_file_atomic(const char *path, void (*emit)(FILE *, const rot_cli_result *),
                                    const rot_cli_result *res) {
     if (!rot_cli_ensure_parent_dir(path)) {
@@ -537,6 +514,14 @@ static rot_status commit_picture(const rot_cli_opts *opts, const rot_config *cfg
     return cancelled ? ROT_ERR_CANCELLED : st;
 }
 
+static void discard_reserved(const char *path, bool reserved) {
+    if (reserved) {
+        (void)unlink(path);
+    }
+}
+
+/* The strips and their record count from the moment they are complete, as somebody may read them already. They stay
+ * when the picture fails afterwards: then they are all that is left of the capture. */
 int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, const rot_row_source *source,
                            rot_cli_result *res, rot_image_format requested_fmt, const char *default_kind) {
     if (rot_sig_cancel_requested()) {
@@ -577,7 +562,7 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     if (opts->strips_dir != NULL) {
         st = write_strips_stage(opts, source, res, &strips, &strip_count);
         if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
-            cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
+            discard_reserved(out_path, reserved);
             rot_strips_free(strips);
             return 130;
         }
@@ -588,7 +573,6 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     }
 
     if (!temporary && strcmp(out_path, "-") != 0 && !reserved && !rot_cli_ensure_parent_dir(out_path)) {
-        cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
         fprintf(stderr, "rotulus: could not create parent directory for %s\n", out_path);
         rot_strips_free(strips);
         return 2;
@@ -598,7 +582,7 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     out_path = res->path;
     bool cancelled = st == ROT_ERR_CANCELLED;
     if (cancelled || st != ROT_OK) {
-        cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
+        discard_reserved(out_path, reserved);
         rot_strips_free(strips);
         if (cancelled) {
             return 130;
