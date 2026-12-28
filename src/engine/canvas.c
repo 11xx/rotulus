@@ -1681,6 +1681,20 @@ rot_status rot_canvas_set_memory_budget(rot_canvas *canvas, size_t memory_bytes)
     return ROT_OK;
 }
 
+rot_status rot_canvas_write_resident(rot_canvas *canvas) {
+    if (canvas == NULL) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (canvas->resident_count == canvas->tile_count) {
+        return ROT_OK;
+    }
+    rot_status st = ROT_OK;
+    for (uint32_t i = canvas->lru_head; st == ROT_OK && i != TILE_NONE; i = canvas->tiles[i].lru_next) {
+        st = tile_spill_write(canvas, &canvas->tiles[i]);
+    }
+    return st;
+}
+
 bool rot_canvas_bounds(const rot_canvas *canvas, rot_box *out) {
     if (canvas == NULL || !canvas->has_bounds) {
         return false;

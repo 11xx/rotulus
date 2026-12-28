@@ -1415,7 +1415,9 @@ rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_sou
         uint32_t pw = (uint32_t)((int64_t)fparts[i].bounds.x1 - (int64_t)fparts[i].bounds.x0);
         size_t row_tiles = ((size_t)pw + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 1U;
         size_t row_budget = row_tiles <= SIZE_MAX / tile_bytes ? row_tiles * tile_bytes : SIZE_MAX;
-        (void)rot_canvas_set_memory_budget(rec->canvas, row_budget);
+        if (rot_canvas_set_memory_budget(rec->canvas, row_budget) == ROT_OK) {
+            (void)rot_canvas_write_resident(rec->canvas);
+        }
     }
 
     page->final_parts = fparts;

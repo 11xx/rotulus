@@ -39,6 +39,9 @@ rot_status rot_canvas_open(const rot_canvas_config *cfg, rot_canvas **out);
 void rot_canvas_close(rot_canvas *canvas);
 /* Adjusts the resident tile budget in place; 0 spills and frees all resident tiles. */
 rot_status rot_canvas_set_memory_budget(rot_canvas *canvas, size_t memory_bytes);
+/* Reading never writes, so it can replace only resident tiles that the spill file holds too. This writes the others,
+ * unless every tile is resident. After a failure reads still work, through one scratch tile. */
+rot_status rot_canvas_write_resident(rot_canvas *canvas);
 
 /* The smallest box holding every seen pixel; false while nothing was painted. */
 bool rot_canvas_bounds(const rot_canvas *canvas, rot_box *out);

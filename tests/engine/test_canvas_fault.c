@@ -40,6 +40,7 @@ typedef struct fault_state {
     int pwrite_calls;
     int last_pwrite_fd;
 
+    int pread_calls;
     int pread_countdown;
     io_fail_mode pread_mode;
     int pread_errno;
@@ -140,6 +141,7 @@ ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
 }
 
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
+    fault.pread_calls += 1;
     if (fault.pread_corrupt) {
         fault.pread_triggered = true;
         memset(buf, 0xFF, count);
@@ -943,6 +945,45 @@ static void test_zero_pwrite_read_under_enospc(const char *root) {
     rot_canvas_close(c);
 }
 
+/* Reading a page wider than one tile in narrow bands fetches each tile once, whatever was resident before. */
+static void test_band_reads_fetch_once(const char *root) {
+    enum { TILES = 12, ACROSS = 3, BAND = 50 };
+    rot_canvas *c = open_budget4(root);
+    paint_tile_row(c, 0, TILES, 1, 120, true);
+    size_t stride = (size_t)ACROSS * ROT_CANVAS_TILE * 4U;
+    uint8_t *exp = malloc(TILE_BYTES);
+    uint8_t *got = malloc(stride * BAND);
+    assert(exp != NULL && got != NULL);
+
+    for (int failing = 1; failing >= 0; --failing) {
+        fault_reset();
+        if (failing == 1) {
+            arm_pwrite(1, IO_FAIL_ERRNO, ENOSPC);
+        }
+        assert(rot_canvas_write_resident(c) == (failing == 1 ? ROT_ERR_NO_SPACE : ROT_OK));
+        fault_reset();
+        for (int32_t tx = 0; tx < TILES; tx += ACROSS) {
+            for (int32_t y = 0; y < ROT_CANVAS_TILE; y += BAND) {
+                int32_t end = y + BAND < ROT_CANVAS_TILE ? y + BAND : ROT_CANVAS_TILE;
+                rot_box box = {tx * ROT_CANVAS_TILE, y, (tx + ACROSS) * ROT_CANVAS_TILE, end};
+                assert(rot_canvas_read(c, box, got, stride) == ROT_OK);
+                for (int32_t k = 0; k < ACROSS; ++k) {
+                    fill_tile_gen(exp, tx + k, 1, true);
+                    for (int32_t r = 0; r < end - y; ++r) {
+                        assert(memcmp(got + (size_t)r * stride + (size_t)k * ROT_CANVAS_TILE * 4U,
+                                      exp + (size_t)(y + r) * ROT_CANVAS_TILE * 4U, ROT_CANVAS_TILE * 4U) == 0);
+                    }
+                }
+            }
+        }
+        assert(fault.pwrite_calls == 0);
+        assert(failing == 1 || fault.pread_calls <= TILES);
+    }
+    free(got);
+    free(exp);
+    rot_canvas_close(c);
+}
+
 static void test_corrupt_lz4_payload(const char *root) {
     rot_canvas *c = open_budget4(root);
     paint_tile_row(c, 0, 6, 1, 100, false);
@@ -1023,6 +1064,7 @@ int main(void) {
     test_pread_faults_all_ops(root);
     test_rlimit_fsize(root);
     test_zero_pwrite_read_under_enospc(root);
+    test_band_reads_fetch_once(root);
     test_corrupt_lz4_payload(root);
     test_append_ftruncate_rollback(root);
 
