@@ -115,10 +115,18 @@ build/proto/shelf_fonts.h: $(wildcard fonts/*.ttf) Makefile | build/proto
 
 build/rotulus build/rotulus.asan build/test_shelf build/shelf/rotulus: build/proto/shelf_fonts.h
 
+# The command loads these libraries when it first calls them. src/lazy_*.c stand in for them in its link.
+soname = '"$(shell objdump -p $$(pkg-config --variable=libdir $(1))/$(1).so | awk '/SONAME/ { print $$2 }')"'
+LAZY_CFLAGS := -DROT_SONAME_JXL=$(call soname,libjxl) -DROT_SONAME_JXL_THREADS=$(call soname,libjxl_threads) \
+	-DROT_SONAME_CRYPTO=$(call soname,libcrypto)
+LAZY_SRCS = src/lazy.c src/lazy_codecs.c
+CLI_LINK_LIBS = -Wl,--as-needed $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 jansson) $(PKG_WL_LIBS) $(PKG_USH_LIBS) \
+	-lm -ldl -lpthread
+
 SHELF_SRCS = $(wildcard src/shelf*.c)
-CLI_SRCS = $(CLI_UNIT_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
+CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = $(wildcard src/shelf*.h) providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
+CLI_HDRS = $(wildcard src/shelf*.h) src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -288,13 +296,13 @@ $(SELECT_PROTO): %.o: %.c
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
 build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a $(USH_ARCHIVES)
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
+		-o $@ $(CLI_LINK_LIBS)
 
 build/rotulus.asan: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) $(LIB_SRCS) $(PROTO_OBJS) \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread
+		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) $(LIB_SRCS) $(PROTO_OBJS) \
+		-o $@ $(CLI_LINK_LIBS)
 
 build/stream:
 	mkdir -p build/stream
@@ -366,6 +374,7 @@ build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 
 core-test: build/test_rotulus build/rotulus build/test_store
 	test "$$(./build/rotulus --version)" = "rotulus $(VERSION)"
+	! LD_TRACE_LOADED_OBJECTS=1 ./build/rotulus | grep -E 'libjxl|libcrypto'
 	./build/test_rotulus
 	./build/test_store
 
@@ -472,8 +481,8 @@ build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/dra
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
 build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c $(USH_ARCHIVES) Makefile | build/shelf
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(CLI_SRCS) tests/e2e/shelf_probe.c $(SELECT_PROTO) build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(PKG_WL_LIBS) $(CLI_DEPS) -Wl,--as-needed $(PKG_USH_LIBS) -lm -ldl -lpthread \
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) tests/e2e/shelf_probe.c $(SELECT_PROTO) build/librotulus.a \
+		-o $@ $(CLI_LINK_LIBS) \
 		-Wl,--wrap=rot_page_add,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_frame
 
 .PHONY: shelf-e2e

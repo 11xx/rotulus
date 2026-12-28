@@ -623,7 +623,7 @@ rot_status rot_picture_open(const char *path, rot_picture **out, rot_row_source 
     }
 
     bool is_png = (sig_len >= 8U && png_sig_cmp(sig, 0U, 8U) == 0);
-    JxlSignature jxl_sig = JxlSignatureCheck(sig, sig_len);
+    JxlSignature jxl_sig = is_png ? JXL_SIG_INVALID : JxlSignatureCheck(sig, sig_len);
     bool is_jxl = (jxl_sig == JXL_SIG_CODESTREAM || jxl_sig == JXL_SIG_CONTAINER);
     if (!is_png && !is_jxl) {
         fclose(fp);
