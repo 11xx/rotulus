@@ -142,7 +142,7 @@ static int run_command(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    rot_sig_survive_file_limit();
+    rot_sig_survive_failed_writes();
     int rc = run_command(argc, argv);
     if (fflush(stdout) != 0 || ferror(stdout)) {
         fprintf(stderr, "rotulus: failed writing standard output\n");

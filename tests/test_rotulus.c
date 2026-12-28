@@ -1136,6 +1136,15 @@ static void test_session_pid_needs_its_record(void) {
         assert(rot_session_signal_at(rot_dir, SIGUSR1, NULL) == ROT_SESSION_NONE);
         assert(g_test_last_sig == 0 && !file_exists(json_path) && !file_exists(pid_path));
     }
+    /* The record stays as long as the PID beside it does. */
+    char inside[700];
+    snprintf(inside, sizeof inside, "%s/file", pid_path);
+    write_text_file(json_path, reused);
+    assert(mkdir(pid_path, 0700) == 0);
+    write_text_file(inside, own_pid);
+    assert(rot_session_signal_at(rot_dir, SIGUSR1, NULL) != ROT_SESSION_OK && g_test_last_sig == 0);
+    assert(file_exists(json_path) && unlink(inside) == 0 && rmdir(pid_path) == 0);
+
     write_text_file(json_path, live);
     rot_session_info info = {0};
     assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK && info.pid == getpid());
@@ -1216,6 +1225,9 @@ static void test_failed_standard_output(void) {
         read_text_file(err_path, err, sizeof err);
         assert(strcmp(err, "rotulus: failed writing standard output\n") == 0);
     }
+    /* The same when the reader of a pipe has left. */
+    assert(run_shell(tmp_dir, "{ sleep 0.1; \"$R\" --version 2>err; echo $? >code; } | :; "
+                              "test $(cat code) = 2 && grep -q 'failed writing' err && rm code") == 0);
     /* A command with nothing to print does not need its output. */
     assert(run_shell(tmp_dir, "\"$R\" finish >&-") == 0);
     assert(reap_fake_session_child(&child) == SIGUSR1);
@@ -1243,7 +1255,7 @@ static void test_file_size_limit(void) {
            2);
     assert(run_shell(tmp_dir, "rmdir out") == 0);
 
-    /* A started program must not inherit an ignored SIGXFSZ. */
+    /* A started program must not inherit an ignored signal. */
     snprintf(path, sizeof path, "%s/slurp", tmp_dir);
     write_text_file(path, "#!/bin/sh\ngrep SigIgn /proc/self/status >\"$XDG_CONFIG_HOME/ignored\"\nexit 1\n");
     assert(chmod(path, 0755) == 0);
@@ -1251,7 +1263,8 @@ static void test_file_size_limit(void) {
     snprintf(path, sizeof path, "%s/ignored", tmp_dir);
     read_text_file(path, text, sizeof text);
     unsigned long long ignored = 0U;
-    assert(sscanf(text, "SigIgn: %llx", &ignored) == 1 && (ignored & (1ULL << (SIGXFSZ - 1))) == 0U);
+    assert(sscanf(text, "SigIgn: %llx", &ignored) == 1 &&
+           (ignored & (1ULL << (SIGXFSZ - 1) | 1ULL << (SIGPIPE - 1))) == 0U);
     assert(run_shell(tmp_dir, "rm -r in.png slurp ignored rotulus 2>/dev/null; rmdir \"$PWD\"") == 0);
 }
 
