@@ -765,13 +765,13 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
     if (s.button.view.drawn && !ush_layer_surface_is_closed(s.button.view.target.surface)) {
         s.button.view.drawn = false;
         s.button.view.target.captured = true;
-        rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.button.view.target, 1);
+        rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.button.view.target, 1, -1);
     }
     rot_shelf_view_close(&s.button.view);
     if (s.pile.drawn && !ush_layer_surface_is_closed(s.pile.target.surface)) {
         s.pile.drawn = false;
         s.pile.target.captured = true;
-        rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.pile.target, 1);
+        rot_layer_clear_presented(s.layer.host, s.layer.presentation, &s.pile.target, 1, -1);
     }
     rot_ground_reset(&s.ground);
     rot_ground_reset(&s.button.ground);

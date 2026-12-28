@@ -30,7 +30,6 @@
 enum {
     ROT_NS_PER_MS = 1000000,
     ROT_NS_PER_SEC = 1000000000,
-    ROT_INITIAL_GRAB_TIMEOUT_MS = 2000,
 };
 
 static const uint32_t ROT_LOST_BORDER_RGBA = UINT32_C(0xEB6F92FF);
@@ -365,7 +364,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
 
     rot_wl_capture *wl = NULL;
     if (rot_wl_open(&wl) != ROT_OK) {
-        fprintf(stderr, "rotulus: could not connect to Wayland display\n");
+        rc = rot_report_no_display();
         goto done;
     }
     if (opts->monitor || opts->screen) {
@@ -389,6 +388,11 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
         rot_wl_close(wl);
         goto done;
     }
+    if (st == ROT_ERR_CANCELLED) {
+        rot_wl_close(wl);
+        rc = 130;
+        goto done;
+    }
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: capture setup failed (%s)\n", rot_status_name(st));
         rot_wl_close(wl);
@@ -396,7 +400,9 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     }
 
     rot_frame frame = {0};
-    st = rot_screen_stream_next(stream, ROT_INITIAL_GRAB_TIMEOUT_MS, &frame);
+    rot_image kept = {0};
+    bool slurped = !opts->geometry && !opts->monitor && !opts->screen && !selector;
+    st = rot_first_frame(wl, stream, slurped, &kept, &frame);
     rot_shelf_release(shelf);
     shelf = -1;
     rot_selector_close(selector);
@@ -416,6 +422,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
         rot_image_format req_fmt = resolve_requested_format(opts, cfg);
         rc = rot_cli_commit_capture(opts, cfg, &src, &res, req_fmt, "shot");
     }
+    rot_image_free(&kept);
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
 done:
@@ -688,13 +695,13 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
     return rc;
 }
 
-static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_config *cfg, rot_rect rect,
+static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_config *cfg, rot_rect rect, bool slurped,
                                        rot_wl_capture **out_wl, rot_screen_stream **out_stream, rot_page **out_page,
                                        rot_overlay **out_ov, uint32_t *out_init_h, rot_origin *origin) {
     rot_wl_capture *wl = NULL;
     rot_status st = rot_wl_open(&wl);
     if (st != ROT_OK) {
-        fprintf(stderr, "rotulus: could not connect to Wayland display\n");
+        (void)rot_report_no_display();
         return st;
     }
 
@@ -710,23 +717,28 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         return st;
     }
     if (st != ROT_OK) {
-        fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
+        if (st != ROT_ERR_CANCELLED) {
+            fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
+        }
         rot_wl_close(wl);
         return st;
     }
 
     rot_frame first = {0};
-    st = rot_screen_stream_next(stream, ROT_INITIAL_GRAB_TIMEOUT_MS, &first);
+    rot_image kept = {0};
+    st = rot_first_frame(wl, stream, slurped, &kept, &first);
     if (st != ROT_OK) {
         if (st != ROT_ERR_CANCELLED) {
             fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
         }
+        rot_image_free(&kept);
         rot_screen_stream_close(stream);
         rot_wl_close(wl);
         return st;
     }
 
     if (!rot_capture_origin(origin, wl, rect, rot_screen_stream_scale(stream))) {
+        rot_image_free(&kept);
         rot_screen_stream_close(stream);
         rot_wl_close(wl);
         return ROT_ERR_OVERFLOW;
@@ -744,6 +756,7 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         rot_page_step step = {0};
         st = rot_page_add(page, &first, &step);
     }
+    rot_image_free(&kept);
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: failed to initialise capture page (%s)\n", rot_status_name(st));
         rot_page_close(page);
@@ -848,7 +861,8 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     uint32_t init_h = 0U;
     scroll_loop_state loop_st = {.locked = true};
     shelf = rot_shelf_frame(shelf, rect, true);
-    rot_status st = open_scroll_pipeline(opts, cfg, rect, &wl, &stream, &page, &ov, &init_h, &loop_st.origin);
+    rot_status st = open_scroll_pipeline(opts, cfg, rect, !opts->geometry && !selector, &wl, &stream, &page, &ov,
+                                         &init_h, &loop_st.origin);
     if (st != ROT_OK) {
         rc = (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) ? 130 : 2;
         goto cleanup;

@@ -76,7 +76,7 @@ The built-in selector dims each output outside the selection and shows its size 
 
 On release, the built-in selector gives up input and commits transparent buffers. Capture starts as soon as each output touched by the region confirms presentation. The surfaces stay mapped through the first frame so closing animations cannot appear in the picture. A discarded clear or a two-second presentation timeout fails the capture. Direct geometry, monitor and desktop captures also use the first frame.
 
-With slurp, an earlier selection frame may fade out after the selector exits. Temporary screenshots taken with slurp keep the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage.
+With slurp, an earlier selection frame may fade out after the selector exits. Every interactive capture then takes the latest picture after 100 ms without region damage, or the newest available frame after one second of continuing damage. Time in which the compositor does not answer does not count, and a cancel ends the wait.
 
 For temporary screenshots, `--copy` overrides `capture.copy`. The default `auto` leaves the clipboard alone with the pile enabled. It copies the image when `shelf.enabled = false`, when the compositor lacks layer shell or presentation feedback, or when the picture could only be saved outside the store. Use `image` to offer `image/png` through `wl-copy`, `path` to copy the path as text and `none` to leave the clipboard alone. Automatic offers follow capture order even if encodes finish out of order. A missing helper produces a warning and leaves the picture available. `--notify` and `--no-notify` override `capture.notify`. Notifications announce the capture through `notify-send` when present.
 

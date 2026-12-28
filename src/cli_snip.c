@@ -2,6 +2,7 @@
 #include "cli_snip.h"
 
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -76,57 +77,99 @@ bool rot_capture_origin(rot_origin *origin, const rot_wl_capture *wl, rot_rect r
     return true;
 }
 
+int rot_report_no_display(void) {
+    if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
+        return 130;
+    }
+    fprintf(stderr, "rotulus: could not connect to Wayland display\n");
+    return 2;
+}
+
+static int64_t now_ms(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void on_answer(void *data, struct wl_callback *callback, uint32_t serial) {
+    (void)callback;
+    (void)serial;
+    *(bool *)data = true;
+}
+
+/* wl_display_roundtrip would sit out a signal for as long as the compositor stands still. */
+static rot_status round_trip(struct wl_display *display) {
+    static const struct wl_callback_listener listener = {.done = on_answer};
+    bool answered = false;
+    struct wl_callback *callback = wl_display_sync(display);
+    if (!callback) {
+        return ROT_ERR_WAYLAND;
+    }
+    rot_status st = wl_callback_add_listener(callback, &listener, &answered) == 0 ? ROT_OK : ROT_ERR_WAYLAND;
+    while (st == ROT_OK && !answered) {
+        if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
+            st = ROT_ERR_CANCELLED;
+        } else if (wl_display_prepare_read(display) != 0) {
+            st = wl_display_dispatch_pending(display) < 0 ? ROT_ERR_WAYLAND : ROT_OK;
+        } else {
+            bool full = wl_display_flush(display) < 0;
+            struct pollfd fds[] = {
+                {.fd = wl_display_get_fd(display), .events = (short)(POLLIN | (full ? POLLOUT : 0))},
+                {.fd = rot_sig_fd(), .events = POLLIN},
+            };
+            if (poll(fds, 2, -1) <= 0 || !(fds[0].revents & ~POLLOUT)) {
+                wl_display_cancel_read(display);
+            } else if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0) {
+                st = ROT_ERR_WAYLAND;
+            }
+        }
+    }
+    wl_callback_destroy(callback);
+    return st;
+}
+
 /* A compositor can fade a stale layer after slurp exits. Identical frames can repeat mid-fade, so wait for region
- * damage to stop. A busy compositor can also stop mid-fade for longer than the whole quiet time. It then leaves the
- * round trip after a step unanswered, so a pause of any length counts as one step. */
-static rot_status clean_selection(rot_wl_capture *wl, rot_screen_stream *stream, rot_frame *frame, rot_image *candidate,
-                                  struct timespec start) {
-    enum { STEP_MS = 20, QUIET_STEPS = 5, MAX_WAIT_MS = 1000 };
-    rot_status st = rot_image_alloc(frame->width, frame->height, candidate);
-    if (st != ROT_OK) {
+ * damage to stop. A busy compositor can also stop mid-fade, and then it leaves the round trip after a step unanswered.
+ * That time does not count, and if it was longer than the quiet that proves the end, the quiet before it proves nothing.
+ */
+rot_status rot_first_frame(rot_wl_capture *wl, rot_screen_stream *stream, bool slurped, rot_image *kept,
+                           rot_frame *frame) {
+    enum { FIRST_MS = 2000, STEP_MS = 20, QUIET_STEPS = 5, MAX_WAIT_MS = 1000 };
+    rot_status st = rot_screen_stream_next(stream, FIRST_MS, frame);
+    if (st != ROT_OK || !slurped) {
         return st;
     }
-    for (int quiet = 0;;) {
-        if (rot_sig_cancel_requested()) {
-            return ROT_ERR_CANCELLED;
-        }
-        struct timespec now = {0};
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long remaining = MAX_WAIT_MS - (now.tv_sec - start.tv_sec) * 1000 - (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (remaining <= 0 || quiet == QUIET_STEPS) {
-            return ROT_OK;
-        }
-        if (!quiet) {
+    st = rot_image_alloc(frame->width, frame->height, kept);
+    int64_t left = MAX_WAIT_MS;
+    for (int quiet = 0; st == ROT_OK && quiet < QUIET_STEPS && left > 0;) {
+        /* The next frame may go into the buffer that this one lies in. */
+        if (frame->pixels != kept->rgba) {
             rot_row_source rows = rot_cli_frame_row_source(frame);
-            st = rows.read(rows.context, 0, frame->height, candidate->rgba, candidate->stride);
+            st = rows.read(rows.context, 0, frame->height, kept->rgba, kept->stride);
             if (st != ROT_OK) {
-                return st;
+                break;
             }
-        }
-        rot_frame next = {0};
-        st = rot_screen_stream_next(stream, remaining < STEP_MS ? (int)remaining : STEP_MS, &next);
-        if (st == ROT_ERR_EMPTY) {
             *frame = (rot_frame){
-                .pixels = candidate->rgba,
-                .stride = candidate->stride,
-                .width = candidate->width,
-                .height = candidate->height,
+                .pixels = kept->rgba,
+                .stride = kept->stride,
+                .width = kept->width,
+                .height = kept->height,
             };
-            quiet++;
-            if (wl_display_roundtrip(wl->display) < 0) {
-                return ROT_ERR_WAYLAND;
-            }
-            continue;
         }
-        if (st != ROT_OK) {
-            return st;
+        int64_t begin = now_ms();
+        rot_frame next = {0};
+        st = rot_screen_stream_next(stream, left < STEP_MS ? (int)left : STEP_MS, &next);
+        int64_t end = now_ms();
+        left -= end - begin;
+        if (st == ROT_OK) {
+            *frame = next;
+            quiet = 0;
+        } else if (st == ROT_ERR_EMPTY) {
+            st = round_trip(wl->display);
+            quiet = now_ms() - end > QUIET_STEPS * STEP_MS ? 0 : quiet + 1;
         }
-        if (next.width != candidate->width || next.height != candidate->height) {
-            return ROT_ERR_UNSUPPORTED;
-        }
-        *frame = next;
-        quiet = 0;
     }
+    return st;
 }
 
 /* Work that a capture needs later and that runs beside the drag. */
@@ -205,10 +248,10 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
     }
     rot_wl_capture *wl = finish_connect(work);
     if (!wl) {
-        fprintf(stderr, "rotulus: could not connect to Wayland display\n");
+        rc = rot_report_no_display();
         rot_selector_close(selector);
         rot_shelf_release(shelf);
-        return 2;
+        return rc;
     }
     if ((opts->monitor || opts->screen) && !rot_output_bounds(wl, opts->monitor, &scfg.region)) {
         fprintf(stderr, "rotulus: output not found or logical dimensions unavailable\n");
@@ -217,20 +260,14 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
     }
     *show = cfg->shelf_enabled && wl->has_layer_shell && wl->has_presentation;
     shelf = rot_shelf_frame(shelf, scfg.region, false);
-    struct timespec start = {0};
-    clock_gettime(CLOCK_MONOTONIC, &start);
     rot_screen_stream *stream = NULL;
     rot_frame frame = {0};
     rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
+    rot_image kept = {0};
     if (st == ROT_OK) {
-        st = rot_screen_stream_next(stream, 2000, &frame);
+        st = rot_first_frame(wl, stream, interactive && !selector, &kept, &frame);
     }
-    rot_image candidate = {0};
-    if (selector) {
-        rot_selector_close(selector);
-    } else if (st == ROT_OK && interactive) {
-        st = clean_selection(wl, stream, &frame, &candidate, start);
-    }
+    rot_selector_close(selector);
     rot_shelf_release(shelf);
     if (st == ROT_OK && !rot_sig_cancel_requested()) {
         rot_origin origin = {.plain_shot = !strcmp(opts->cmd, "shot")};
@@ -255,7 +292,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
             fprintf(stderr, "rotulus: capture or publication failed (%s)\n", rot_status_name(st));
         }
     }
-    rot_image_free(&candidate);
+    rot_image_free(&kept);
     rot_screen_stream_close(stream);
     rot_wl_close(wl);
     return rc;

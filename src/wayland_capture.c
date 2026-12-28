@@ -3,7 +3,6 @@
 #include "wayland_capture.h"
 #include "wayland_capture_internal.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -608,13 +607,6 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = reg_remove,
 };
 
-static rot_status roundtrip_display(struct wl_display *display) {
-    if (wl_display_roundtrip(display) < 0) {
-        return (errno == EINTR) ? ROT_ERR_CANCELLED : ROT_ERR_WAYLAND;
-    }
-    return ROT_OK;
-}
-
 static bool any_color_query_pending(const rot_wl_capture *cap) {
     for (size_t i = 0; i < cap->output_count; ++i) {
         if (cap->outputs[i].active &&
@@ -644,7 +636,7 @@ rot_status rot_wl_open(rot_wl_capture **out) {
         return ROT_ERR_WAYLAND;
     }
     wl_registry_add_listener(cap->registry, &registry_listener, cap);
-    rot_status st = roundtrip_display(cap->display);
+    rot_status st = rot_wl_roundtrip(cap->display, -1);
     if (st != ROT_OK) {
         rot_wl_close(cap);
         return st;
@@ -655,9 +647,9 @@ rot_status rot_wl_open(rot_wl_capture **out) {
             attach_output_color(cap, &cap->outputs[i]);
         }
     }
-    st = roundtrip_display(cap->display);
+    st = rot_wl_roundtrip(cap->display, -1);
     if (st == ROT_OK && any_color_query_pending(cap)) {
-        st = roundtrip_display(cap->display);
+        st = rot_wl_roundtrip(cap->display, -1);
     }
     if (st != ROT_OK) {
         rot_wl_close(cap);

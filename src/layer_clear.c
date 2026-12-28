@@ -90,7 +90,7 @@ static int64_t now_ms(void) {
 }
 
 bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *presentation, const rot_layer_target *targets,
-                               size_t count) {
+                               size_t count, int cancel_fd) {
     struct wp_presentation_feedback **feedback = calloc(count, sizeof *feedback);
     if (!feedback) {
         return false;
@@ -122,7 +122,7 @@ bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *present
     int64_t deadline = now_ms() + 2000;
     while (batch.pending && !batch.discarded) {
         int64_t remaining = deadline - now_ms();
-        if (remaining <= 0 || !rot_layer_wait(layer, -1, (int)remaining)) {
+        if (remaining <= 0 || !rot_layer_wait(layer, cancel_fd, (int)remaining)) {
             goto done;
         }
     }

@@ -18,10 +18,10 @@ bool rot_layer_font(ush_font_set *font);
 /* Dispatch one batch or return false on cancellation, timeout or display failure. */
 bool rot_layer_wait(ush_layer *layer, int cancel_fd, int timeout_ms);
 
-/* Targets must be transparent and mapped. Leave them mapped until capture completes.
+/* Targets must be transparent and mapped. Leave them mapped until capture completes. Input on CANCEL_FD ends the wait.
  * A target without a CPU target must already have staged its strips and children as transparent.
  * Every target is cleared. Only captured ones must be presented, since a sleeping output presents nothing. */
 bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *presentation, const rot_layer_target *targets,
-                               size_t count);
+                               size_t count, int cancel_fd);
 
 #endif

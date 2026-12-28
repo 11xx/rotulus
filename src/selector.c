@@ -596,7 +596,8 @@ static bool select_and_clear(rot_selector *s) {
             return false;
         }
     }
-    bool cleared = rot_layer_clear_presented(s->layer, s->presentation, s->targets, s->count);
+    bool cleared = rot_layer_clear_presented(s->layer, s->presentation, s->targets, s->count,
+                                             s->state == SELECTED ? rot_sig_fd() : -1);
     follow_outputs(s);
     return cleared && s->state == SELECTED && s->region.width;
 }

@@ -75,6 +75,8 @@ struct rot_wl_capture {
     uint64_t topology_gen;
 };
 
+/* Ends with ROT_ERR_CANCELLED on a signal. A negative timeout is none. */
+rot_status rot_wl_roundtrip(struct wl_display *dpy, int timeout_ms);
 double rot_wl_output_scale(const rot_wl_output *o);
 int32_t rot_wl_output_logical_w(const rot_wl_output *o);
 int32_t rot_wl_output_logical_h(const rot_wl_output *o);

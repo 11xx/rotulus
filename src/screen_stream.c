@@ -524,7 +524,22 @@ static const struct wl_callback_listener sync_cb_listener = {
     .done = sync_cb_done,
 };
 
-static rot_status roundtrip_bounded(struct wl_display *dpy, int timeout_ms) {
+static int compute_wait_ms(int timeout_ms, int64_t deadline_ns, int64_t target_ns, int64_t now_ns) {
+    int64_t cap_ns = target_ns;
+    if (timeout_ms >= 0 && (cap_ns == 0 || deadline_ns < cap_ns)) {
+        cap_ns = deadline_ns;
+    }
+    if (cap_ns == 0) {
+        return -1;
+    }
+    if (cap_ns <= now_ns) {
+        return 0;
+    }
+    int64_t diff_ms = (cap_ns - now_ns + NS_PER_MS - 1) / NS_PER_MS;
+    return diff_ms > INT_MAX ? INT_MAX : (int)diff_ms;
+}
+
+rot_status rot_wl_roundtrip(struct wl_display *dpy, int timeout_ms) {
     bool done = false;
     struct wl_callback *cb = wl_display_sync(dpy);
     if (cb == NULL) {
@@ -534,13 +549,11 @@ static rot_status roundtrip_bounded(struct wl_display *dpy, int timeout_ms) {
     int64_t end_ns = monotonic_ns() + (int64_t)timeout_ms * (int64_t)NS_PER_MS;
     rot_status st = ROT_OK;
     while (!done) {
-        int64_t rem_ns = end_ns - monotonic_ns();
-        if (rem_ns <= 0) {
+        int wait_ms = compute_wait_ms(timeout_ms, end_ns, 0, monotonic_ns());
+        if (wait_ms == 0) {
             st = ROT_ERR_WAYLAND;
             break;
         }
-        int64_t rem_ms = (rem_ns + NS_PER_MS - 1) / NS_PER_MS;
-        int wait_ms = rem_ms > INT_MAX ? INT_MAX : (int)rem_ms;
         st = poll_display_once(dpy, wait_ms);
         if (st == ROT_ERR_CANCELLED || st == ROT_ERR_WAYLAND) {
             break;
@@ -978,7 +991,7 @@ static rot_status rebuild_stream(rot_screen_stream *stream, bool submit) {
         reset_frame_state(&stream->slots[i]);
     }
     /* Roundtrip so pending wl_output and xdg_output updates settle before checking scale. */
-    rot_status st = roundtrip_bounded(stream->cap->display, INIT_TIMEOUT_MS);
+    rot_status st = rot_wl_roundtrip(stream->cap->display, INIT_TIMEOUT_MS);
     if (st != ROT_OK) {
         return st;
     }
@@ -1078,21 +1091,6 @@ static rot_status step_wlr_fallback(rot_screen_stream *stream, rot_frame *out, b
     };
     *out_delivered = true;
     return ROT_OK;
-}
-
-static int compute_wait_ms(int timeout_ms, int64_t deadline_ns, int64_t target_ns, int64_t now_ns) {
-    int64_t cap_ns = target_ns;
-    if (timeout_ms >= 0 && (cap_ns == 0 || deadline_ns < cap_ns)) {
-        cap_ns = deadline_ns;
-    }
-    if (cap_ns == 0) {
-        return -1;
-    }
-    if (cap_ns <= now_ns) {
-        return 0;
-    }
-    int64_t diff_ms = (cap_ns - now_ns + NS_PER_MS - 1) / NS_PER_MS;
-    return diff_ms > INT_MAX ? INT_MAX : (int)diff_ms;
 }
 
 static rot_status process_ready_slots(rot_screen_stream *stream, bool *out_ready) {

@@ -21,6 +21,7 @@ typedef struct rot_wl_caps {
     uint32_t output_count;
 } rot_wl_caps;
 
+/* Returns ROT_ERR_CANCELLED when a signal handler ran before the compositor had answered. */
 rot_status rot_wl_open(rot_wl_capture **out);
 void rot_wl_close(rot_wl_capture *cap);
 rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap);

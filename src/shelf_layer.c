@@ -127,7 +127,7 @@ bool rot_shelf_clear(rot_shelf_layer *layer, rot_shelf_view **views, size_t coun
             v->confirmed = false;
         }
     }
-    if (n && !rot_layer_clear_presented(layer->host, layer->presentation, targets, n)) {
+    if (n && !rot_layer_clear_presented(layer->host, layer->presentation, targets, n, -1)) {
         return false;
     }
     for (size_t i = 0; i < count; i++) {

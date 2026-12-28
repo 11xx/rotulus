@@ -416,6 +416,38 @@ def check_motion(client, pointer):
     print("snip: continuous redraw 5/5 release to publication ms", times)
 
 
+def check_every_way(pointer, reference):
+    """No way to select with slurp keeps its tint, waits less for a compositor that stood still, or sits out a cancel."""
+    compositor = int(subprocess.check_output(["pgrep", "-ox", "Hyprland"]))
+    for args in (
+        ["snip", "--copy", "none"],
+        ["shot", "--format", "png", "-o", "way.png"],
+        ["scroll", "--duration", "0.1", "--no-overlay", "--format", "png", "-o", "way.png"],
+    ):
+        for freeze_ms, cancel in ((0, False), (1250, False), (100, True)):
+            app = subprocess.Popen(["./rotulus", *args, "--json"], stdout=subprocess.PIPE)
+            wait_for_selector(app, b"selection")
+            pointer.drag(quick=True)
+            if freeze_ms:
+                time.sleep(0.09)
+                os.kill(compositor, signal.SIGSTOP)
+                try:
+                    if cancel:
+                        time.sleep(0.1)
+                        app.terminate()
+                        assert app.wait(timeout=2) == 130, (args, "a cancel waited for the compositor")
+                    else:
+                        time.sleep(freeze_ms / 1000)
+                finally:
+                    os.kill(compositor, signal.SIGCONT)
+            out, _ = app.communicate(timeout=5)
+            if not cancel:
+                assert app.returncode == 0, (args, freeze_ms, app.returncode)
+                assert Path(json.loads(out)["path"]).read_bytes() == reference, (args, freeze_ms, "slurp in the picture")
+            time.sleep(0.5)
+    print("snip: slurp left no trace in a snip, shot or scroll, with a pause of 1.25 s and a cancel in one")
+
+
 def main():
     rot("recent", "clear")
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -452,6 +484,7 @@ def main():
         item, _ = select_snip(pointer, quick=True, freeze_after=0.04 * step)
         assert Path(item["path"]).read_bytes() == reference, "a frozen compositor left slurp in the picture"
     print("snip: compositor frozen for 160 ms during the fade 6/6 pixel exact")
+    check_every_way(pointer, reference)
     item, _ = select_snip(pointer, box=True)
     assert Path(item["path"]).read_bytes() == reference
     subprocess.run(["hyprctl", "eval", "hl.config({animations={enabled=false}})"], check=True)
