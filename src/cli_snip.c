@@ -76,32 +76,35 @@ bool rot_capture_origin(rot_origin *origin, const rot_wl_capture *wl, rot_rect r
     return true;
 }
 
-/* A compositor can fade a stale layer after slurp exits. Identical frames
- * can repeat mid-fade, so wait for region damage to stop. */
-static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, rot_image *candidate,
+/* A compositor can fade a stale layer after slurp exits. Identical frames can repeat mid-fade, so wait for region
+ * damage to stop. A busy compositor can also stop mid-fade for longer than the whole quiet time. It then leaves the
+ * round trip after a step unanswered, so a pause of any length counts as one step. */
+static rot_status clean_selection(rot_wl_capture *wl, rot_screen_stream *stream, rot_frame *frame, rot_image *candidate,
                                   struct timespec start) {
-    enum { QUIET_MS = 100, MAX_WAIT_MS = 1000 };
+    enum { STEP_MS = 20, QUIET_STEPS = 5, MAX_WAIT_MS = 1000 };
     rot_status st = rot_image_alloc(frame->width, frame->height, candidate);
     if (st != ROT_OK) {
         return st;
     }
-    for (;;) {
+    for (int quiet = 0;;) {
         if (rot_sig_cancel_requested()) {
             return ROT_ERR_CANCELLED;
         }
         struct timespec now = {0};
         clock_gettime(CLOCK_MONOTONIC, &now);
         long remaining = MAX_WAIT_MS - (now.tv_sec - start.tv_sec) * 1000 - (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (remaining <= 0) {
+        if (remaining <= 0 || quiet == QUIET_STEPS) {
             return ROT_OK;
         }
-        rot_row_source rows = rot_cli_frame_row_source(frame);
-        st = rows.read(rows.context, 0, frame->height, candidate->rgba, candidate->stride);
-        if (st != ROT_OK) {
-            return st;
+        if (!quiet) {
+            rot_row_source rows = rot_cli_frame_row_source(frame);
+            st = rows.read(rows.context, 0, frame->height, candidate->rgba, candidate->stride);
+            if (st != ROT_OK) {
+                return st;
+            }
         }
         rot_frame next = {0};
-        st = rot_screen_stream_next(stream, remaining < QUIET_MS ? (int)remaining : QUIET_MS, &next);
+        st = rot_screen_stream_next(stream, remaining < STEP_MS ? (int)remaining : STEP_MS, &next);
         if (st == ROT_ERR_EMPTY) {
             *frame = (rot_frame){
                 .pixels = candidate->rgba,
@@ -109,7 +112,11 @@ static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, r
                 .width = candidate->width,
                 .height = candidate->height,
             };
-            return ROT_OK;
+            quiet++;
+            if (wl_display_roundtrip(wl->display) < 0) {
+                return ROT_ERR_WAYLAND;
+            }
+            continue;
         }
         if (st != ROT_OK) {
             return st;
@@ -118,6 +125,7 @@ static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, r
             return ROT_ERR_UNSUPPORTED;
         }
         *frame = next;
+        quiet = 0;
     }
 }
 
@@ -221,7 +229,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
     if (selector) {
         rot_selector_close(selector);
     } else if (st == ROT_OK && interactive) {
-        st = clean_selection(stream, &frame, &candidate, start);
+        st = clean_selection(wl, stream, &frame, &candidate, start);
     }
     rot_shelf_release(shelf);
     if (st == ROT_OK && !rot_sig_cancel_requested()) {

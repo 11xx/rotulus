@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import statistics
 import struct
@@ -90,14 +91,22 @@ def wait_for_selector(p, namespace):
         raise AssertionError(subprocess.check_output(["hyprctl", "layers"]))
 
 
-def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"selection"):
+def freeze(compositor, after):
+    time.sleep(after)
+    os.kill(compositor, signal.SIGSTOP)
+    time.sleep(0.16)
+    os.kill(compositor, signal.SIGCONT)
+
+
+def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"selection", freeze_after=None):
     args = ["./rotulus", "snip", "--copy", "none", "--json"]
     if box:
         args += ["--boxes", "-"]
     p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     if box:
         p.stdin.write((REGION + " synthetic window\n").encode())
-    p.stdin.close()
+    if freeze_after is None:  # else the input stays open, as a launcher may leave it
+        p.stdin.close()
     wait_for_selector(p, namespace)
     if cancel:
         # The seat has no keyboard until wtype adds one, so let the client bind it before the press.
@@ -108,6 +117,8 @@ def select_snip(pointer, *, cancel=False, box=False, quick=False, namespace=b"se
     fd = libc.inotify_init1(os.O_CLOEXEC)
     assert fd >= 0 and libc.inotify_add_watch(fd, bytes(STORE), 0x80) >= 0  # IN_MOVED_TO
     start = pointer.drag(box=box, quick=quick)
+    if freeze_after is not None:
+        freeze(int(subprocess.check_output(["pgrep", "-ox", "Hyprland"])), freeze_after)
     assert select.select([fd], [], [], 5)[0], ("no publication", p.poll())
     elapsed_ms = (time.monotonic_ns() - start) / 1e6
     event = os.read(fd, 4096)
@@ -437,6 +448,10 @@ def main():
             f"snip: animations={animations} quick={quick} 20/20 pixel exact, release to publication (ms) median={statistics.median(times):.2f}"
             f" p95={sorted(times)[18]:.2f} min={min(times):.2f} max={max(times):.2f}"
         )
+    for step in range(1, 7):
+        item, _ = select_snip(pointer, quick=True, freeze_after=0.04 * step)
+        assert Path(item["path"]).read_bytes() == reference, "a frozen compositor left slurp in the picture"
+    print("snip: compositor frozen for 160 ms during the fade 6/6 pixel exact")
     item, _ = select_snip(pointer, box=True)
     assert Path(item["path"]).read_bytes() == reference
     subprocess.run(["hyprctl", "eval", "hl.config({animations={enabled=false}})"], check=True)

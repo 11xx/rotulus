@@ -723,14 +723,15 @@ rot_slurp_status rot_cli_resolve_slurp(bool snip, const char *boxes, char *buf, 
             _exit(126);
         }
         close(pipe_fds[1]);
+        /* Without boxes slurp still reads its input to the end, which a launcher may never close. */
+        int input = !boxes ? open("/dev/null", O_RDONLY) : !strcmp(boxes, "-") ? STDIN_FILENO : open(boxes, O_RDONLY);
+        if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
+            _exit(126);
+        }
+        if (input != STDIN_FILENO) {
+            close(input);
+        }
         if (boxes) {
-            int input = !strcmp(boxes, "-") ? STDIN_FILENO : open(boxes, O_RDONLY);
-            if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
-                _exit(126);
-            }
-            if (input != STDIN_FILENO) {
-                close(input);
-            }
             execlp("slurp", "slurp", "-r", "-w", "0", "-s", "#00000000", "-f", "%x,%y %wx%h", (char *)NULL);
         } else if (snip) {
             execlp("slurp", "slurp", "-w", "0", "-s", "#00000000", "-f", "%x,%y %wx%h", (char *)NULL);
