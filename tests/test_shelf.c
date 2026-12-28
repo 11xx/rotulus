@@ -29,6 +29,18 @@ static void messages(void) {
     assert(send(fds[0], &m, sizeof m, 0) > 0);
     assert(!rot_shelf_receive(fds[1], getuid() ^ 1U, &out, &file));
     assert(rot_shelf_receive(fds[1], getuid(), &out, &file) && out.region.height == 2);
+    int both[2] = {fds[0], fds[1]}, next = dup(fds[0]);
+    close(next);
+    union {
+        struct cmsghdr header;
+        char room[CMSG_SPACE(sizeof both)];
+    } control = {.header = {.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS, .cmsg_len = CMSG_LEN(sizeof both)}};
+    memcpy(CMSG_DATA(&control.header), both, sizeof both);
+    struct iovec body = {.iov_base = &m, .iov_len = sizeof m};
+    struct msghdr two = {.msg_iov = &body, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    assert(sendmsg(fds[0], &two, 0) == sizeof m && rot_shelf_receive(fds[1], getuid(), &out, &file));
+    int after = dup(fds[0]);
+    assert(file == next && after == next + 1 && !close(file) && !close(after));
     m.region.width = 0;
     assert(send(fds[0], &m, sizeof m, 0) > 0);
     assert(!rot_shelf_receive(fds[1], getuid(), &out, &file));

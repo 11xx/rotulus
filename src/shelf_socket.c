@@ -182,8 +182,9 @@ static bool receive_message(int fd, uid_t owner, rot_shelf_message *msg, int *fi
         char room[CMSG_SPACE(sizeof(int))];
     } control = {0};
     struct iovec body = {.iov_base = msg, .iov_len = sizeof *msg};
+    /* The aligned space would admit a second descriptor. The kernel drops what exceeds the length. */
     struct msghdr packet = {
-        .msg_iov = &body, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+        .msg_iov = &body, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = CMSG_LEN(sizeof(int))};
     if (!owned(fd, owner)) {
         return false;
     }
