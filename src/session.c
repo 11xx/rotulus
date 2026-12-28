@@ -835,11 +835,12 @@ static void unlock_session_dir(int fd) {
 }
 
 static void unlink_session_files_locked(const char *dir) {
+    /* On its own the number is taken for a session, so the record that disproves it goes last. */
     char path[ROT_SESSION_PATH_CAP];
-    if (join_path(dir, "session.json", path, sizeof path)) {
-        (void)unlink(path);
+    if (!join_path(dir, "session.pid", path, sizeof path) || (unlink(path) != 0 && errno != ENOENT)) {
+        return;
     }
-    if (join_path(dir, "session.pid", path, sizeof path)) {
+    if (join_path(dir, "session.json", path, sizeof path)) {
         (void)unlink(path);
     }
 }
