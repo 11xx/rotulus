@@ -15,17 +15,18 @@
 #include <wayland-client-protocol.h>
 
 static void test_endpoint_geometry_spanning_seam(void) {
+    const rot_pixel_grid grid = {.scale_x = 1.5, .scale_y = 1.5};
     rot_rect region = {.x = 1277, .y = 10, .width = 6U, .height = 20U};
     uint32_t dst_w = 0U;
     uint32_t dst_h = 0U;
-    bool ok = rot_stream_region_pixels(region, 1.5, &dst_w, &dst_h);
+    bool ok = rot_stream_region_pixels(region, &grid, &dst_w, &dst_h);
     assert(ok && dst_w == 9U && dst_h == 30U);
 
     rot_slot_geom left = {0};
     rot_slot_geom right = {0};
-    ok = rot_stream_compute_slot_geom(region, 0, 0, 1280, 720, 1920U, 1080U, 1.5, &left);
+    ok = rot_stream_compute_slot_geom(region, 0, 0, 1280, 720, 1920U, 1080U, &grid, &left);
     assert(ok);
-    ok = rot_stream_compute_slot_geom(region, 1280, 0, 1280, 720, 1920U, 1080U, 1.5, &right);
+    ok = rot_stream_compute_slot_geom(region, 1280, 0, 1280, 720, 1920U, 1080U, &grid, &right);
     assert(ok);
 
     assert(left.src_x0 == 1916 && left.dst_x0 == 0 && left.slice_w == 4U);
@@ -37,14 +38,15 @@ static void test_endpoint_geometry_spanning_seam(void) {
 }
 
 static void test_endpoint_geometry_edge_zero_copy(void) {
+    const rot_pixel_grid grid = {.scale_x = 1.5, .scale_y = 1.5};
     rot_rect region = {.x = 1, .y = 0, .width = 1279U, .height = 720U};
     uint32_t dst_w = 0U;
     uint32_t dst_h = 0U;
-    bool ok = rot_stream_region_pixels(region, 1.5, &dst_w, &dst_h);
+    bool ok = rot_stream_region_pixels(region, &grid, &dst_w, &dst_h);
     assert(ok && dst_w == 1918U && dst_h == 1080U);
 
     rot_slot_geom g = {0};
-    ok = rot_stream_compute_slot_geom(region, 0, 0, 1280, 720, 1920U, 1080U, 1.5, &g);
+    ok = rot_stream_compute_slot_geom(region, 0, 0, 1280, 720, 1920U, 1080U, &grid, &g);
     assert(ok);
     assert(g.src_x0 == 2 && g.src_y0 == 0);
     assert(g.dst_x0 == 0 && g.dst_y0 == 0);
@@ -53,28 +55,98 @@ static void test_endpoint_geometry_edge_zero_copy(void) {
 }
 
 static void test_endpoint_geometry_negative_and_invalid(void) {
+    const rot_pixel_grid grid = {.x = -1280, .y = -720, .scale_x = 1.5, .scale_y = 1.5};
     rot_rect neg = {.x = -3, .y = -3, .width = 6U, .height = 6U};
     uint32_t dst_w = 0U;
     uint32_t dst_h = 0U;
-    bool ok = rot_stream_region_pixels(neg, 1.5, &dst_w, &dst_h);
-    assert(ok && dst_w == 10U && dst_h == 10U);
+    bool ok = rot_stream_region_pixels(neg, &grid, &dst_w, &dst_h);
+    assert(ok && dst_w == 9U && dst_h == 9U);
 
     rot_slot_geom left = {0};
     rot_slot_geom right = {0};
-    ok = rot_stream_compute_slot_geom(neg, -1280, -720, 1280, 720, 1920U, 1080U, 1.5, &left);
+    ok = rot_stream_compute_slot_geom(neg, -1280, -720, 1280, 720, 1920U, 1080U, &grid, &left);
     assert(ok);
-    ok = rot_stream_compute_slot_geom(neg, 0, -720, 1280, 720, 1920U, 1080U, 1.5, &right);
+    ok = rot_stream_compute_slot_geom(neg, 0, -720, 1280, 720, 1920U, 1080U, &grid, &right);
     assert(ok);
-    assert(left.dst_x0 == 0 && left.slice_w == 5U);
-    assert(right.dst_x0 == 5 && right.slice_w == 5U);
+    assert(left.dst_x0 == 0 && left.slice_w == 4U);
+    assert(right.dst_x0 == 4 && right.slice_w == 5U);
 
+    const rot_pixel_grid unit = {.scale_x = 1.0, .scale_y = 1.0};
+    const rot_pixel_grid zero = {0};
+    const rot_pixel_grid nan_grid = {.scale_x = NAN, .scale_y = NAN};
+    const rot_pixel_grid twice = {.scale_x = 2.0, .scale_y = 2.0};
     uint32_t bad_w = 0U;
     uint32_t bad_h = 0U;
-    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 0U, .height = 10U}, 1.0, &bad_w, &bad_h));
-    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 10U, .height = 10U}, 0.0, &bad_w, &bad_h));
-    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 10U, .height = 10U}, NAN, &bad_w, &bad_h));
+    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 0U, .height = 10U}, &unit, &bad_w, &bad_h));
+    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 10U, .height = 10U}, &zero, &bad_w, &bad_h));
     assert(
-        !rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = UINT32_MAX, .height = 10U}, 2.0, &bad_w, &bad_h));
+        !rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = 10U, .height = 10U}, &nan_grid, &bad_w, &bad_h));
+    assert(!rot_stream_region_pixels((rot_rect){.x = 0, .y = 0, .width = UINT32_MAX, .height = 10U}, &twice, &bad_w,
+                                     &bad_h));
+}
+
+/* The pixels of an output are the same wherever the layout puts it. */
+static void test_geometry_ignores_the_position(void) {
+    static const struct {
+        int32_t logical;
+        uint32_t pixels;
+    } sizes[] = {{1280, 1920U}, {2048, 2560U}, {1600, 1760U}, {2400, 2560U}, {960, 1920U}, {911, 1366U}};
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        const int32_t size = sizes[i].logical;
+        const uint32_t pixels = sizes[i].pixels;
+        const double scale = (double)pixels / (double)size;
+        for (int32_t local = 95; local < 115; ++local) {
+            rot_slot_geom home = {0};
+            for (int32_t at = -size - 7; at <= size + 7; at += 7) {
+                const rot_pixel_grid grid = {.x = at, .y = at, .scale_x = scale, .scale_y = scale};
+                rot_rect region = {.x = at + local, .y = at + local, .width = 321U, .height = 241U};
+                uint32_t w = 0U;
+                uint32_t h = 0U;
+                rot_slot_geom g = {0};
+                assert(rot_stream_region_pixels(region, &grid, &w, &h));
+                assert(rot_stream_compute_slot_geom(region, at, at, size, size, pixels, pixels, &grid, &g));
+                assert(g.slice_w == w && g.slice_h == h && g.dst_x0 == 0 && g.dst_y0 == 0);
+                home = at == -size - 7 ? g : home;
+                assert(memcmp(&g, &home, sizeof g) == 0);
+
+                /* Every way to round the edges of what is asked for gives the same pixels, and they hold the slice. */
+                rot_grab got = rot_stream_grab(&g, size, size, pixels, pixels);
+                const double from = (double)got.x * scale;
+                const double to = (double)(got.x + got.w) * scale;
+                assert(floor(from + 1e-6) >= ceil(from - 1e-6) && floor(to + 1e-6) >= ceil(to - 1e-6));
+                assert(got.px == (uint32_t)llround(from) && got.px + got.pw == (uint32_t)llround(to));
+                assert(got.px <= (uint32_t)g.src_x0 && got.px + got.pw >= (uint32_t)g.src_x0 + g.slice_w);
+                assert(got.px + got.pw <= pixels && (size == 911 || got.w < 321 + 40));
+            }
+        }
+    }
+
+    const rot_pixel_grid grid = {.x = 1, .scale_x = 1.5, .scale_y = 1.5};
+    rot_slot_geom g = {0};
+    assert(rot_stream_compute_slot_geom((rot_rect){.x = 102, .y = 50, .width = 321U, .height = 241U}, 1, 0, 1280, 720,
+                                        1920U, 1080U, &grid, &g));
+    assert(g.src_x0 == 152 && g.slice_w == 481U && g.src_y0 == 75 && g.slice_h == 362U);
+}
+
+/* A second output half a pixel off the grid of the first still fills every row of the picture. */
+static void test_geometry_of_a_shifted_neighbour(void) {
+    const rot_pixel_grid grid = {.scale_x = 1.5, .scale_y = 1.5};
+    for (int32_t y = 101; y < 140; ++y) {
+        for (uint32_t height = 1U; height < 9U; ++height) {
+            rot_rect region = {.x = 1277, .y = y, .width = 6U, .height = height};
+            uint32_t w = 0U;
+            uint32_t h = 0U;
+            rot_slot_geom left = {0};
+            rot_slot_geom right = {0};
+            assert(rot_stream_region_pixels(region, &grid, &w, &h));
+            assert(rot_stream_compute_slot_geom(region, 0, 0, 1280, 720, 1920U, 1080U, &grid, &left));
+            assert(rot_stream_compute_slot_geom(region, 1280, 101, 1280, 720, 1920U, 1080U, &grid, &right));
+            assert(left.dst_x0 == 0 && (uint32_t)right.dst_x0 == left.slice_w && left.slice_w + right.slice_w == w);
+            assert(left.dst_y0 == 0 && right.dst_y0 == 0 && left.slice_h == h && right.slice_h == h);
+            rot_grab got = rot_stream_grab(&right, 1280, 720, 1920U, 1080U);
+            assert(got.py <= (uint32_t)right.src_y0 && got.py + got.ph >= (uint32_t)right.src_y0 + h);
+        }
+    }
 }
 
 static void test_transforms_and_damage_overflow(void) {
@@ -434,6 +506,8 @@ int main(void) {
     test_endpoint_geometry_spanning_seam();
     test_endpoint_geometry_edge_zero_copy();
     test_endpoint_geometry_negative_and_invalid();
+    test_geometry_ignores_the_position();
+    test_geometry_of_a_shifted_neighbour();
     test_transforms_and_damage_overflow();
     test_sdr_8_and_10bit_formats();
     test_16bit_int_and_fp16();

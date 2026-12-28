@@ -52,6 +52,26 @@ typedef struct rot_slot_geom {
     uint32_t slice_h;
 } rot_slot_geom;
 
+/* Pixels are counted from the corner of an output, which lies at a logical position. */
+typedef struct rot_pixel_grid {
+    int32_t x;
+    int32_t y;
+    double scale_x;
+    double scale_y;
+} rot_pixel_grid;
+
+/* Part of an output in its own logical coordinates, and the same part in its upright pixels. */
+typedef struct rot_grab {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    uint32_t px;
+    uint32_t py;
+    uint32_t pw;
+    uint32_t ph;
+} rot_grab;
+
 static inline bool rot_color_desc_is_sdr(rot_color_desc desc) {
     return desc.tf == ROT_COLOR_TF_SRGB && desc.primaries == ROT_COLOR_PRIM_BT709;
 }
@@ -76,9 +96,13 @@ void rot_transform_inverse_pixel(uint32_t ux, uint32_t uy, uint32_t bw, uint32_t
 void rot_transform_damage_to_upright(rot_damage_rect d, uint32_t bw, uint32_t bh, int32_t transform, int64_t *ox0,
                                      int64_t *oy0, int64_t *ox1, int64_t *oy1);
 
-bool rot_stream_region_pixels(rot_rect region, double scale, uint32_t *out_w, uint32_t *out_h);
+bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint32_t *out_w, uint32_t *out_h);
+/* All slots of a region share GRID, so that their slices meet. */
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
-                                  int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h, double scale,
-                                  rot_slot_geom *out);
+                                  int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h,
+                                  const rot_pixel_grid *grid, rot_slot_geom *out);
+/* The least part around a slot whose edges are whole pixels. Compositors round other edges each in its own way. */
+rot_grab rot_stream_grab(const rot_slot_geom *geom, int32_t out_logical_w, int32_t out_logical_h,
+                         uint32_t out_upright_w, uint32_t out_upright_h);
 
 #endif

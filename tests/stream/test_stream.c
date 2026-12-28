@@ -607,6 +607,53 @@ static void test_rotated_output(client_proc *cli) {
     rot_wl_close(rcap);
 }
 
+/* The pixels of a region at a fractional scale depend on where it lies on its output, not on where the output lies or
+ * on the protocol. */
+static void test_backends_agree(client_proc *cli) {
+    static const char *const layouts[] = {
+        "position='1x0', scale=1.5, transform=0",
+        "position='-7x3', scale=1.25, transform=0",
+        "position='1x5', scale=1.5, transform=1",
+    };
+    for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; ++i) {
+        char cmd[256];
+        int n = snprintf(cmd, sizeof cmd,
+                         "hyprctl eval \"hl.monitor({output='', mode='1920x1080@60', %s})\" >/dev/null", layouts[i]);
+        assert(n > 0 && (size_t)n < sizeof cmd);
+        run_shell_ok(cmd);
+        sleep_ms(250);
+        client_draw(cli, 215U);
+        sleep_ms(80);
+        rot_wl_capture *cap = NULL;
+        assert(rot_wl_open(&cap) == ROT_OK);
+        const rot_wl_output *o = &cap->outputs[0];
+        const double scale = rot_wl_output_scale(o);
+        /* Hyprland turns the wlr buffer of a rotated output upright itself, which the stream refuses. */
+        for (uint32_t backend = 0; backend < (o->transform == 0 ? 2U : 1U); ++backend) {
+            if (backend == 1U) {
+                ext_image_copy_capture_manager_v1_destroy(cap->ext_copy_mgr);
+                cap->ext_copy_mgr = NULL;
+            }
+            for (int32_t at = 100; at < 104; ++at) {
+                rot_rect reg = {.x = o->logical_x + at, .y = o->logical_y + at + 1, .width = 321U, .height = 241U};
+                rot_screen_stream *s = NULL;
+                rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
+                assert(rot_screen_stream_open(cap, &cfg, &s) == ROT_OK);
+                rot_frame f = {0};
+                assert(rot_screen_stream_next(s, 1000, &f) == ROT_OK);
+                const uint32_t x0 = (uint32_t)llround((double)at * scale);
+                const uint32_t y0 = (uint32_t)llround((double)(at + 1) * scale);
+                assert(f.width == (uint32_t)llround((double)(at + 321) * scale) - x0);
+                assert(f.height == (uint32_t)llround((double)(at + 242) * scale) - y0);
+                assert(frame_matches_pattern(&f, 215U, x0, y0));
+                rot_screen_stream_close(s);
+            }
+        }
+        rot_wl_close(cap);
+    }
+    printf("PASS backends_agree: 3 layouts and 4 origins exact\n");
+}
+
 static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
     run_shell_ok(
         "hyprctl eval \"hl.monitor({output='', mode='1920x1080@60', position='0x0', scale=1.5, transform=0})\" "
@@ -753,6 +800,7 @@ int main(int argc, char **argv) {
     test_mode_change(cap, scale);
     if (fabs(scale - 1.0) < 0.01) {
         test_rotated_output(&cli);
+        test_backends_agree(&cli);
         test_scale_1_5_and_multi_monitor(&cli);
     }
 

@@ -23,6 +23,8 @@ enum {
     ENCODE_STEPS = ((ENCODE_LAST - ENCODE_FIRST) >> ENCODE_SHIFT) + 1,
 };
 
+static const double PIXEL_MARGIN = 1e-6;
+
 typedef struct hdr_chunk {
     float r[HDR_CHUNK_PIXELS];
     float g[HDR_CHUNK_PIXELS];
@@ -39,6 +41,8 @@ typedef struct tone_tables {
 static tone_tables tone;
 static pthread_once_t tone_once = PTHREAD_ONCE_INIT;
 
+/* A half goes up on both sides of zero, so that a shift by whole pixels changes no length. The margin takes in the
+ * halves that a product of doubles just misses. */
 static bool round_scaled_i64(int64_t coord, double scale, int64_t *out) {
     if (!isfinite(scale) || scale <= 0.0) {
         return false;
@@ -47,7 +51,7 @@ static bool round_scaled_i64(int64_t coord, double scale, int64_t *out) {
     if (!isfinite(scaled) || scaled < -4.0e15 || scaled > 4.0e15) {
         return false;
     }
-    *out = (int64_t)llround(scaled);
+    *out = (int64_t)floor(scaled + 0.5 + PIXEL_MARGIN);
     return true;
 }
 
@@ -797,12 +801,12 @@ void rot_transform_damage_to_upright(rot_damage_rect d, uint32_t bw, uint32_t bh
     }
 }
 
-bool rot_stream_region_pixels(rot_rect region, double scale, uint32_t *out_w, uint32_t *out_h) {
+bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint32_t *out_w, uint32_t *out_h) {
     if (out_w == NULL || out_h == NULL || region.width == 0U || region.height == 0U) {
         return false;
     }
-    int64_t rx0 = (int64_t)region.x;
-    int64_t ry0 = (int64_t)region.y;
+    int64_t rx0 = (int64_t)region.x - (int64_t)grid->x;
+    int64_t ry0 = (int64_t)region.y - (int64_t)grid->y;
     int64_t rx1 = rx0 + (int64_t)region.width;
     int64_t ry1 = ry0 + (int64_t)region.height;
 
@@ -810,8 +814,8 @@ bool rot_stream_region_pixels(rot_rect region, double scale, uint32_t *out_w, ui
     int64_t px1 = 0;
     int64_t py0 = 0;
     int64_t py1 = 0;
-    if (!round_scaled_i64(rx0, scale, &px0) || !round_scaled_i64(rx1, scale, &px1) ||
-        !round_scaled_i64(ry0, scale, &py0) || !round_scaled_i64(ry1, scale, &py1)) {
+    if (!round_scaled_i64(rx0, grid->scale_x, &px0) || !round_scaled_i64(rx1, grid->scale_x, &px1) ||
+        !round_scaled_i64(ry0, grid->scale_y, &py0) || !round_scaled_i64(ry1, grid->scale_y, &py1)) {
         return false;
     }
     int64_t pw = px1 - px0;
@@ -828,17 +832,17 @@ bool rot_stream_region_pixels(rot_rect region, double scale, uint32_t *out_w, ui
 }
 
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
-                                  int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h, double scale,
-                                  rot_slot_geom *out) {
+                                  int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h,
+                                  const rot_pixel_grid *grid, rot_slot_geom *out) {
     if (out == NULL || region.width == 0U || region.height == 0U || out_logical_w <= 0 || out_logical_h <= 0) {
         return false;
     }
-    int64_t rx0 = (int64_t)region.x;
-    int64_t ry0 = (int64_t)region.y;
+    int64_t rx0 = (int64_t)region.x - (int64_t)grid->x;
+    int64_t ry0 = (int64_t)region.y - (int64_t)grid->y;
     int64_t rx1 = rx0 + (int64_t)region.width;
     int64_t ry1 = ry0 + (int64_t)region.height;
-    int64_t ox0 = (int64_t)out_logical_x;
-    int64_t oy0 = (int64_t)out_logical_y;
+    int64_t ox0 = (int64_t)out_logical_x - (int64_t)grid->x;
+    int64_t oy0 = (int64_t)out_logical_y - (int64_t)grid->y;
     int64_t ox1 = ox0 + (int64_t)out_logical_w;
     int64_t oy1 = oy0 + (int64_t)out_logical_h;
 
@@ -858,10 +862,10 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
     int64_t ipx1 = 0;
     int64_t ipy0 = 0;
     int64_t ipy1 = 0;
-    if (!round_scaled_i64(rx0, scale, &reg_px0) || !round_scaled_i64(ry0, scale, &reg_py0) ||
-        !round_scaled_i64(ox0, scale, &out_px0) || !round_scaled_i64(oy0, scale, &out_py0) ||
-        !round_scaled_i64(ix0, scale, &ipx0) || !round_scaled_i64(ix1, scale, &ipx1) ||
-        !round_scaled_i64(iy0, scale, &ipy0) || !round_scaled_i64(iy1, scale, &ipy1)) {
+    if (!round_scaled_i64(rx0, grid->scale_x, &reg_px0) || !round_scaled_i64(ry0, grid->scale_y, &reg_py0) ||
+        !round_scaled_i64(ox0, grid->scale_x, &out_px0) || !round_scaled_i64(oy0, grid->scale_y, &out_py0) ||
+        !round_scaled_i64(ix0, grid->scale_x, &ipx0) || !round_scaled_i64(ix1, grid->scale_x, &ipx1) ||
+        !round_scaled_i64(iy0, grid->scale_y, &ipy0) || !round_scaled_i64(iy1, grid->scale_y, &ipy1)) {
         return false;
     }
 
@@ -910,4 +914,42 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
         .slice_h = (uint32_t)sh,
     };
     return true;
+}
+
+static bool is_whole_pixel(int64_t v, const double scale[2]) {
+    for (size_t i = 0; i < 2U; ++i) {
+        double p = (double)v * scale[i];
+        if (fabs(p - round(p)) > PIXEL_MARGIN) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void widen_to_pixels(int32_t *from, int32_t *length, int32_t size, const double scale[2]) {
+    int32_t to = *from + *length;
+    while (*from > 0 && !is_whole_pixel(*from, scale)) {
+        --*from;
+    }
+    while (to < size && !is_whole_pixel(to, scale)) {
+        ++to;
+    }
+    *length = to - *from;
+}
+
+rot_grab rot_stream_grab(const rot_slot_geom *geom, int32_t out_logical_w, int32_t out_logical_h,
+                         uint32_t out_upright_w, uint32_t out_upright_h) {
+    /* The two differ where the logical size is rounded, and then only the whole output is sure. */
+    const double scale[2] = {
+        (double)out_upright_w / (double)out_logical_w,
+        (double)out_upright_h / (double)out_logical_h,
+    };
+    rot_grab g = {.x = geom->local_x, .y = geom->local_y, .w = geom->local_w, .h = geom->local_h};
+    widen_to_pixels(&g.x, &g.w, out_logical_w, scale);
+    widen_to_pixels(&g.y, &g.h, out_logical_h, scale);
+    g.px = (uint32_t)llround((double)g.x * scale[0]);
+    g.py = (uint32_t)llround((double)g.y * scale[1]);
+    g.pw = (uint32_t)llround((double)(g.x + g.w) * scale[0]) - g.px;
+    g.ph = (uint32_t)llround((double)(g.y + g.h) * scale[1]) - g.py;
+    return g;
 }

@@ -45,6 +45,7 @@ typedef struct output_slot {
     uint64_t output_gen;
     rot_color_desc color;
     rot_slot_geom geom;
+    rot_grab grab; /* What a buffer holds. */
 
     shm_buf buf;
     bool buf_needs_full_damage;
@@ -71,8 +72,6 @@ typedef struct output_slot {
     uint32_t wlr_w;
     uint32_t wlr_h;
     uint32_t wlr_stride;
-    uint32_t wlr_expected_w;
-    uint32_t wlr_expected_h;
     int wlr_fmt_rank;
     bool wlr_got_buffer_event;
     bool wlr_buf_ready;
@@ -124,10 +123,6 @@ static int64_t monotonic_ns(void) {
     struct timespec ts = {0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * (int64_t)NS_PER_SEC + (int64_t)ts.tv_nsec;
-}
-
-static uint32_t abs_diff_u32(uint32_t a, uint32_t b) {
-    return a > b ? (a - b) : (b - a);
 }
 
 static void shm_buf_free(shm_buf *b) {
@@ -601,6 +596,26 @@ static rot_status init_ext_slot(rot_screen_stream *stream, output_slot *s) {
     return ROT_OK;
 }
 
+static rot_pixel_grid output_grid(const rot_wl_output *o, double scale) {
+    uint32_t uh = rot_wl_output_upright_h(o);
+    int32_t lh = rot_wl_output_logical_h(o);
+    return (rot_pixel_grid){
+        .x = o->logical_x,
+        .y = o->logical_y,
+        .scale_x = scale,
+        .scale_y = uh > 0U && lh > 0 ? (double)uh / (double)lh : scale,
+    };
+}
+
+static rot_grab whole_output(const rot_wl_output *o) {
+    return (rot_grab){
+        .w = rot_wl_output_logical_w(o),
+        .h = rot_wl_output_logical_h(o),
+        .pw = rot_wl_output_upright_w(o),
+        .ph = rot_wl_output_upright_h(o),
+    };
+}
+
 static rot_status setup_slots(rot_screen_stream *stream, bool check_size_unchanged) {
     size_t indices[ROT_WL_MAX_OUTPUTS];
     size_t count = 0U;
@@ -609,9 +624,10 @@ static rot_status setup_slots(rot_screen_stream *stream, bool check_size_unchang
     if (st != ROT_OK) {
         return check_size_unchanged ? ROT_ERR_UNSUPPORTED : st;
     }
+    const rot_pixel_grid grid = output_grid(&stream->cap->outputs[indices[0]], scale);
     uint32_t new_w = 0U;
     uint32_t new_h = 0U;
-    if (!rot_stream_region_pixels(stream->region, scale, &new_w, &new_h)) {
+    if (!rot_stream_region_pixels(stream->region, &grid, &new_w, &new_h)) {
         return check_size_unchanged ? ROT_ERR_UNSUPPORTED : ROT_ERR_OVERFLOW;
     }
     if (check_size_unchanged && (new_w != stream->dst_w || new_h != stream->dst_h)) {
@@ -635,11 +651,12 @@ static rot_status setup_slots(rot_screen_stream *stream, bool check_size_unchang
         int32_t lh = rot_wl_output_logical_h(o);
         uint32_t uw = rot_wl_output_upright_w(o);
         uint32_t uh = rot_wl_output_upright_h(o);
-        if (!rot_stream_compute_slot_geom(stream->region, o->logical_x, o->logical_y, lw, lh, uw, uh, scale,
+        if (!rot_stream_compute_slot_geom(stream->region, o->logical_x, o->logical_y, lw, lh, uw, uh, &grid,
                                           &s->geom)) {
             destroy_all_slots(stream);
             return check_size_unchanged ? ROT_ERR_UNSUPPORTED : ROT_ERR_OVERFLOW;
         }
+        s->grab = stream->backend == BACKEND_EXT ? whole_output(o) : rot_stream_grab(&s->geom, lw, lh, uw, uh);
         if (stream->backend == BACKEND_EXT) {
             st = init_ext_slot(stream, s);
             if (st != ROT_OK) {
@@ -663,6 +680,27 @@ static rot_status setup_slots(rot_screen_stream *stream, bool check_size_unchang
     return ROT_OK;
 }
 
+static rot_status request_wlr_frame(const rot_screen_stream *stream, output_slot *s) {
+    struct zwlr_screencopy_manager_v1 *mgr = stream->cap->wlr_mgr;
+    const rot_wl_output *o = &stream->cap->outputs[s->output_idx];
+    if (!o->active || o->output == NULL || mgr == NULL) {
+        return ROT_ERR_WAYLAND;
+    }
+    const rot_grab *g = &s->grab;
+    if (g->w == rot_wl_output_logical_w(o) && g->h == rot_wl_output_logical_h(o)) {
+        s->wlr_frm = zwlr_screencopy_manager_v1_capture_output(mgr, 0, o->output);
+    } else {
+        s->wlr_frm = zwlr_screencopy_manager_v1_capture_output_region(mgr, 0, o->output, g->x, g->y, g->w, g->h);
+    }
+    if (s->wlr_frm == NULL) {
+        return ROT_ERR_WAYLAND;
+    }
+    zwlr_screencopy_frame_v1_add_listener(s->wlr_frm, &wlr_frm_listener, s);
+    s->frame_transform = o->transform;
+    s->pending = true;
+    return ROT_OK;
+}
+
 static rot_status submit_slot(rot_screen_stream *stream, output_slot *s) {
     reset_frame_state(s);
     if (stream->backend == BACKEND_EXT) {
@@ -681,19 +719,7 @@ static rot_status submit_slot(rot_screen_stream *stream, output_slot *s) {
         return ROT_OK;
     }
 
-    const rot_wl_output *o = &stream->cap->outputs[s->output_idx];
-    if (!o->active || o->output == NULL || stream->cap->wlr_mgr == NULL) {
-        return ROT_ERR_WAYLAND;
-    }
-    s->wlr_frm = zwlr_screencopy_manager_v1_capture_output_region(stream->cap->wlr_mgr, 0, o->output, s->geom.local_x,
-                                                                  s->geom.local_y, s->geom.local_w, s->geom.local_h);
-    if (s->wlr_frm == NULL) {
-        return ROT_ERR_WAYLAND;
-    }
-    zwlr_screencopy_frame_v1_add_listener(s->wlr_frm, &wlr_frm_listener, s);
-    s->frame_transform = o->transform;
-    s->pending = true;
-    return ROT_OK;
+    return request_wlr_frame(stream, s);
 }
 
 static bool wlr_slot_ready_to_copy(const rot_screen_stream *stream, const output_slot *s) {
@@ -712,18 +738,21 @@ static rot_status advance_wlr_slot_list(rot_screen_stream *stream, output_slot *
         if (s->wlr_fmt_rank == 0 || s->wlr_w == 0U || s->wlr_h == 0U) {
             return ROT_ERR_UNSUPPORTED;
         }
-        if (!is_fallback) {
-            bool swap = rot_transform_swaps_axes(s->frame_transform);
-            uint32_t upright_w = swap ? s->wlr_h : s->wlr_w;
-            uint32_t upright_h = swap ? s->wlr_w : s->wlr_h;
-            if (abs_diff_u32(upright_w, s->geom.slice_w) > 1U || abs_diff_u32(upright_h, s->geom.slice_h) > 1U) {
+        bool swap = rot_transform_swaps_axes(s->frame_transform);
+        uint32_t upright_w = swap ? s->wlr_h : s->wlr_w;
+        uint32_t upright_h = swap ? s->wlr_w : s->wlr_h;
+        if (upright_w != s->grab.pw || upright_h != s->grab.ph) {
+            rot_grab whole = whole_output(&stream->cap->outputs[s->output_idx]);
+            if (s->grab.w == whole.w && s->grab.h == whole.h) {
                 return ROT_ERR_UNSUPPORTED;
             }
-            if (s->has_delivered && (upright_w != s->wlr_expected_w || upright_h != s->wlr_expected_h)) {
-                return ROT_ERR_UNSUPPORTED;
+            s->grab = whole;
+            reset_frame_state(s);
+            rot_status st = request_wlr_frame(stream, s);
+            if (st != ROT_OK) {
+                return st;
             }
-            s->wlr_expected_w = upright_w;
-            s->wlr_expected_h = upright_h;
+            continue;
         }
         if (s->buf.buffer == NULL || s->buf.width != s->wlr_w || s->buf.height != s->wlr_h ||
             s->buf.stride != s->wlr_stride || s->buf.wl_format != s->wlr_fmt) {
@@ -743,12 +772,12 @@ static rot_status advance_wlr_slot_list(rot_screen_stream *stream, output_slot *
     return ROT_OK;
 }
 
-static bool slot_damage_touches_region(const rot_screen_stream *stream, const output_slot *s) {
+static bool slot_damage_touches_region(const output_slot *s) {
     if (!s->has_delivered || s->dmg_overflow || s->dmg_count == 0U) {
         return true;
     }
-    int64_t rx0 = (stream->backend == BACKEND_WLR) ? 0 : (int64_t)s->geom.src_x0;
-    int64_t ry0 = (stream->backend == BACKEND_WLR) ? 0 : (int64_t)s->geom.src_y0;
+    int64_t rx0 = (int64_t)s->geom.src_x0 - (int64_t)s->grab.px;
+    int64_t ry0 = (int64_t)s->geom.src_y0 - (int64_t)s->grab.py;
     int64_t rx1 = rx0 + (int64_t)s->geom.slice_w;
     int64_t ry1 = ry0 + (int64_t)s->geom.slice_h;
     for (size_t i = 0; i < s->dmg_count; ++i) {
@@ -774,13 +803,13 @@ static const uint8_t *slot_pixel(const output_slot *s, uint32_t ux, uint32_t uy,
     return b->data + (size_t)raw_y * b->stride + (size_t)bx * bpp;
 }
 
-static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s, bool use_wlr_origin) {
+static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
     const shm_buf *b = &s->buf;
     bool swap = rot_transform_swaps_axes(s->last_transform);
     int64_t upright_w = swap ? b->height : b->width;
     int64_t upright_h = swap ? b->width : b->height;
-    int64_t sx0 = use_wlr_origin ? 0 : (int64_t)s->geom.src_x0;
-    int64_t sy0 = use_wlr_origin ? 0 : (int64_t)s->geom.src_y0;
+    int64_t sx0 = (int64_t)s->geom.src_x0 - (int64_t)s->grab.px;
+    int64_t sy0 = (int64_t)s->geom.src_y0 - (int64_t)s->grab.py;
     int64_t dx0 = s->geom.dst_x0;
     uint32_t bpp = rot_shm_format_bpp(b->wl_format);
     if (bpp == 0U) {
@@ -822,22 +851,18 @@ static bool slot_can_zero_copy(const rot_screen_stream *stream, const output_slo
         s->geom.slice_h != stream->dst_h) {
         return false;
     }
-    if (stream->backend == BACKEND_WLR) {
-        return s->buf.width >= stream->dst_w && s->buf.height >= stream->dst_h;
-    }
-    return s->geom.src_x0 >= 0 && s->geom.src_y0 >= 0 &&
-           (uint64_t)s->geom.src_x0 + (uint64_t)stream->dst_w <= (uint64_t)s->buf.width &&
-           (uint64_t)s->geom.src_y0 + (uint64_t)stream->dst_h <= (uint64_t)s->buf.height;
+    int64_t sx0 = (int64_t)s->geom.src_x0 - (int64_t)s->grab.px;
+    int64_t sy0 = (int64_t)s->geom.src_y0 - (int64_t)s->grab.py;
+    return sx0 >= 0 && sy0 >= 0 && sx0 + (int64_t)stream->dst_w <= (int64_t)s->buf.width &&
+           sy0 + (int64_t)stream->dst_h <= (int64_t)s->buf.height;
 }
 
 static rot_status publish_frame(rot_screen_stream *stream, rot_frame *out) {
     if (stream->slot_count == 1U && slot_can_zero_copy(stream, &stream->slots[0])) {
         free_conv_buf(stream);
         const output_slot *s = &stream->slots[0];
-        const uint8_t *base = s->buf.data;
-        if (stream->backend == BACKEND_EXT) {
-            base += (size_t)s->geom.src_y0 * s->buf.stride + (size_t)s->geom.src_x0 * 4U;
-        }
+        const uint8_t *base = s->buf.data + (size_t)((uint32_t)s->geom.src_y0 - s->grab.py) * s->buf.stride +
+                              (size_t)((uint32_t)s->geom.src_x0 - s->grab.px) * 4U;
         *out = (rot_frame){
             .width = stream->dst_w,
             .height = stream->dst_h,
@@ -852,7 +877,7 @@ static rot_status publish_frame(rot_screen_stream *stream, rot_frame *out) {
         return st;
     }
     if (stream->slot_count == 1U) {
-        blit_slot_to_conv(stream, &stream->slots[0], stream->backend == BACKEND_WLR);
+        blit_slot_to_conv(stream, &stream->slots[0]);
     }
     *out = (rot_frame){
         .width = stream->dst_w,
@@ -943,16 +968,14 @@ static rot_status start_wlr_fallback(rot_screen_stream *stream) {
             .output_idx = src->output_idx,
             .color = src->color,
             .geom = src->geom,
-            .frame_transform = o->transform,
+            .grab = rot_stream_grab(&src->geom, rot_wl_output_logical_w(o), rot_wl_output_logical_h(o),
+                                    rot_wl_output_upright_w(o), rot_wl_output_upright_h(o)),
         };
-        fb->wlr_frm = zwlr_screencopy_manager_v1_capture_output_region(
-            stream->cap->wlr_mgr, 0, o->output, fb->geom.local_x, fb->geom.local_y, fb->geom.local_w, fb->geom.local_h);
-        if (fb->wlr_frm == NULL) {
+        rot_status st = request_wlr_frame(stream, fb);
+        if (st != ROT_OK) {
             cancel_wlr_fallback(stream);
-            return ROT_ERR_WAYLAND;
+            return st;
         }
-        zwlr_screencopy_frame_v1_add_listener(fb->wlr_frm, &wlr_frm_listener, fb);
-        fb->pending = true;
         stream->wlr_fb_count = i + 1U;
     }
     stream->wlr_fb_active = true;
@@ -996,7 +1019,7 @@ static rot_status step_wlr_fallback(rot_screen_stream *stream, rot_frame *out, b
         output_slot *fb = &stream->wlr_fb_slots[i];
         fb->last_transform = fb->frame_transform;
         fb->last_y_invert = fb->frame_y_invert;
-        blit_slot_to_conv(stream, fb, true);
+        blit_slot_to_conv(stream, fb);
     }
     cancel_wlr_fallback(stream);
     *out = (rot_frame){
@@ -1038,7 +1061,7 @@ static rot_status process_ready_slots(rot_screen_stream *stream, bool *out_ready
             output_slot *s = &stream->slots[i];
             s->last_transform = s->frame_transform;
             s->last_y_invert = s->frame_y_invert;
-            blit_slot_to_conv(stream, s, stream->backend == BACKEND_WLR);
+            blit_slot_to_conv(stream, s);
             s->has_delivered = true;
             s->buf_needs_full_damage = false;
             reset_frame_state(s);
@@ -1054,13 +1077,13 @@ static rot_status process_ready_slots(rot_screen_stream *stream, bool *out_ready
         if (!s->frame_ready) {
             continue;
         }
-        bool touched = slot_damage_touches_region(stream, s);
+        bool touched = slot_damage_touches_region(s);
         s->buf_needs_full_damage = false;
         if (touched) {
             s->last_transform = s->frame_transform;
             s->last_y_invert = s->frame_y_invert;
             if (stream->slot_count > 1U) {
-                blit_slot_to_conv(stream, s, stream->backend == BACKEND_WLR);
+                blit_slot_to_conv(stream, s);
             }
             s->has_delivered = true;
             delivered_any = true;
