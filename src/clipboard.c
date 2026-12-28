@@ -45,11 +45,11 @@ static pid_t start_helper(int input, rot_copy_mode mode, const char *path) {
     return pid;
 }
 
-/* False if the helper hangs or the user cancels. The next picture waits for this one, so neither may block. */
+/* False if the helper hangs, the user cancels, or nothing can tell when the helper ends. The next picture waits for this one, so neither may block. */
 static bool helper_returns(pid_t pid) {
     int fd = pidfd_open(pid, 0);
     if (fd < 0) {
-        return true;
+        return false;
     }
     struct pollfd fds[2] = {{.fd = fd, .events = POLLIN}, {.fd = rot_sig_fd(), .events = POLLIN}};
     struct timespec now;
