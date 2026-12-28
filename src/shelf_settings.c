@@ -191,7 +191,7 @@ void rot_settings_open(rot_shelf_settings *st, rot_config *shown) {
 }
 
 static pid_t save(const char *key, const char *value, const char *config_path) {
-    pid_t pid = fork();
+    pid_t pid = vfork(); /* a fork would copy the page tables of all the pictures and fonts */
     if (pid == 0) {
         execl("/proc/self/exe", "rotulus", "config", "set", key, value, config_path ? "--config" : NULL, config_path,
               (char *)NULL);

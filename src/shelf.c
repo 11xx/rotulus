@@ -285,7 +285,7 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     s->result = (rot_shelf_result){.action = action};
     memcpy(s->result.id, item->id, sizeof item->id);
     s->dirty = true;
-    pid_t pid = fork();
+    pid_t pid = vfork(); /* a fork would copy the page tables of all the pictures and fonts */
     if (pid == 0) {
         if (scroll) {
             execl("/proc/self/exe", "rotulus", "scroll", "--geometry", geometry, "--replaces", item->id,
