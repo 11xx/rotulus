@@ -90,6 +90,7 @@ typedef struct rot_match_hit {
     double fy;
     bool exact;
     double score;
+    uint32_t equal; /* blocks behind an exact match */
 } rot_match_hit;
 
 typedef enum rot_match_kind {

@@ -278,7 +278,7 @@ static const uint64_t JOIN_SEEDS[] = {
     UINT64_C(0x0a45b03cafe97c2d), UINT64_C(0x01f8129daa9d311a), UINT64_C(0x2be0b7c60c93abf2),
     UINT64_C(0x44a51374f6ae07db), UINT64_C(0x4977c717f45e8a4b), UINT64_C(0x323f640eef844d04),
     UINT64_C(0x8f6d16d7a06ac9b3), UINT64_C(0x5cde27751c9a676c), UINT64_C(0xfee2c63132f1f796),
-    UINT64_C(0x7dc7f00da6c14551), UINT64_C(0xf0d5736048ebb7e8),
+    UINT64_C(0x7dc7f00da6c14551), UINT64_C(0xf0d5736048ebb7e8), UINT64_C(0x409e17fbb37dcd34),
 };
 
 static int run_join_seeds(const char *spill_dir) {

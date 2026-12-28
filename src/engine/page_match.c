@@ -677,8 +677,14 @@ static bool footprint_is_distinct(const rot_page *page, const uint8_t *foot_mask
     return across.textured - across.equal >= enough && down.textured - down.equal >= enough;
 }
 
+/* A few equal blocks where two views barely meet do not rival a match that rests on many. */
+static bool weighs_enough(const rot_agreement *rival, uint32_t support) {
+    return (uint64_t)rival->equal * 2U >= support;
+}
+
 static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double tie_eq,
-                              double floor_eq, int32_t dx, int32_t dy, periodic_lag_set *out, bool *io_floor_reached) {
+                              double floor_eq, uint32_t support, int32_t dx, int32_t dy, periodic_lag_set *out,
+                              bool *io_floor_reached) {
     if (out->count >= sizeof out->dx / sizeof *out->dx) {
         return;
     }
@@ -693,13 +699,13 @@ static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, con
     double eq = 0.0;
     rot_agreement agr =
         rot_plane_compare_above(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, dx, dy, least);
-    if (agr.overlap >= min_ov && agr.textured >= min_tex) {
+    if (agr.overlap >= min_ov && agr.textured >= min_tex && weighs_enough(&agr, support)) {
         eq = (double)agr.equal / (double)agr.textured;
     }
     /* Strong self-periodicity (>= 0.90) of curr_plane exposes periodic aliases even at canvas edges. */
     rot_agreement sagr =
         rot_plane_compare_above(&page->curr_plane, curr_mask, &page->curr_plane, curr_mask, dx, dy, fmax(least, 0.90));
-    if (sagr.overlap >= min_ov && sagr.textured >= min_tex) {
+    if (sagr.overlap >= min_ov && sagr.textured >= min_tex && weighs_enough(&sagr, support)) {
         double seq = (double)sagr.equal / (double)sagr.textured;
         if (seq >= 0.90 && seq > eq) {
             eq = seq;
@@ -718,9 +724,10 @@ static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, con
 static const double ROT_NO_FLOOR = 2.0; /* above every share */
 
 /* Finds periodic shifts (dx, dy) in the current ref_plane where exact pixel agreement ties base_eq. Any shift that
- * agrees in at least floor_eq of its blocks sets out_floor_reached. */
+ * agrees in at least floor_eq of its blocks sets out_floor_reached. support is how many equal blocks the match has whose
+ * rivals these are, or 0 to count every shift. */
 static rot_status find_exact_rivals(rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double base_eq,
-                                    double floor_eq, periodic_lag_set *out, bool *out_floor_reached) {
+                                    double floor_eq, uint32_t support, periodic_lag_set *out, bool *out_floor_reached) {
     *out = (periodic_lag_set){0};
     *out_floor_reached = false;
     rot_status st = ensure_curr_periods(page, curr_mask);
@@ -730,22 +737,22 @@ static rot_status find_exact_rivals(rot_page *page, const uint8_t *ref_mask, con
     double tie_eq = base_eq - 0.015;
     for (size_t i = 0U; i < page->curr_yn; ++i) {
         int32_t d = (int32_t)page->curr_ylags[i];
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, 0, d, out, out_floor_reached);
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, 0, -d, out, out_floor_reached);
+        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, 0, d, out, out_floor_reached);
+        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, 0, -d, out, out_floor_reached);
     }
     for (size_t i = 0U; i < page->curr_xn; ++i) {
         int32_t d = (int32_t)page->curr_xlags[i];
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, d, 0, out, out_floor_reached);
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, -d, 0, out, out_floor_reached);
+        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, d, 0, out, out_floor_reached);
+        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -d, 0, out, out_floor_reached);
     }
     for (size_t ix = 0U; ix < page->curr_xn && ix < 2U; ++ix) {
         for (size_t iy = 0U; iy < page->curr_yn && iy < 2U; ++iy) {
             int32_t dx = (int32_t)page->curr_xlags[ix];
             int32_t dy = (int32_t)page->curr_ylags[iy];
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, dx, dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, dx, -dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, -dx, dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, -dx, -dy, out, out_floor_reached);
+            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, dx, dy, out, out_floor_reached);
+            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, dx, -dy, out, out_floor_reached);
+            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -dx, dy, out, out_floor_reached);
+            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -dx, -dy, out, out_floor_reached);
         }
     }
     return ROT_OK;
@@ -820,8 +827,9 @@ static bool continuity_settles_periodic(const rot_page *page, uint32_t part_id, 
 }
 
 static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y,
-                                               double eq_ratio, double rival_floor, const uint8_t *base_ref_mask,
-                                               const uint8_t *curr_mask, bool *out_found) {
+                                               double eq_ratio, double rival_floor, uint32_t support,
+                                               const uint8_t *base_ref_mask, const uint8_t *curr_mask,
+                                               bool *out_found) {
     *out_found = false;
     rot_status st = ensure_curr_periods(page, curr_mask);
     if (st != ROT_OK) {
@@ -868,7 +876,7 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         /* If the matched overlap strip itself repeats verbatim elsewhere in curr, edge alignment is ambiguous. */
         rot_agreement fself =
             rot_plane_compare_above(&page->curr_plane, curr_mask, &page->curr_plane, foot_mask, sdx[i], sdy[i], tie_eq);
-        if (fself.overlap >= min_ov && fself.textured >= min_tex &&
+        if (fself.overlap >= min_ov && fself.textured >= min_tex && weighs_enough(&fself, support) &&
             (double)fself.equal / (double)fself.textured >= tie_eq) {
             *out_found = true;
             return ROT_OK;
@@ -885,7 +893,7 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         const uint8_t *probe_mask = get_ref_mask(page);
         rot_agreement agr =
             rot_plane_compare_above(&page->ref_plane, probe_mask, &page->curr_plane, foot_mask, 0, 0, least);
-        if (agr.overlap >= min_ov && agr.textured >= min_tex) {
+        if (agr.overlap >= min_ov && agr.textured >= min_tex && weighs_enough(&agr, support)) {
             double req = (double)agr.equal / (double)agr.textured;
             if (req >= least) {
                 *out_found = true;
@@ -1053,7 +1061,8 @@ static bool is_doubtful_step(const rot_page *page, const exact_eval *winner, con
 }
 
 static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t x, int32_t y, double eq_ratio,
-                                      rot_grid grid, const uint8_t *curr_mask, bool *out_unique, bool *out_ambiguous) {
+                                      uint32_t support, rot_grid grid, const uint8_t *curr_mask, bool *out_unique,
+                                      bool *out_ambiguous) {
     *out_unique = true;
     *out_ambiguous = false;
     rot_status st = rot_page_read_ref(page, page->parts[part_id].canvas, x, y);
@@ -1090,7 +1099,7 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
     periodic_lag_set rivals = {0};
     bool strong_rival = false;
     double floor_eq = (!near_active && eq_ratio < 0.9999) ? 0.45 : ROT_NO_FLOOR;
-    st = find_exact_rivals(page, ref_mask, curr_mask, eq_ratio, floor_eq, &rivals, &strong_rival);
+    st = find_exact_rivals(page, ref_mask, curr_mask, eq_ratio, floor_eq, support, &rivals, &strong_rival);
     if (st != ROT_OK) {
         return st;
     }
@@ -1116,8 +1125,8 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
                   hypot((double)x - (ap->last_fx + ap->vel_x), (double)y - (ap->last_fy + ap->vel_y)) <= 12.0;
     if (!near_active || (ap != NULL && ap->has_vel && !on_vel)) {
         bool canvas_rival = false;
-        st = check_canvas_periodic_rivals(page, page->parts[part_id].canvas, x, y, eq_ratio, 1.0, ref_mask, curr_mask,
-                                          &canvas_rival);
+        st = check_canvas_periodic_rivals(page, page->parts[part_id].canvas, x, y, eq_ratio, 1.0, support, ref_mask,
+                                          curr_mask, &canvas_rival);
         if (st != ROT_OK) {
             return st;
         }
@@ -1297,6 +1306,7 @@ static bool select_part_winner(const rot_page *page, uint32_t part_id, const exa
         .fy = (double)winner->y,
         .exact = true,
         .score = winner->eq_ratio,
+        .equal = winner->agr.equal,
     };
     return true;
 }
@@ -1432,7 +1442,8 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exac
             if (need_rival || grid.x > 0U) {
                 bool unique = true;
                 bool p_amb = false;
-                st = verify_exact_unique(page, (uint32_t)p, hit.x, hit.y, hit.score, grid, curr_mask, &unique, &p_amb);
+                st = verify_exact_unique(page, (uint32_t)p, hit.x, hit.y, hit.score, hit.equal, grid, curr_mask,
+                                         &unique, &p_amb);
                 if (st != ROT_OK) {
                     return st;
                 }
@@ -1969,7 +1980,7 @@ static rot_status recover_exact_from_motion(rot_page *page, rot_canvas *canvas, 
 
     periodic_lag_set rivals = {0};
     bool strong_rival = false;
-    st = find_exact_rivals(page, ref_mask, curr_mask, eq, ROT_NO_FLOOR, &rivals, &strong_rival);
+    st = find_exact_rivals(page, ref_mask, curr_mask, eq, ROT_NO_FLOOR, agr.equal, &rivals, &strong_rival);
     if (st != ROT_OK) {
         return st;
     }
@@ -2004,7 +2015,7 @@ static rot_status verify_approx_not_periodic(rot_page *page, rot_canvas *canvas,
     if (upgraded_exact) {
         bool unique = true;
         bool amb = false;
-        rot_status st = verify_exact_unique(page, part_id, ix, iy, 0.995, (rot_grid){0}, curr_mask, &unique, &amb);
+        rot_status st = verify_exact_unique(page, part_id, ix, iy, 0.995, 0U, (rot_grid){0}, curr_mask, &unique, &amb);
         if (st != ROT_OK) {
             return st;
         }
@@ -2026,7 +2037,8 @@ static rot_status verify_approx_not_periodic(rot_page *page, rot_canvas *canvas,
     double own_eq = own.textured > 0U ? (double)own.equal / (double)own.textured : 0.0;
     double rival_floor = fmax(0.25, 0.60 * own_eq);
     bool canvas_rival = false;
-    st = check_canvas_periodic_rivals(page, canvas, ix, iy, eq_hint, rival_floor, chk_mask, curr_mask, &canvas_rival);
+    st = check_canvas_periodic_rivals(page, canvas, ix, iy, eq_hint, rival_floor, 0U, chk_mask, curr_mask,
+                                      &canvas_rival);
     if (st != ROT_OK) {
         return st;
     }
@@ -2412,7 +2424,8 @@ static rot_status verify_held_exact(rot_page *page, const uint8_t *curr_mask, in
     const uint8_t *ref_mask = get_ref_mask(page);
     periodic_lag_set rivals = {0};
     bool strong_rival = false;
-    st = find_exact_rivals(page, ref_mask, curr_mask, heq, (heq < 0.88) ? 0.35 : ROT_NO_FLOOR, &rivals, &strong_rival);
+    st = find_exact_rivals(page, ref_mask, curr_mask, heq, (heq < 0.88) ? 0.35 : ROT_NO_FLOOR, 0U, &rivals,
+                           &strong_rival);
     if (st != ROT_OK) {
         return st;
     }

@@ -897,6 +897,9 @@ static void test_repeating_content(void) {
     } cases[] = {
         /* a calendar that jumps by several cells */
         {UINT64_C(0x7613d872b612aa76), 2U, 3U},
+        /* a terminal and a chat of which a thin strip also fits elsewhere */
+        {UINT64_C(0x0c5706153e27c23e), 1U, 0U},
+        {UINT64_C(0x03814401371e3370), 1U, 0U},
     };
     sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
