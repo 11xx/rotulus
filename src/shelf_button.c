@@ -55,9 +55,7 @@ bool rot_shelf_button_show(rot_shelf_button *button, rot_shelf_layer *layer, con
     if (v->target.surface && (v->skin != layer->skin || strcmp(v->output.name, output->name) || v->left != x ||
                               v->top != y || ush_layer_surface_is_closed(v->target.surface))) {
         if (v->drawn && !ush_layer_surface_is_closed(v->target.surface)) {
-            v->drawn = false;
-            v->target.captured = !strcmp(v->output.name, output->name);
-            rot_layer_clear_presented(layer->host, layer->presentation, &v->target, 1);
+            rot_shelf_clear(layer, &v, 1, bus); /* waits only for a capture that asks for a clean screen */
         }
         rot_shelf_view_close(v);
     }
