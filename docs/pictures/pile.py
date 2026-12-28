@@ -21,10 +21,10 @@ def check_picture():
 
     # Each thumbnail needs both paper and ink, including the top picture of the pile.
     for name, box in [
-        ("title", (720, 170, 136, 80)),
-        ("upright roll", (744, 280, 88, 88)),
-        ("horizontal roll", (716, 395, 145, 82)),
-        ("pile", (734, 530, 112, 85)),
+        ("title", (725, 178, 144, 90)),
+        ("upright roll", (777, 295, 92, 90)),
+        ("horizontal roll", (725, 413, 144, 90)),
+        ("pile", (725, 540, 112, 90)),
     ]:
         paper = sum(r > 215 and g > 195 and b > 150 for r, g, b in area(*box))
         ink = sum(b < r < 160 and g < 150 for r, g, b in area(*box))
@@ -32,36 +32,36 @@ def check_picture():
             raise SystemExit(f"Missing picture in pile capture: {name}")
 
     for label, box in [
-        ("Scroll", (375, 310, 50, 28)),
-        ("Copy picture", (437, 310, 110, 28)),
-        ("Save", (552, 310, 53, 28)),
-        ("Remove", (612, 310, 70, 28)),
-        ("Scroll beside the snip", (317, 546, 55, 25)),
-        ("Drag the pile", (495, 575, 200, 22)),
+        ("Scroll", (674, 353, 54, 26)),
+        ("Copy picture", (638, 355, 22, 22)),
+        ("Save", (607, 355, 22, 22)),
+        ("Remove", (576, 355, 22, 22)),
+        ("Close", (656, 540, 22, 22)),
+        ("Settings", (656, 570, 22, 22)),
+        ("Drag to take all 3", (553, 610, 115, 22)),
+        ("3", (845, 604, 24, 26)),
     ]:
-        if sum(r > 185 and g > 185 and b > 220 for r, g, b in area(*box)) < 80:
+        if sum(r > 215 and g > 215 and b > 200 for r, g, b in area(*box)) < 80:
             raise SystemExit(f"Missing label in pile capture: {label}")
 
-    def blue_pixels(box):
-        return sum(r < 40 and 100 < g < 170 and b > 220 for r, g, b in area(*box))
+    # The stripes of the other pictures stay closed. Nothing behind them is as warm.
+    def warm(box):
+        return sum(r > 100 and 10 * r > 13 * g and g > 2 * b for r, g, b in area(*box))
 
-    for name, box in [("badge", (852, 508, 32, 32)), ("selection", (734, 280, 10, 85))]:
-        if blue_pixels(box) < 400:
-            raise SystemExit(f"Missing blue {name} in pile capture")
-
-    for name, y in [("title", 210), ("horizontal roll", 438)]:
-        count = blue_pixels((700, y - 56, 176, 112))
-        if count:
-            raise SystemExit(f"Unselected {name} card has {count} selection-blue pixels")
+    if warm((572, 293, 200, 96)) < 60000:
+        raise SystemExit("The stripe of the upright roll is not open in pile capture")
+    for name, y in [("title", 175), ("horizontal roll", 411)]:
+        if warm((572, y, 130, 96)) > 4000:
+            raise SystemExit(f"The stripe of the {name} is open in pile capture")
 
 
 if len(recent()) != 3:
     raise SystemExit("Expected exactly three recent snips")
 pointer = Drag(2560, 720)
 time.sleep(0.3)
-pointer.position(2460, 640)
+pointer.position(2500, 650)
 time.sleep(0.3)
-pointer.position(2481, 412)
-time.sleep(0.3)
+pointer.position(2508, 440)
+time.sleep(0.5)
 subprocess.run(["grim", "-g", "1660,60 900x660", "pile.png"], check=True)
 check_picture()

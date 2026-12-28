@@ -59,7 +59,9 @@ rotulus scroll               # go straight to scrolling, run again to finish
 
 Your picture joins a pile in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
 
-<p align="center"><img src="docs/images/pile.webp" width="900" alt="Three pictures above the pile, with Scroll, Copy picture, Save and Remove beside the selected card and another Scroll button below the horizontal scroll in the article"></p>
+<p align="center"><img src="docs/images/pile.webp" width="900" alt="Three pictures above the pile, each with a stripe in one of its own colours. The stripe of the middle one is open and holds Scroll, Copy picture, Save and Remove. Another Scroll button stands below the article."></p>
+
+The stripes take their colours from your pictures. Click the sliders beside the pile to pick another look, colour, size or corner.
 
 Click **Scroll** on the card or beside the box, where the button appears for five seconds if there’s room. Scrolling starts with a fresh view of the same region. If the view still matches, the finished picture replaces the first one.
 
