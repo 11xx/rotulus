@@ -831,17 +831,24 @@ bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint3
     return true;
 }
 
-/* Rounding on two grids can put the end one pixel past what the slice covers on its own output, up to logical END. The
- * slice then starts with the pixel that it covers in part. Returns the end. */
-static int64_t fit_slice(int64_t *start, int64_t length, int64_t end, double scale, uint32_t size) {
+/* Places LENGTH pixels on the output of a slice that covers FROM up to END in logical units there. Its scale and the
+ * common grid, which gave the length, round apart, and then the slice starts or ends with a pixel covered in part. */
+static bool fit_slice(int64_t from, int64_t end, int64_t length, double scale, uint32_t size, int64_t *start) {
+    if (!round_scaled_i64(from, scale, start)) {
+        return false;
+    }
+    int64_t first = (int64_t)floor((double)from * scale + PIXEL_MARGIN);
     int64_t limit = (int64_t)ceil((double)end * scale - PIXEL_MARGIN);
     if (size > 0U && limit > (int64_t)size) {
         limit = (int64_t)size;
     }
-    if (*start > 0 && *start + length == limit + 1) {
-        *start -= 1;
+    if (*start + length > limit) {
+        *start = limit - length;
     }
-    return *start + length;
+    if (*start < first) {
+        *start = first;
+    }
+    return true;
 }
 
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
@@ -876,15 +883,20 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
     int64_t ipy0 = 0;
     int64_t ipy1 = 0;
     if (!round_scaled_i64(rx0, grid->scale_x, &reg_px0) || !round_scaled_i64(ry0, grid->scale_y, &reg_py0) ||
-        !round_scaled_i64(ix0 - ox0, grid->scale_x, &sx0) || !round_scaled_i64(iy0 - oy0, grid->scale_y, &sy0) ||
         !round_scaled_i64(ix0, grid->scale_x, &ipx0) || !round_scaled_i64(ix1, grid->scale_x, &ipx1) ||
         !round_scaled_i64(iy0, grid->scale_y, &ipy0) || !round_scaled_i64(iy1, grid->scale_y, &ipy1)) {
         return false;
     }
 
     /* The slices meet on the common grid, but where one starts in its output is counted on that output alone. */
-    int64_t sx1 = fit_slice(&sx0, ipx1 - ipx0, ix1 - ox0, grid->scale_x, out_upright_w);
-    int64_t sy1 = fit_slice(&sy0, ipy1 - ipy0, iy1 - oy0, grid->scale_y, out_upright_h);
+    const double own_x = out_upright_w > 0U ? (double)out_upright_w / (double)out_logical_w : grid->scale_x;
+    const double own_y = out_upright_h > 0U ? (double)out_upright_h / (double)out_logical_h : grid->scale_y;
+    if (!fit_slice(ix0 - ox0, ix1 - ox0, ipx1 - ipx0, own_x, out_upright_w, &sx0) ||
+        !fit_slice(iy0 - oy0, iy1 - oy0, ipy1 - ipy0, own_y, out_upright_h, &sy0)) {
+        return false;
+    }
+    int64_t sx1 = sx0 + ipx1 - ipx0;
+    int64_t sy1 = sy0 + ipy1 - ipy0;
     int64_t dx0 = ipx0 - reg_px0;
     int64_t dy0 = ipy0 - reg_py0;
 

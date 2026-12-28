@@ -153,6 +153,18 @@ static void test_geometry_of_a_shifted_neighbour(void) {
     }
 }
 
+/* Two outputs of nominally the same scale, whose logical sizes round apart. */
+static void test_geometry_of_a_neighbour_with_another_ratio(void) {
+    const rot_pixel_grid grid = {.scale_x = 1920.0 / 1097.0, .scale_y = 1080.0 / 617.0};
+    const double own = 720.0 / 411.0;
+    for (int32_t y = 1; y < 360; ++y) {
+        rot_slot_geom g = {0};
+        assert(rot_stream_compute_slot_geom((rot_rect){.x = 1070, .y = y + 1, .width = 50U, .height = 43U}, 1097, 1,
+                                            731, 411, 1280U, 720U, &grid, &g));
+        assert(g.src_y0 >= (int32_t)floor(y * own) && g.src_y0 + (int32_t)g.slice_h <= (int32_t)ceil((y + 43) * own));
+    }
+}
+
 static void test_transforms_and_damage_overflow(void) {
     uint32_t bw = 16U;
     uint32_t bh = 10U;
@@ -512,6 +524,7 @@ int main(void) {
     test_endpoint_geometry_negative_and_invalid();
     test_geometry_ignores_the_position();
     test_geometry_of_a_shifted_neighbour();
+    test_geometry_of_a_neighbour_with_another_ratio();
     test_transforms_and_damage_overflow();
     test_sdr_8_and_10bit_formats();
     test_16bit_int_and_fp16();
