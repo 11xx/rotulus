@@ -204,6 +204,39 @@ static void check_failure(const char *dir, const char *path, failure kind, rot_s
     free(f.picture.rgba);
 }
 
+/* An encoder counts the bytes it was given after a table of 2^15 words, and clears the table before the count could
+ * wrap. Pieces do not depend on earlier ones, so each must come out as a fresh encoder writes it. */
+static void test_counter_near_its_end(void) {
+    enum { LEN = 60000, COUNTER = 1 << 15 };
+    uint8_t *data = malloc(LEN);
+    uint8_t *fresh = malloc(rot_deflate_bound(LEN));
+    uint8_t *again = malloc(rot_deflate_bound(LEN));
+    void *memory = malloc(rot_deflate_size());
+    assert(data != NULL && fresh != NULL && again != NULL && memory != NULL);
+    for (uint32_t i = 0; i < LEN; ++i) {
+        data[i] = (uint8_t)mix(i % 5000U / 3U);
+    }
+    rot_deflate *d = rot_deflate_init(memory);
+    size_t size = rot_deflate_encode(d, data, LEN, 3U, 300U, false, fresh);
+    assert(size < LEN);
+    uint8_t *counter = (uint8_t *)memory + COUNTER * sizeof(uint32_t);
+    uint32_t count = 0U;
+    memcpy(&count, counter, sizeof count);
+    assert(count == LEN);
+    count = UINT32_MAX - 2U * ROT_DEFLATE_MAX_INPUT - LEN;
+    memcpy(counter, &count, sizeof count);
+    for (int piece = 0; piece < 4; ++piece) {
+        assert(rot_deflate_encode(d, data, LEN, 3U, 300U, false, again) == size);
+        assert(memcmp(again, fresh, size) == 0);
+    }
+    memcpy(&count, counter, sizeof count);
+    assert(count <= 3U * LEN);
+    free(memory);
+    free(again);
+    free(fresh);
+    free(data);
+}
+
 static void test_failures(const char *dir, const char *path) {
     assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
     for (int turn = 0; turn < 5; ++turn) {
@@ -306,6 +339,7 @@ int main(void) {
     char path[1100];
     assert(snprintf(path, sizeof path, "%s/picture.png", dir) < (int)sizeof path);
     test_checksum();
+    test_counter_near_its_end();
     test_shapes(path);
     test_sizes(path);
     test_chunks(path, false);
