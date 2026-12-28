@@ -13,6 +13,17 @@ typedef struct rot_plane {
     uint8_t *luma;
 } rot_plane;
 
+/* Brightness of one little-endian RGBX pixel, or BGRX when bgr is set. */
+static inline uint32_t rot_pixel_luma(uint32_t pixel, bool bgr) {
+    uint32_t outer = (pixel & 0x00FF00FFU) * (bgr ? (29U << 16) + 77U : (77U << 16) + 29U);
+    return ((outer >> 16) + ((pixel >> 8) & 0xFFU) * 150U) >> 8;
+}
+
+/* Swaps the first and third colour byte of a pixel and clears the fourth byte. */
+static inline uint32_t rot_pixel_swap(uint32_t pixel) {
+    return ((pixel >> 16) & 0xFFU) | (pixel & 0xFF00U) | ((pixel & 0xFFU) << 16);
+}
+
 rot_status rot_plane_alloc(uint32_t width, uint32_t height, rot_plane *out);
 void rot_plane_free(rot_plane *plane);
 /* dst must already have the size of the frame. */

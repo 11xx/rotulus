@@ -83,61 +83,88 @@ void rot_plane_free(rot_plane *plane) {
     *plane = (rot_plane){0};
 }
 
-static inline void luma_rows_core(const uint8_t *restrict src, size_t stride, uint8_t *restrict dst, uint32_t width,
-                                  uint32_t height, uint32_t r_idx, uint32_t b_idx, bool do_hash,
-                                  uint64_t *restrict out_a, uint64_t *restrict out_b) {
-    uint64_t ha = UINT64_C(0xcbf29ce484222325);
-    uint64_t hb = UINT64_C(0x9e3779b97f4a7c15);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *restrict row = src + (size_t)y * stride;
-        uint8_t *restrict out = dst + (size_t)y * width;
-        uint64_t rsum = 0U;
-        uint64_t rxor = 0U;
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint8_t *p = row + (size_t)x * 4U;
-            uint32_t r = p[r_idx];
-            uint32_t g = p[1];
-            uint32_t b = p[b_idx];
-            out[x] = (uint8_t)((77U * r + 150U * g + 29U * b) >> 8);
-            if (do_hash) {
-                uint32_t rgb = r | (g << 8) | (b << 16);
-                rsum += (uint64_t)rgb * ((uint64_t)(x & 255U) + 1U);
-                rxor ^= (uint64_t)rgb << ((x & 7U) * 5U);
-            }
-        }
-        if (do_hash) {
-            ha = (ha ^ rsum) * UINT64_C(0x100000001b3);
-            hb = (hb ^ rxor ^ ((uint64_t)y << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
-        }
-    }
-    if (do_hash) {
-        *out_a = ha;
-        *out_b = hb;
+typedef struct row_hash {
+    uint64_t sum; /* of every pixel times (x & 255) + 1 */
+    uint64_t mix; /* exclusive or of every pixel shifted left by (x & 7) * 5 */
+} row_hash;
+
+static void luma_hash_pixels(const uint8_t *restrict row, uint8_t *restrict out, uint32_t x0, uint32_t width, bool bgr,
+                             row_hash *restrict h) {
+    for (uint32_t x = x0; x < width; ++x) {
+        uint32_t px;
+        memcpy(&px, row + (size_t)x * 4U, sizeof px);
+        uint32_t rgb = bgr ? rot_pixel_swap(px) : px & 0x00FFFFFFU;
+        out[x] = (uint8_t)rot_pixel_luma(px, bgr);
+        h->sum += (uint64_t)rgb * ((x & 255U) + 1U);
+        h->mix ^= (uint64_t)rgb << ((x & 7U) * 5U);
     }
 }
 
-ROT_AVX2_CLONES
-static void luma_rows_rgb(const uint8_t *restrict src, size_t stride, uint8_t *restrict dst, uint32_t width,
-                          uint32_t height) {
-    luma_rows_core(src, stride, dst, width, height, 0U, 2U, false, NULL, NULL);
+static row_hash luma_hash_row(const uint8_t *restrict row, uint8_t *restrict out, uint32_t width, bool bgr) {
+    row_hash h = {0};
+    luma_hash_pixels(row, out, 0U, width, bgr, &h);
+    return h;
+}
+
+#if ROT_HAVE_X86_AVX2
+/* Eight pixels a step, so lane k sees every pixel whose x & 7 is k and the shifts wait until the row ends. */
+__attribute__((target("avx2"))) static row_hash luma_hash_row_avx2(const uint8_t *restrict row, uint8_t *restrict out,
+                                                                   uint32_t width, bool bgr) {
+    const __m256i outer_weight = _mm256_set1_epi32(bgr ? (77 * 65536) + 29 : (29 * 65536) + 77);
+    const __m256i order =
+        _mm256_broadcastsi128_si256(bgr ? _mm_setr_epi8(2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1)
+                                        : _mm_setr_epi8(0, 1, 2, -1, 4, 5, 6, -1, 8, 9, 10, -1, 12, 13, 14, -1));
+    const __m256i second_bytes = _mm256_set1_epi32(0x0D090501);
+    const __m256i lane = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+    __m256i sums = _mm256_setzero_si256();
+    __m256i mixes = _mm256_setzero_si256();
+    uint32_t x = 0U;
+    for (; x + 8U <= width; x += 8U) {
+        __m256i px = _mm256_loadu_si256((const __m256i *)(const void *)(row + (size_t)x * 4U));
+        __m256i outer = _mm256_madd_epi16(_mm256_and_si256(px, _mm256_set1_epi32(0x00FF00FF)), outer_weight);
+        __m256i green = _mm256_and_si256(_mm256_srli_epi32(px, 8), _mm256_set1_epi32(0xFF));
+        __m256i luma = _mm256_add_epi32(outer, _mm256_mullo_epi16(green, _mm256_set1_epi32(150)));
+        luma = _mm256_shuffle_epi8(luma, second_bytes);
+        _mm_storel_epi64((__m128i *)(void *)(out + x),
+                         _mm_unpacklo_epi32(_mm256_castsi256_si128(luma), _mm256_extracti128_si256(luma, 1)));
+        __m256i rgb = _mm256_shuffle_epi8(px, order);
+        __m256i weight = _mm256_add_epi32(lane, _mm256_set1_epi32((int)(x & 255U)));
+        sums = _mm256_add_epi64(sums, _mm256_mul_epu32(rgb, weight));
+        sums = _mm256_add_epi64(sums, _mm256_mul_epu32(_mm256_srli_epi64(rgb, 32), _mm256_srli_epi64(weight, 32)));
+        mixes = _mm256_xor_si256(mixes, rgb);
+    }
+    uint64_t sum[4];
+    uint32_t mix[8];
+    memcpy(sum, &sums, sizeof sum);
+    memcpy(mix, &mixes, sizeof mix);
+    row_hash h = {.sum = sum[0] + sum[1] + sum[2] + sum[3]};
+    for (uint32_t k = 0U; k < 8U; ++k) {
+        h.mix ^= (uint64_t)mix[k] << (k * 5U);
+    }
+    luma_hash_pixels(row, out, x, width, bgr, &h);
+    return h;
+}
+#endif
+
+ROT_ALWAYS_INLINE void luma_rows(const rot_frame *frame, uint8_t *restrict dst, bool bgr) {
+    for (uint32_t y = 0; y < frame->height; ++y) {
+        const uint8_t *row = frame->pixels + (size_t)y * frame->stride;
+        uint8_t *restrict out = dst + (size_t)y * frame->width;
+        for (uint32_t x = 0; x < frame->width; ++x) {
+            uint32_t px;
+            memcpy(&px, row + (size_t)x * 4U, sizeof px);
+            out[x] = (uint8_t)rot_pixel_luma(px, bgr);
+        }
+    }
 }
 
 ROT_AVX2_CLONES
-static void luma_rows_bgr(const uint8_t *restrict src, size_t stride, uint8_t *restrict dst, uint32_t width,
-                          uint32_t height) {
-    luma_rows_core(src, stride, dst, width, height, 2U, 0U, false, NULL, NULL);
-}
-
-ROT_AVX2_CLONES
-static void luma_hash_rows_rgb(const uint8_t *restrict src, size_t stride, uint8_t *restrict dst, uint32_t width,
-                               uint32_t height, uint64_t *restrict out_a, uint64_t *restrict out_b) {
-    luma_rows_core(src, stride, dst, width, height, 0U, 2U, true, out_a, out_b);
-}
-
-ROT_AVX2_CLONES
-static void luma_hash_rows_bgr(const uint8_t *restrict src, size_t stride, uint8_t *restrict dst, uint32_t width,
-                               uint32_t height, uint64_t *restrict out_a, uint64_t *restrict out_b) {
-    luma_rows_core(src, stride, dst, width, height, 2U, 0U, true, out_a, out_b);
+static void luma_frame(const rot_frame *frame, uint8_t *restrict dst) {
+    if (frame->bgr) {
+        luma_rows(frame, dst, true);
+    } else {
+        luma_rows(frame, dst, false);
+    }
 }
 
 void rot_plane_from_frame(const rot_frame *frame, rot_plane *dst) {
@@ -149,11 +176,7 @@ void rot_plane_from_frame(const rot_frame *frame, rot_plane *dst) {
     assert(frame->height == dst->height);
     assert((uint64_t)frame->stride >= (uint64_t)frame->width * 4U);
 
-    if (frame->bgr) {
-        luma_rows_bgr(frame->pixels, frame->stride, dst->luma, frame->width, frame->height);
-    } else {
-        luma_rows_rgb(frame->pixels, frame->stride, dst->luma, frame->width, frame->height);
-    }
+    luma_frame(frame, dst->luma);
 }
 
 rot_status rot_plane_from_frame_hashed(const rot_frame *frame, rot_plane *dst, uint64_t *out_hash_a,
@@ -164,12 +187,19 @@ rot_status rot_plane_from_frame_hashed(const rot_frame *frame, rot_plane *dst, u
         return ROT_ERR_INVALID_ARG;
     }
 
-    uint64_t ha = 0U;
-    uint64_t hb = 0U;
-    if (frame->bgr) {
-        luma_hash_rows_bgr(frame->pixels, frame->stride, dst->luma, frame->width, frame->height, &ha, &hb);
-    } else {
-        luma_hash_rows_rgb(frame->pixels, frame->stride, dst->luma, frame->width, frame->height, &ha, &hb);
+    row_hash (*hash_row)(const uint8_t *restrict, uint8_t *restrict, uint32_t, bool) = luma_hash_row;
+#if ROT_HAVE_X86_AVX2
+    if (__builtin_cpu_supports("avx2") != 0) {
+        hash_row = luma_hash_row_avx2;
+    }
+#endif
+    uint64_t ha = UINT64_C(0xcbf29ce484222325);
+    uint64_t hb = UINT64_C(0x9e3779b97f4a7c15);
+    for (uint32_t y = 0; y < frame->height; ++y) {
+        row_hash h = hash_row(frame->pixels + (size_t)y * frame->stride, dst->luma + (size_t)y * frame->width,
+                              frame->width, frame->bgr);
+        ha = (ha ^ h.sum) * UINT64_C(0x100000001b3);
+        hb = (hb ^ h.mix ^ ((uint64_t)y << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
     }
     *out_hash_a = ha;
     *out_hash_b = hb;

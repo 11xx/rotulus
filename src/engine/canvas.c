@@ -4,6 +4,7 @@
 #endif
 
 #include "engine/canvas.h"
+#include "engine/plane.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -35,6 +36,8 @@ enum {
 };
 
 #define TILE_NONE UINT32_MAX
+/* Inside a ROT_AVX2_CLONES function only inlined code is compiled for AVX2. */
+#define ROT_CANVAS_INLINE static inline __attribute__((always_inline))
 
 #ifndef ROT_HAVE_X86_AVX2
 #if defined(__x86_64__) && defined(__GLIBC__) && defined(__has_attribute)
@@ -1014,110 +1017,63 @@ static void apply_fixed_row(uint8_t *dst_q, const uint8_t *fixed_row, size_t vx0
     }
 }
 
-ROT_AVX2_CLONES static void paint_row_blank_rgbx(uint8_t *restrict dst, const uint8_t *restrict src,
-                                                 const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q,
-                                                 uint8_t *out_max_q) {
-    uint8_t min_q = 255;
-    uint8_t max_q = 0;
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t sq = src_q[i];
-        uint8_t mask = sq != 0 ? 0xFFU : 0U;
-        dst[i * 4 + 0] = (uint8_t)(src[i * 4 + 0] & mask);
-        dst[i * 4 + 1] = (uint8_t)(src[i * 4 + 1] & mask);
-        dst[i * 4 + 2] = (uint8_t)(src[i * 4 + 2] & mask);
-        dst[i * 4 + 3] = sq;
-        if (sq < min_q) {
-            min_q = sq;
-        }
-        if (sq > max_q) {
-            max_q = sq;
-        }
-    }
-    *out_min_q = min_q;
-    *out_max_q = max_q;
+/* A page pixel is R, G, B and its quality, so a little-endian word holds the quality in its top byte. */
+ROT_CANVAS_INLINE uint32_t page_pixel(const uint8_t *src, size_t i, bool bgr, uint32_t q) {
+    uint32_t px;
+    memcpy(&px, src + i * 4U, sizeof px);
+    return (bgr ? rot_pixel_swap(px) : px & 0x00FFFFFFU) | (q << 24);
 }
 
-ROT_AVX2_CLONES static void paint_row_blank_bgrx(uint8_t *restrict dst, const uint8_t *restrict src,
-                                                 const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q,
-                                                 uint8_t *out_max_q) {
-    uint8_t min_q = 255;
-    uint8_t max_q = 0;
+ROT_CANVAS_INLINE void paint_blank_pixels(uint8_t *restrict dst, const uint8_t *restrict src,
+                                          const uint8_t *restrict src_q, size_t len, bool bgr, uint8_t *out_min_q,
+                                          uint8_t *out_max_q) {
+    uint32_t min_q = 255U;
+    uint32_t max_q = 0U;
     for (size_t i = 0; i < len; ++i) {
-        uint8_t sq = src_q[i];
-        uint8_t mask = sq != 0 ? 0xFFU : 0U;
-        dst[i * 4 + 0] = (uint8_t)(src[i * 4 + 2] & mask);
-        dst[i * 4 + 1] = (uint8_t)(src[i * 4 + 1] & mask);
-        dst[i * 4 + 2] = (uint8_t)(src[i * 4 + 0] & mask);
-        dst[i * 4 + 3] = sq;
-        if (sq < min_q) {
-            min_q = sq;
-        }
-        if (sq > max_q) {
-            max_q = sq;
-        }
+        uint32_t q = src_q[i];
+        uint32_t px = q != 0U ? page_pixel(src, i, bgr, q) : 0U;
+        memcpy(dst + i * 4U, &px, sizeof px);
+        min_q = q < min_q ? q : min_q;
+        max_q = q > max_q ? q : max_q;
     }
-    *out_min_q = min_q;
-    *out_max_q = max_q;
+    *out_min_q = (uint8_t)min_q;
+    *out_max_q = (uint8_t)max_q;
 }
 
-ROT_AVX2_CLONES static bool paint_row_rgbx(uint8_t *restrict dst, const uint8_t *restrict src,
-                                           const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q) {
-    uint8_t any = 0;
+ROT_CANVAS_INLINE bool paint_better_pixels(uint8_t *restrict dst, const uint8_t *restrict src,
+                                           const uint8_t *restrict src_q, size_t len, bool bgr, uint8_t *out_min_q) {
+    uint32_t any = 0U;
+    uint32_t min_q = 255U;
     for (size_t i = 0; i < len; ++i) {
-        any |= (uint8_t)(src_q[i] > dst[i * 4 + 3]);
+        uint32_t old;
+        memcpy(&old, dst + i * 4U, sizeof old);
+        uint32_t q = src_q[i];
+        uint32_t new = page_pixel(src, i, bgr, q);
+        uint32_t take = q > old >> 24 ? UINT32_MAX : 0U;
+        uint32_t px = (new & take) | (old & ~take);
+        memcpy(dst + i * 4U, &px, sizeof px);
+        any |= take;
+        min_q = px >> 24 < min_q ? px >> 24 : min_q;
     }
-    if (any == 0) {
-        return false;
-    }
-    uint8_t min_q = 255;
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t sq = src_q[i];
-        uint8_t dq = dst[i * 4 + 3];
-        uint8_t take = sq > dq ? 1U : 0U;
-        uint8_t r = take ? src[i * 4 + 0] : dst[i * 4 + 0];
-        uint8_t g = take ? src[i * 4 + 1] : dst[i * 4 + 1];
-        uint8_t b = take ? src[i * 4 + 2] : dst[i * 4 + 2];
-        uint8_t q = take ? sq : dq;
-        dst[i * 4 + 0] = r;
-        dst[i * 4 + 1] = g;
-        dst[i * 4 + 2] = b;
-        dst[i * 4 + 3] = q;
-        if (q < min_q) {
-            min_q = q;
-        }
-    }
-    *out_min_q = min_q;
-    return true;
+    *out_min_q = (uint8_t)min_q;
+    return any != 0U;
 }
 
-ROT_AVX2_CLONES static bool paint_row_bgrx(uint8_t *restrict dst, const uint8_t *restrict src,
-                                           const uint8_t *restrict src_q, size_t len, uint8_t *out_min_q) {
-    uint8_t any = 0;
-    for (size_t i = 0; i < len; ++i) {
-        any |= (uint8_t)(src_q[i] > dst[i * 4 + 3]);
+ROT_AVX2_CLONES static void paint_row_blank(uint8_t *restrict dst, const uint8_t *restrict src,
+                                            const uint8_t *restrict src_q, size_t len, bool bgr, uint8_t *out_min_q,
+                                            uint8_t *out_max_q) {
+    if (bgr) {
+        paint_blank_pixels(dst, src, src_q, len, true, out_min_q, out_max_q);
+    } else {
+        paint_blank_pixels(dst, src, src_q, len, false, out_min_q, out_max_q);
     }
-    if (any == 0) {
-        return false;
-    }
-    uint8_t min_q = 255;
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t sq = src_q[i];
-        uint8_t dq = dst[i * 4 + 3];
-        uint8_t take = sq > dq ? 1U : 0U;
-        uint8_t r = take ? src[i * 4 + 2] : dst[i * 4 + 0];
-        uint8_t g = take ? src[i * 4 + 1] : dst[i * 4 + 1];
-        uint8_t b = take ? src[i * 4 + 0] : dst[i * 4 + 2];
-        uint8_t q = take ? sq : dq;
-        dst[i * 4 + 0] = r;
-        dst[i * 4 + 1] = g;
-        dst[i * 4 + 2] = b;
-        dst[i * 4 + 3] = q;
-        if (q < min_q) {
-            min_q = q;
-        }
-    }
-    *out_min_q = min_q;
-    return true;
+}
+
+/* Takes each pixel of src that has a higher quality than the page. Returns whether there was one. */
+ROT_AVX2_CLONES static bool paint_row_better(uint8_t *restrict dst, const uint8_t *restrict src,
+                                             const uint8_t *restrict src_q, size_t len, bool bgr, uint8_t *out_min_q) {
+    return bgr ? paint_better_pixels(dst, src, src_q, len, true, out_min_q)
+               : paint_better_pixels(dst, src, src_q, len, false, out_min_q);
 }
 
 ROT_AVX2_CLONES static void read_row_rgba(uint8_t *restrict out, const uint8_t *restrict src, size_t len,
@@ -1142,23 +1098,19 @@ ROT_AVX2_CLONES static void read_row_rgba(uint8_t *restrict out, const uint8_t *
 
 ROT_AVX2_CLONES static void read_row_luma_only(uint8_t *restrict luma, const uint8_t *restrict src, size_t len) {
     for (size_t i = 0; i < len; ++i) {
-        uint16_t r = src[i * 4 + 0];
-        uint16_t g = src[i * 4 + 1];
-        uint16_t b = src[i * 4 + 2];
-        uint16_t sum = (uint16_t)(77U * r + 150U * g + 29U * b);
-        luma[i] = (uint8_t)(sum >> 8);
+        uint32_t px;
+        memcpy(&px, src + i * 4U, sizeof px);
+        luma[i] = (uint8_t)rot_pixel_luma(px, false);
     }
 }
 
 ROT_AVX2_CLONES static void read_row_luma_qual(uint8_t *restrict luma, uint8_t *restrict qual,
                                                const uint8_t *restrict src, size_t len) {
     for (size_t i = 0; i < len; ++i) {
-        uint16_t r = src[i * 4 + 0];
-        uint16_t g = src[i * 4 + 1];
-        uint16_t b = src[i * 4 + 2];
-        uint16_t sum = (uint16_t)(77U * r + 150U * g + 29U * b);
-        luma[i] = (uint8_t)(sum >> 8);
-        qual[i] = src[i * 4 + 3];
+        uint32_t px;
+        memcpy(&px, src + i * 4U, sizeof px);
+        luma[i] = (uint8_t)rot_pixel_luma(px, false);
+        qual[i] = (uint8_t)(px >> 24);
     }
 }
 
@@ -1266,11 +1218,7 @@ static bool paint_tile_blank(canvas_tile *t, const rot_frame *view, const rot_vi
         const uint8_t *src_row = view->pixels + vy * view->stride + sp->vx0 * 4U;
         uint8_t span_min = 255;
         uint8_t span_max = 0;
-        if (view->bgr) {
-            paint_row_blank_bgrx(dst_row, src_row, row_q, sp->cols, &span_min, &span_max);
-        } else {
-            paint_row_blank_rgbx(dst_row, src_row, row_q, sp->cols, &span_min, &span_max);
-        }
+        paint_row_blank(dst_row, src_row, row_q, sp->cols, view->bgr, &span_min, &span_max);
         if (span_max == 0) {
             continue;
         }
@@ -1319,9 +1267,7 @@ static bool paint_tile_existing(canvas_tile *t, const rot_frame *view, const rot
         uint8_t *dst_row = t->pixels + (ly * ROT_CANVAS_TILE + sp->lx0) * 4U;
         const uint8_t *src_row = view->pixels + vy * view->stride + sp->vx0 * 4U;
         uint8_t span_min = 255;
-        bool changed = view->bgr ? paint_row_bgrx(dst_row, src_row, row_q, sp->cols, &span_min)
-                                 : paint_row_rgbx(dst_row, src_row, row_q, sp->cols, &span_min);
-        if (!changed) {
+        if (!paint_row_better(dst_row, src_row, row_q, sp->cols, view->bgr, &span_min)) {
             continue;
         }
         tile_changed = true;
@@ -1889,6 +1835,20 @@ rot_status rot_canvas_blend(rot_canvas *canvas, const rot_frame *view, double x,
     return ROT_OK;
 }
 
+/* Lowers every quality above 1 to 1. Returns whether there was one. */
+ROT_AVX2_CLONES static bool distrust_row(uint8_t *row, size_t len) {
+    uint32_t any = 0U;
+    for (size_t i = 0; i < len; ++i) {
+        uint32_t px;
+        memcpy(&px, row + i * 4U, sizeof px);
+        uint32_t trusted = px >> 24 > 1U ? UINT32_MAX : 0U;
+        px = (((px & 0x00FFFFFFU) | (1U << 24)) & trusted) | (px & ~trusted);
+        memcpy(row + i * 4U, &px, sizeof px);
+        any |= trusted;
+    }
+    return any != 0U;
+}
+
 static rot_status distrust_one_tile(rot_canvas *canvas, uint32_t idx, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
     rot_status st = tile_ensure_resident(canvas, idx);
     if (st != ROT_OK) {
@@ -1906,14 +1866,7 @@ static rot_status distrust_one_tile(rot_canvas *canvas, uint32_t idx, int64_t x0
 
     for (size_t ly = ly0; ly < ly1; ++ly) {
         uint8_t *row = t->pixels + (ly * ROT_CANVAS_TILE + lx0) * 4U;
-        bool lowered = false;
-        for (size_t i = 0; i < lx1 - lx0; ++i) {
-            if (row[i * 4 + 3] > 1U) {
-                row[i * 4 + 3] = 1U;
-                lowered = true;
-            }
-        }
-        if (lowered) {
+        if (distrust_row(row, lx1 - lx0)) {
             tile_changed = true;
             if (t->row_min[ly] > 1U) {
                 t->row_min[ly] = 1U;
