@@ -497,3 +497,25 @@ bench-png bench-scroll: build/librotulus.a
 		-o build/bench/$(@:bench-%=%)-$$name $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread; \
 	builds="$$builds $$name=build/bench/$(@:bench-%=%)-$$name"; done; \
 	XDG_CACHE_HOME=$(BENCH_CACHE) python3 tests/bench/compare.py --rounds $(BENCH_ROUNDS) --rows '$(BENCH_ROWS)' $$builds
+
+# BASELINE names an older binary to compare with. BENCH is select, shelf or commands. The nested desktop shows on no monitor.
+BENCH ?= select
+OUTPUTS ?= 1
+RUNS ?= 10
+SCALE ?= 1
+build/bench/capture:
+	mkdir -p $@/bin $@/tests
+
+build/bench/capture/run: tests/bench/capture_run.c | build/bench/capture
+	$(CC) $(CFLAGS_STRICT) $< -o $@
+
+build/bench/capture/probe.so: tests/bench/capture_probe.c | build/bench/capture
+	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) -fPIC -shared $< -o $@ $(PKG_WL_LIBS)
+
+.PHONY: bench-capture
+bench-capture: build/bench/capture/run build/bench/capture/probe.so build/shelf/rotulus build/e2e/scroll_client
+	cp build/shelf/rotulus build/bench/capture/bin/new
+	$(if $(BASELINE),cp $(BASELINE) build/bench/capture/bin/base)
+	cp build/e2e/scroll_client build/bench/capture/
+	cp tests/bench/capture.py tests/e2e/snip.py tests/e2e/verify.py build/bench/capture/tests/
+	NESTED_TIMEOUT=120 NESTED_SCALE=$(SCALE) $(NESTED_HYPRLAND) tests/bench/capture.sh build/bench/capture $(BENCH) $(OUTPUTS) $(RUNS)
