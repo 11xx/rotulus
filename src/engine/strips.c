@@ -365,8 +365,12 @@ static rot_status set_swap(strip_set *set) {
     struct stat sb;
     for (size_t i = first; st == ROT_OK && i <= earlier; ++i) {
         size_t file = i == 0U ? SET_RECORD : earlier - i;
-        if (set_path(set, set->to, set->directory, file) && lstat(set->to, &sb) == 0) {
+        if (!set_path(set, set->to, set->directory, file)) {
+            st = ROT_ERR_IO;
+        } else if (lstat(set->to, &sb) == 0) {
             st = set_move(set, set->directory, set->earlier, file);
+        } else if (errno != ENOENT) {
+            st = rot_writer_status_from_errno(errno);
         }
     }
     size_t placed = 0;
@@ -395,7 +399,8 @@ static rot_status set_swap(strip_set *set) {
     return st;
 }
 
-/* Two writers of one directory take turns, so that a record always describes the strips beside it. */
+/* Two writers of one directory take turns, so that a record always describes the strips beside it. Where the file system
+ * knows no locks they do not, as one writer at a time is still served. */
 static rot_status set_replace(strip_set *set, bool (*cancelled)(void)) {
     int fd = open(set->directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
