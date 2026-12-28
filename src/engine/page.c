@@ -933,6 +933,12 @@ static rot_status join_and_place(rot_page *page, const rot_frame *frame, const r
     }
     size_t count = 0U;
     rot_status st = collect_pending_joins(page, res, keep_idx, joins, &count);
+    /* Parts that contradict each other leave the view where it was going, not on the part that is merely older. */
+    for (size_t i = 0U; count == 0U && i < res->hit_count; ++i) {
+        if (res->hits[i].part == page->active_part) {
+            keep_idx = i;
+        }
+    }
     if (st == ROT_OK) {
         st = place_on_part(page, frame, &res->hits[keep_idx], joins, count, ha, hb, out);
     }

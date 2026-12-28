@@ -902,6 +902,8 @@ static void test_repeating_content(void) {
         {UINT64_C(0x03814401371e3370), 1U, 0U},
         /* a chat with a thin, unlike copy in an earlier part */
         {UINT64_C(0xe58f91ff71481423), 4U, 19U},
+        /* a flickering article whose parts contradict each other */
+        {UINT64_C(0x22ee241e68c98bc5), 1U, 1U},
     };
     sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
