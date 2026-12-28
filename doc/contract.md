@@ -35,7 +35,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 ## Configuration and Output Naming
 
-Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. Only `config set` can create a missing explicit file.
+Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. An empty `--config` is refused, while an empty `ROTULUS_CONFIG` counts as unset. Named pipes and process substitution are refused without waiting for a writer. Only `config set` can create a missing explicit file.
 
 - `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it. `copy` defaults to `"auto"` and also accepts `"image"`, `"path"` or `"none"`. `notify` defaults to `true`. Each of these two settings takes precedence over the matching `[snip]` key regardless of section order.
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).

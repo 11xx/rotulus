@@ -4,11 +4,13 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "provider_client.h"
 
@@ -471,7 +473,7 @@ void rot_config_strip_comment(char *line) {
 }
 
 bool rot_config_path(const char *path_override, char *path, size_t cap, bool *out_explicit) {
-    if (path_override != NULL && path_override[0] != '\0') {
+    if (path_override != NULL) {
         int n = snprintf(path, cap, "%s", path_override);
         *out_explicit = true;
         return n > 0 && (size_t)n < cap;
@@ -490,6 +492,26 @@ bool rot_config_path(const char *path_override, char *path, size_t cap, bool *ou
     return n > 0 && (size_t)n < cap;
 }
 
+FILE *rot_config_open(const char *path) {
+    /* Opening a named pipe in the usual way waits for a writer. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct stat st = {0};
+    FILE *fp = NULL;
+    if (fstat(fd, &st) == 0) {
+        errno = EINVAL;
+        fp = S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
+    }
+    if (fp == NULL) {
+        int err = errno;
+        close(fd);
+        errno = err;
+    }
+    return fp;
+}
+
 rot_status rot_config_load(const char *path_override, rot_config *out, char *err_buf, size_t err_cap) {
     if (out == NULL) {
         return ROT_ERR_INVALID_ARG;
@@ -498,22 +520,17 @@ rot_status rot_config_load(const char *path_override, rot_config *out, char *err
     char path[4096];
     bool explicit_path = false;
     if (!rot_config_path(path_override, path, sizeof path, &explicit_path)) {
-        set_err(err_buf, err_cap, "invalid config path", path_override != NULL ? path_override : "");
+        set_err(err_buf, err_cap, "invalid config path",
+                path_override != NULL && *path_override ? path_override : "empty");
         return ROT_ERR_INVALID_ARG;
     }
-    FILE *fp = fopen(path, "r");
+    FILE *fp = rot_config_open(path);
     if (fp == NULL) {
         if (errno == ENOENT && !explicit_path) {
             *out = cfg;
             return ROT_OK;
         }
-        set_err(err_buf, err_cap, "could not open", path);
-        return ROT_ERR_IO;
-    }
-    struct stat st = {0};
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
-        fclose(fp);
-        set_err(err_buf, err_cap, "config path is not a regular file", path);
+        set_err(err_buf, err_cap, errno == EINVAL ? "config path is not a regular file" : "could not open", path);
         return ROT_ERR_IO;
     }
 

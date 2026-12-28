@@ -729,15 +729,17 @@ static read_file_state read_file_bounded(const char *path, char *buf, size_t cap
     if (out_mtime_ms != NULL) {
         *out_mtime_ms = 0;
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return (errno == ENOENT) ? READ_FILE_MISSING : READ_FILE_IO_ERR;
     }
+    struct stat st = {0};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return READ_FILE_IO_ERR;
+    }
     if (out_mtime_ms != NULL) {
-        struct stat st = {0};
-        if (fstat(fd, &st) == 0) {
-            *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000 + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
-        }
+        *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000 + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
     }
     size_t total = 0U;
     while (total + 1U < cap) {

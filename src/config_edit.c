@@ -232,7 +232,7 @@ static bool replace_file(const char *path, const setting *field, const char *val
         return false;
     }
     struct stat st = {0};
-    FILE *in = fopen(path, "r");
+    FILE *in = rot_config_open(path);
     if (!in && errno != ENOENT) {
         return false;
     }
@@ -246,7 +246,7 @@ static bool replace_file(const char *path, const setting *field, const char *val
         close(fd);
         goto fail;
     }
-    ok = (!in || (fstat(fileno(in), &st) == 0 && S_ISREG(st.st_mode) && fchmod(fd, st.st_mode & 0777) == 0)) &&
+    ok = (!in || (fstat(fileno(in), &st) == 0 && fchmod(fd, st.st_mode & 0777) == 0)) &&
          rewrite(in, out, field, value) && fflush(out) == 0 && fsync(fd) == 0;
     if (fclose(out) != 0) {
         ok = false;

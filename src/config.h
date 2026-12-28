@@ -3,6 +3,8 @@
 
 #include "rotulus/rotulus.h"
 
+#include <stdio.h>
+
 typedef enum rot_copy_mode {
     ROT_COPY_NONE = 0,
     ROT_COPY_PATH,
@@ -40,6 +42,8 @@ typedef struct rot_config {
 
 bool rot_config_path(const char *override, char *path, size_t cap, bool *explicit_path);
 void rot_config_strip_comment(char *line);
+/* Opens a regular file for reading and never waits. Anything else fails with EINVAL. */
+FILE *rot_config_open(const char *path);
 bool rot_parse_copy(const char *value, rot_copy_mode *out);
 /* Set the value of a dotted name, as a line of the file would. */
 bool rot_config_apply(rot_config *cfg, const char *name, char *value);

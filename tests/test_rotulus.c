@@ -1134,6 +1134,44 @@ static void test_session_pid_needs_its_record(void) {
     rmdir(xdg_tmpl);
 }
 
+/* None of these may wait for a writer, least of all while the session lock is held. */
+static void test_named_pipes_never_block(void) {
+    char tmp_dir[] = "/tmp/rotulus-fifo-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char rot_dir[512], path[640], out[1024], err[1024];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", tmp_dir);
+    assert(mkdir(rot_dir, 0700) == 0);
+
+    const char *status[] = {"rotulus", "status", NULL};
+    const char *names[] = {"session.json", "session.pid"};
+    for (size_t i = 0U; i < sizeof names / sizeof *names; ++i) {
+        snprintf(path, sizeof path, "%s/%s", rot_dir, names[i]);
+        assert(mkfifo(path, 0600) == 0);
+        assert(run_rotulus_cli(tmp_dir, NULL, status, out, sizeof out, err, sizeof err) == 2);
+        assert(unlink(path) == 0);
+    }
+
+    snprintf(path, sizeof path, "%s/settings", tmp_dir);
+    assert(mkfifo(path, 0600) == 0);
+    const char *get[] = {"rotulus", "config", "get", "capture.fps", "--config", path, NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, get, out, sizeof out, err, sizeof err) == 2);
+    assert(strstr(err, "not a regular file") != NULL);
+    const char *set[] = {"rotulus", "config", "set", "capture.fps", "20", "--config", path, NULL};
+    assert(run_rotulus_cli(tmp_dir, NULL, set, out, sizeof out, err, sizeof err) == 2);
+    assert(unlink(path) == 0);
+
+    /* An empty name is a mistake, not a wish for the defaults. */
+    get[5] = "";
+    set[6] = "";
+    assert(run_rotulus_cli(tmp_dir, NULL, get, out, sizeof out, err, sizeof err) == 2 && !*out);
+    assert(run_rotulus_cli(tmp_dir, NULL, set, out, sizeof out, err, sizeof err) == 2);
+    snprintf(path, sizeof path, "%s/config.toml", rot_dir);
+    assert(!file_exists(path));
+
+    cleanup_session_dir(rot_dir);
+    rmdir(tmp_dir);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1239,6 +1277,7 @@ int main(void) {
     test_session_json_and_lifecycle();
     test_session_esrch_cleanup();
     test_session_pid_needs_its_record();
+    test_named_pipes_never_block();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;
