@@ -429,11 +429,10 @@ all: providers
 check: provider-test text-test
 install: provider-install
 
-# BASELINE names another build directory to alternate with.
 .PHONY: bench-text
 bench-text: build/rotulus
 	$(MAKE) -C providers all
-	python3 tests/bench/text.py build $(BASELINE)
+	python3 tests/bench/text.py build $(BENCH_BASE:%=%/build)
 .PHONY: text-test
 text-test: build/rotulus build/rotulus.asan
 	python3 tests/test_text.py build/rotulus
@@ -493,7 +492,12 @@ shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/e2e/settings.py tests/text_fake.py build/shelf/tests/
 	bash tests/e2e/shelf_runs.sh "$(NESTED_HYPRLAND)"
 
-# BENCH_BASE names another built checkout to alternate with, BENCH_ROWS an expression that selects rows.
+# Every benchmark takes turns with the checkout that BENCH_BASE names, which has the same binaries built. BENCH_ROWS is
+# an expression that selects rows.
+.PHONY: bench
+bench:
+	for part in text png jxl scroll capture pile; do echo "== $$part"; $(MAKE) --no-print-directory bench-$$part || exit 1; done
+
 BENCH_ROUNDS ?= 15
 BENCH_CACHE ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
 # Checkouts whose writer is libjxl need its threads.
@@ -511,7 +515,7 @@ bench-png bench-jxl bench-scroll: build/librotulus.a
 	builds="$$builds $$name=build/bench/$(@:bench-%=%)-$$name"; done; \
 	XDG_CACHE_HOME=$(BENCH_CACHE) python3 tests/bench/compare.py --rounds $(BENCH_ROUNDS) --rows '$(BENCH_ROWS)' $$builds
 
-# BASELINE names an older binary to compare with. BENCH is select, shelf or commands. The nested desktop shows on no monitor.
+# BENCH is select, shelf or commands. The nested desktop shows on no monitor.
 BENCH ?= select
 OUTPUTS ?= 1
 RUNS ?= 10
@@ -528,12 +532,11 @@ build/bench/capture/probe.so: tests/bench/capture_probe.c | build/bench/capture
 .PHONY: bench-capture
 bench-capture: build/bench/capture/run build/bench/capture/probe.so build/shelf/rotulus build/e2e/scroll_client
 	cp build/shelf/rotulus build/bench/capture/bin/new
-	$(if $(BASELINE),cp $(BASELINE) build/bench/capture/bin/base)
+	$(if $(BENCH_BASE),cp $(BENCH_BASE)/build/shelf/rotulus build/bench/capture/bin/base)
 	cp build/e2e/scroll_client build/bench/capture/
 	cp tests/bench/capture.py tests/e2e/snip.py tests/e2e/verify.py build/bench/capture/tests/
 	NESTED_TIMEOUT=120 NESTED_SCALE=$(SCALE) $(NESTED_HYPRLAND) tests/bench/capture.sh build/bench/capture $(BENCH) $(OUTPUTS) $(RUNS)
 
-# Measures the pile. BASE names another build of build/bench/rotulus to compare with in the same session.
 build/bench:
 	mkdir -p $@
 
@@ -544,4 +547,4 @@ build/bench/rotulus: VERSION build/proto/shelf_fonts.h $(SELECT_PROTO) $(CLI_SRC
 
 .PHONY: bench-pile
 bench-pile: build/bench/rotulus build/e2e/scroll_client
-	bash tests/bench/pile.sh "$(NESTED_HYPRLAND)" build/bench $(BASE)
+	bash tests/bench/pile.sh "$(NESTED_HYPRLAND)" build/bench $(BENCH_BASE:%=%/build/bench/rotulus)
