@@ -151,7 +151,8 @@ static void compute_budgets(rot_page *page, uint32_t width, uint32_t height) {
         return;
     }
 
-    /* Hold an unaligned viewport plus one advancing tile row within the 100 MB process ceiling. */
+    /* Hold an unaligned viewport plus one advancing tile row where the process may take about 100 MB. A view with much
+     * fixed content can take it to 115 MB. */
     size_t tx = ((size_t)width + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 1U;
     size_t ty = ((size_t)height + ROT_CANVAS_TILE - 1U) / ROT_CANVAS_TILE + 2U;
     size_t view_tiles = tx <= SIZE_MAX / ty ? tx * ty : SIZE_MAX;
