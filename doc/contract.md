@@ -55,7 +55,7 @@ Use dotted names, for example `rotulus config set capture.copy path` and `rotulu
 
 Without `-o`, permanent files go to `output.directory` or, when unset, `~/Pictures/Screenshots`. Names follow `rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`. The file is claimed exclusively with `O_CREAT | O_EXCL`, adding `-2`, `-3` and so on before the extension to prevent collisions.
 
-When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL, and PNG only for a page beyond what JPEG XL readers accept, tens of billions of pixels. Standard output (`-`) always writes PNG.
+When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL, and PNG only for a page beyond what JPEG XL readers accept: 65,536 groups of up to 1024 by 1024 pixels, a few of which describe the whole. `rotulus` itself opens pictures of up to 4,000,000 pixels a side and 4 GiB unpacked. It still saves a larger page, but shows no preview of it and cannot read its text, unmark it or convert it. Standard output (`-`) always writes PNG.
 
 ## Screenshots and recent pictures
 
