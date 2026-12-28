@@ -231,7 +231,36 @@ def check_removal(p):
     click(p, W - copy, second)
     assert paste_png() == pictures[1]
     del os.environ["CHECK_LABELS"]
+    # Another program removes the open picture while the pointer rests on the pile.
+    snip(f"{W-640},40 320x320")
+    snip(ELSEWHERE)
+    until(lambda: len(recent()) == 4, "four pictures")
+    row = f"{W-160},{second-40} 60x80"
+    move(p, 50, 50)
+    time.sleep(0.6)
+    move(p, W - 100, H - HANDLE)
+    move(p, W - 112, second)
+    move(p, W - 100, H - HANDLE)
+    rot("recent", "remove", recent()[1]["id"])
+    time.sleep(0.5)
+    shot("removed-elsewhere")
+    beside = f"{W-330},{second-40} 90x80"
+    after = pixels_in(beside)
+    move(p, 50, 50)
+    time.sleep(0.6)
+    move(p, W - 100, H - HANDLE)
+    time.sleep(0.4)
+    shot("opened-anew")
+    until(lambda: after == pixels_in(beside), "a picture opened without the pointer")
+    # The pointer leaves while the pile is hidden.
+    rot("shelf", "--hide")
+    move(p, 50, 50)
+    rot("shelf", "--show")
+    until(badge, "pile shown again")
+    time.sleep(0.6)
+    closed = pixels_in(row)
     clear()
+    assert closed == pixels_in(row), "the pile stayed open without the pointer"
     print("one picture for each click, the next one opens in its place, nothing opens without the pointer")
 
 

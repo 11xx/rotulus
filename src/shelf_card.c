@@ -75,11 +75,11 @@ static void sample_two(rot_image src, int32_t x, int32_t y, int32_t dx, int32_t 
     first = _mm_or_si128(_mm_packus_epi16(first, first), _mm_set1_epi32((int)0xff000000U));
     _mm_storel_epi64((__m128i *)(void *)out, first);
 }
-#endif
 
 static bool within(int32_t at, uint32_t size) {
     return at >= 0 && at < ((int32_t)size - 1) << 16;
 }
+#endif
 
 /* COUNT opaque pixels from X, Y on. */
 static void sample_run(rot_image src, int32_t x, int32_t y, int32_t dx, int32_t dy, int count, uint8_t *out) {

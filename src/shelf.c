@@ -51,6 +51,7 @@ typedef struct shelf {
     int64_t collapse, expiry, removed, release;
     uint32_t serial;
     bool early; /* a frame is due as soon as the compositor has used the last one */
+    bool heir; /* the open picture is gone, and the one in its place is selected */
     bool aim, dirty, dragging, done, on_card;
     pid_t child;
     int child_fd, scroll_fd;
@@ -97,7 +98,12 @@ static bool refresh(shelf *s) {
     }
     rot_store_close(&store);
     rot_shelf_model model = s->model;
+    const char *open = model.selected < model.count ? model.items[model.selected].id : NULL;
     rot_shelf_follow(&model, items, n);
+    if (open && model.selected != ROT_SHELF_NO_ROW) {
+        const rot_item *next = &items[model.selected];
+        s->heir |= strcmp(next->id, open) && strcmp(rot_item_string(next, "replaces"), open);
+    }
     free_items(s);
     s->items = items;
     s->model = (rot_shelf_model){.skin = s->layer.skin,
@@ -159,6 +165,12 @@ static void aim(shelf *s, int left, int top) {
     if (!s->collapse && !s->dragging && !s->settings.open) {
         s->model.selected = s->layout.selected;
         s->hover = rot_shelf_hit(&s->layout, s->pointer_x - left, s->pointer_y - top, &s->model.selected);
+        if (s->heir && (s->hover == ROT_SHELF_NONE || s->hover == ROT_SHELF_PILE || s->hover == ROT_SHELF_CLOSE ||
+                        s->hover == ROT_SHELF_SETTINGS)) {
+            s->model.selected = ROT_SHELF_NO_ROW;
+        }
+    } else if (s->heir) {
+        s->model.selected = ROT_SHELF_NO_ROW;
     }
 }
 
@@ -221,7 +233,7 @@ static bool arrange(shelf *s) {
             aim(s, left, top);
         }
     }
-    s->aim = false;
+    s->aim = s->heir = false;
     s->model.selected = s->layout.selected;
     s->model.first = s->layout.first;
     s->model.standing = s->layout.rows && !s->settings.open ? s->layout.height : 0;
@@ -362,7 +374,9 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         }
         return;
     }
-    if (!s->pile.drawn || ev->surface != s->pile.target.surface || s->dragging || !s->model.count) {
+    /* The pointer also leaves a pile that is hidden for a moment. */
+    bool seen = s->pile.drawn || ev->kind == USH_LAYER_POINTER_LEAVE;
+    if (!seen || ev->surface != s->pile.target.surface || s->dragging || !s->model.count) {
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_LEAVE) {
