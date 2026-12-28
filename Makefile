@@ -32,7 +32,7 @@ PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cfla
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
 # The siblings are linked statically, so a newer archive needs a new link.
-USH_ARCHIVES := $(foreach dir,$(sort $(patsubst -L%,%,$(filter -L%,$(PKG_USH_LIBS)))),$(wildcard $(dir)/libush_*.a $(dir)/libumber*.a $(dir)/libgishur*.a $(dir)/libtitellus.a))
+USH_ARCHIVES := $(foreach dir,$(sort $(patsubst -L%,%,$(filter -L%,$(PKG_USH_LIBS)))),$(wildcard $(dir)/libush_*.a $(dir)/libumber*.a $(dir)/libgishur*.a))
 
 WL_PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 ifeq ($(WL_PROTO_DIR),)
@@ -66,7 +66,10 @@ PROTO_OBJS = \
 	build/proto/color-management-v1.o
 
 ENGINE_SRCS := $(wildcard src/engine/*.c)
-ENGINE_HDRS := $(wildcard src/engine/*.h)
+# titellus is compiled in by its header and linked statically, so a newer one counts like a source.
+TITELLUS_FILES := $(wildcard $(patsubst -L%,%/libtitellus.a,$(filter -L%,$(PKG_TITELLUS_LIBS))) \
+	$(patsubst -I%,%/titellus.h,$(filter -I%,$(PKG_TITELLUS_CFLAGS))))
+ENGINE_HDRS := $(wildcard src/engine/*.h) $(TITELLUS_FILES)
 ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engine/test_*.c))
 ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4) $(PKG_TITELLUS_LIBS)
 ENGINE_CFLAGS := $(PKG_PNG_CFLAGS) $(shell pkg-config --cflags liblz4) $(PKG_TITELLUS_CFLAGS)
