@@ -7,6 +7,11 @@
 
 bool rot_shelf_draw(rot_shelf_view *view, const rot_shelf_layout *layout, const rot_shelf_model *model,
                     rot_shelf_images *images, rot_shelf_action hover, const rot_shelf_ground *ground);
+/* Milliseconds to wait at most before another frame, because the compositor has not used the last one yet. A screen
+ * that is off never answers. */
+int rot_shelf_wait(const rot_shelf_view *view);
+/* True once when the compositor has used the last frame, which is the time to draw the next one of a movement. */
+bool rot_shelf_used(rot_shelf_view *view);
 /* True when the frame on screen is missing, or was drawn for another size or without the glass there is now. */
 bool rot_shelf_stale(const rot_shelf_view *view);
 bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *layout, const rot_shelf_view *button);

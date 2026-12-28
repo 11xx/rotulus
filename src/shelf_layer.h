@@ -17,6 +17,8 @@ typedef struct rot_shelf_view {
     int left, top;
     ush_layer *host;
     bool drawn, confirmed, has_glass;
+    int64_t shown;
+    bool followed; /* another frame may come as soon as this one is on screen */
 } rot_shelf_view;
 
 bool rot_shelf_layer_open(rot_shelf_layer *layer);

@@ -46,6 +46,7 @@ typedef struct shelf {
     int press_x, press_y, pointer_x, pointer_y;
     int64_t collapse, expiry, removed;
     uint32_t serial;
+    bool early; /* a frame is due as soon as the compositor has used the last one */
     bool aim, dirty, dragging, done, on_card;
     pid_t child;
     int child_fd, scroll_fd;
@@ -478,11 +479,12 @@ static bool button_ready(shelf *s) {
 static bool render(shelf *s) {
     rot_shelf_view *v = &s->pile;
     bool covered = v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout);
-    if (!covered && !arrange(s)) {
+    s->early = v->drawn && !covered && s->dirty && rot_shelf_wait(v);
+    if (!covered && !s->early && !arrange(s)) {
         return false;
     }
     covered |= rot_shelf_overlap(&s->bus, v, &s->layout);
-    if (!covered && (s->dirty || rot_shelf_stale(v))) {
+    if (!covered && !s->early && (s->dirty || rot_shelf_stale(v))) {
         if (s->layout.rows && s->layer.skin->samples) {
             rot_ground_follow(&s->ground, v->host, v->output.name, v->left, v->top, &s->layout, s->model.count);
             s->dirty = true;
@@ -531,14 +533,15 @@ static int deadline(int timeout, int64_t remaining) {
 
 static int timeout_ms(const shelf *s) {
     int ms = -1;
-    if (s->motion.next) {
-        ms = deadline(ms, s->motion.next - rot_shelf_now());
+    if (s->early) {
+        ms = rot_shelf_wait(&s->pile);
+    } else if (s->motion.next || s->hint.next) {
+        int64_t next =
+            s->motion.next && (!s->hint.next || s->motion.next < s->hint.next) ? s->motion.next : s->hint.next;
+        ms = deadline(ms, next - rot_shelf_now());
     }
     if (s->button.colour_due) {
         ms = deadline(ms, s->button.colour_due - rot_shelf_now());
-    }
-    if (s->hint.next) {
-        ms = deadline(ms, s->hint.next - rot_shelf_now());
     }
     if (s->ground.capture) {
         ms = deadline(ms, ush_layer_capture_timeout_ms(s->ground.capture, 0));
@@ -642,7 +645,8 @@ static bool wait_events(shelf *s) {
 static int loop(shelf *s) {
     ush_layer_set_pointer_callback(s->layer.host, pointer, s);
     while (!s->done) {
-        if (s->motion.next && rot_shelf_now() >= s->motion.next) {
+        bool used = rot_shelf_used(&s->pile);
+        if (s->motion.next && (used || rot_shelf_now() >= s->motion.next)) {
             s->motion.next = 0;
             s->dirty = true;
         }
@@ -657,6 +661,7 @@ static int loop(shelf *s) {
             s->model.expanded = false;
             s->model.selected = ROT_SHELF_NO_ROW;
             s->model.first = 0;
+            rot_shelf_images_rest(&s->images);
             if (s->text.fd < 0 && !*s->text.pending) {
                 s->text.notice = (rot_shelf_text_notice){0};
             }

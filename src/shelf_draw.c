@@ -260,16 +260,35 @@ static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect 
                          .material_count = 1,
                          .placements = &c->lens,
                          .placement_count = 1};
+    ush_layer_cpu_stats before, after;
+    ush_layer_cpu_target_stats(c->target, &before);
     if (shown != USH_OK ||
         ush_layer_surface_set_input_region(surface, USH_LAYER_INPUT_RECTS, input, (uint32_t)count) != USH_OK ||
-        ush_layer_cpu_target_draw(c->target, &frame) != USH_OK) {
+        ush_layer_surface_request_frame(surface) != USH_OK || ush_layer_cpu_target_draw(c->target, &frame) != USH_OK) {
         return false;
     }
+    ush_layer_cpu_target_stats(c->target, &after);
+    v->followed = after.frames_drawn != before.frames_drawn;
+    if (!v->followed) {
+        ush_layer_surface_cancel_frame(surface);
+    }
+    v->shown = rot_shelf_now();
     v->has_glass = c->has_glass;
     v->drawn = true;
     v->confirmed = false;
     ush_layer_surface_clear_dirty(surface);
     return true;
+}
+
+int rot_shelf_wait(const rot_shelf_view *v) {
+    int64_t left = v->shown + 50 - rot_shelf_now();
+    return left > 0 && ush_layer_surface_frame_pending(v->target.surface) ? (int)left : 0;
+}
+
+bool rot_shelf_used(rot_shelf_view *v) {
+    bool used = v->followed && !ush_layer_surface_frame_pending(v->target.surface);
+    v->followed &= !used;
+    return used;
 }
 
 bool rot_shelf_stale(const rot_shelf_view *v) {
