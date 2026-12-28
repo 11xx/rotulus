@@ -420,6 +420,16 @@ static bool write_json_file_atomic(const char *path, void (*emit)(FILE *, const 
     return true;
 }
 
+static rot_status write_strips_record(void *context, const char *path, const rot_strip *strips, size_t count) {
+    rot_cli_result *set = context;
+    set->strips = strips;
+    set->strip_count = count;
+    if (!write_json_file_atomic(path, rot_cli_emit_strips_json, set)) {
+        return rot_sig_cancel_requested() ? ROT_ERR_CANCELLED : ROT_ERR_IO;
+    }
+    return ROT_OK;
+}
+
 static rot_status write_strips_stage(const rot_cli_opts *opts, const rot_row_source *source, rot_cli_result *res,
                                      rot_strip **out_strips, size_t *out_count) {
     rot_row_range *keep = NULL;
@@ -436,12 +446,17 @@ static rot_status write_strips_stage(const rot_cli_opts *opts, const rot_row_sou
             };
         }
     }
+    rot_cli_result set = *res;
+    set.strips_dir = opts->strips_dir;
     rot_strip_config scfg = {
         .directory = opts->strips_dir,
         .max_height = opts->strip_max_height,
         .keep = keep,
         .keep_count = keep_count,
         .cancelled = rot_sig_cancel_requested,
+        .record = "strips.json",
+        .write_record = write_strips_record,
+        .record_context = &set,
     };
     rot_status st = rot_strips_write(source, &scfg, out_strips, out_count);
     free(keep);
@@ -451,12 +466,6 @@ static rot_status write_strips_stage(const rot_cli_opts *opts, const rot_row_sou
     res->strips = *out_strips;
     res->strips_dir = opts->strips_dir;
     res->strip_count = *out_count;
-
-    char manifest[4096];
-    int n = snprintf(manifest, sizeof manifest, "%s/strips.json", opts->strips_dir);
-    if (n <= 0 || (size_t)n >= sizeof manifest || !write_json_file_atomic(manifest, rot_cli_emit_strips_json, res)) {
-        return rot_sig_cancel_requested() ? ROT_ERR_CANCELLED : ROT_ERR_IO;
-    }
     return ROT_OK;
 }
 
@@ -568,25 +577,18 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     if (opts->strips_dir != NULL) {
         st = write_strips_stage(opts, source, res, &strips, &strip_count);
         if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
-            cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+            cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
             rot_strips_free(strips);
             return 130;
         }
         if (st != ROT_OK) {
             fprintf(stderr, "rotulus: failed writing strips (%s); saving the picture\n", rot_status_name(st));
-            cleanup_partial(NULL, false, opts->strips_dir, strip_count, NULL, false);
-            rot_strips_free(strips);
-            strips = NULL;
-            strip_count = 0U;
-            res->strips = NULL;
-            res->strips_dir = NULL;
-            res->strip_count = 0U;
             note_side_error(res, st, "failed writing strips");
         }
     }
 
     if (!temporary && strcmp(out_path, "-") != 0 && !reserved && !rot_cli_ensure_parent_dir(out_path)) {
-        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+        cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
         fprintf(stderr, "rotulus: could not create parent directory for %s\n", out_path);
         rot_strips_free(strips);
         return 2;
@@ -596,7 +598,7 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     out_path = res->path;
     bool cancelled = st == ROT_ERR_CANCELLED;
     if (cancelled || st != ROT_OK) {
-        cleanup_partial(out_path, reserved, opts->strips_dir, strip_count, NULL, false);
+        cleanup_partial(out_path, reserved, res->strips_dir, strip_count, NULL, false);
         rot_strips_free(strips);
         if (cancelled) {
             return 130;

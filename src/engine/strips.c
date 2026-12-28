@@ -250,26 +250,114 @@ static bool pick_quiet_cut(const bool *quiet_rows, uint32_t len, uint32_t *out_r
     return true;
 }
 
-static void unlink_written_strips(const char *directory, size_t count) {
-    size_t dir_len = strlen(directory);
-    char *path = malloc(dir_len + 32U);
-    if (path == NULL) {
-        return;
+/* A set grows in a hidden folder inside its directory. Its files are numbered from 0, and the record comes last. */
+typedef struct strip_set {
+    const char *directory;
+    const char *record;
+    char *staging;
+    char *from;
+    char *to;
+    size_t path_cap;
+    size_t count;
+} strip_set;
+
+static bool set_path(const strip_set *set, char *out, const char *folder, const char *prefix, size_t i) {
+    int n = i < set->count ? snprintf(out, set->path_cap, "%s/%sstrip-%04zu.png", folder, prefix, i + 1U)
+                           : snprintf(out, set->path_cap, "%s/%s%s", folder, prefix, set->record);
+    return n > 0 && (size_t)n < set->path_cap;
+}
+
+static size_t set_files(const strip_set *set) {
+    return set->count + (set->record != NULL ? 1U : 0U);
+}
+
+static void set_free(strip_set *set) {
+    free(set->staging);
+    free(set->from);
+    free(set->to);
+}
+
+static rot_status set_open(const char *directory, const char *record, strip_set *out) {
+    size_t record_len = record != NULL ? strlen(record) : 0U;
+    strip_set set = {.directory = directory, .record = record, .path_cap = strlen(directory) + record_len + 64U};
+    set.staging = malloc(set.path_cap);
+    set.from = malloc(set.path_cap);
+    set.to = malloc(set.path_cap);
+    if (set.staging == NULL || set.from == NULL || set.to == NULL) {
+        set_free(&set);
+        return ROT_ERR_NO_MEMORY;
     }
-    for (size_t i = 0; i < count; ++i) {
-        int n = snprintf(path, dir_len + 32U, "%s/strip-%04zu.png", directory, i + 1U);
-        if (n > 0 && (size_t)n < dir_len + 32U) {
-            (void)unlink(path);
+    snprintf(set.staging, set.path_cap, "%s/.strips-XXXXXX", directory);
+    if (mkdtemp(set.staging) == NULL) {
+        rot_status st = rot_writer_status_from_errno(errno);
+        set_free(&set);
+        return st;
+    }
+    *out = set;
+    return ROT_OK;
+}
+
+static void set_unlink(strip_set *set, const char *folder, const char *prefix, size_t files) {
+    for (size_t i = 0; i < files; ++i) {
+        if (set_path(set, set->from, folder, prefix, i)) {
+            (void)unlink(set->from);
         }
     }
-    free(path);
+}
+
+/* Moves the earlier set aside, its record first, and the new one in, its record last. */
+static rot_status set_replace(strip_set *set) {
+    const size_t files = set_files(set);
+    size_t placed = 0;
+    rot_status st = ROT_OK;
+    for (size_t i = 0; i < files; ++i) {
+        struct stat sb;
+        if (!set_path(set, set->to, set->directory, "", i) || (lstat(set->to, &sb) == 0 && S_ISDIR(sb.st_mode))) {
+            return ROT_ERR_IO;
+        }
+    }
+    for (size_t i = files; st == ROT_OK && i-- > 0U;) {
+        (void)set_path(set, set->from, set->directory, "", i);
+        (void)set_path(set, set->to, set->staging, "old-", i);
+        if (rename(set->from, set->to) != 0 && errno != ENOENT) {
+            st = rot_writer_status_from_errno(errno);
+        }
+    }
+    while (st == ROT_OK && placed < files) {
+        (void)set_path(set, set->from, set->staging, "", placed);
+        (void)set_path(set, set->to, set->directory, "", placed);
+        if (rename(set->from, set->to) != 0) {
+            st = rot_writer_status_from_errno(errno);
+        } else {
+            placed += 1U;
+        }
+    }
+    if (st == ROT_OK) {
+        set_unlink(set, set->staging, "old-", files);
+        return ROT_OK;
+    }
+    set_unlink(set, set->directory, "", placed);
+    for (size_t i = 0; i < files; ++i) {
+        (void)set_path(set, set->from, set->staging, "old-", i);
+        (void)set_path(set, set->to, set->directory, "", i);
+        (void)rename(set->from, set->to);
+    }
+    return st;
+}
+
+/* The folder stays when it still holds a file of an earlier set that could not be put back. */
+static void set_close(strip_set *set) {
+    set_unlink(set, set->staging, "", set_files(set));
+    (void)rmdir(set->staging);
+    set_free(set);
 }
 
 static rot_status validate_strip_args(const rot_row_source *source, const rot_strip_config *cfg, rot_strip **out_strips,
                                       size_t *out_count) {
     if (source == NULL || source->read == NULL || source->width == 0U || source->height == 0U || cfg == NULL ||
         cfg->directory == NULL || cfg->directory[0] == '\0' || cfg->max_height < STRIP_MIN_HEIGHT ||
-        out_strips == NULL || out_count == NULL) {
+        out_strips == NULL || out_count == NULL ||
+        (cfg->record != NULL && (cfg->record[0] == '\0' || cfg->write_record == NULL))) {
         return ROT_ERR_INVALID_ARG;
     }
     if (source->width > UINT32_MAX / 4U) {
@@ -348,8 +436,7 @@ typedef struct strip_writer_state {
     const rot_strip_config *cfg;
     strip_plan_params params;
     strip_scratch *scratch;
-    char *spath;
-    size_t spath_cap;
+    strip_set *set;
     rot_strip *items;
     size_t count;
     size_t cap;
@@ -370,18 +457,17 @@ static rot_status write_strip_range(strip_writer_state *w, rot_row_range range, 
             return st;
         }
         uint32_t idx = (uint32_t)w->count + 1U;
-        int n = snprintf(w->spath, w->spath_cap, "%s/strip-%04u.png", w->cfg->directory, idx);
-        if (n <= 0 || (size_t)n >= w->spath_cap) {
+        w->set->count = idx;
+        if (!set_path(w->set, w->set->to, w->set->staging, "", idx - 1U)) {
             return ROT_ERR_IO;
         }
-        st = rot_writer_png_band(w->spath, w->source, y, strip_end - y, true);
+        st = rot_writer_png_band(w->set->to, w->source, y, strip_end - y, true);
         if (st != ROT_OK) {
             return st;
         }
         rot_strip entry = {.index = idx, .y_start = y, .y_end = strip_end, .cut_kind = kind};
         st = append_strip(&w->items, &w->count, &w->cap, entry);
         if (st != ROT_OK) {
-            (void)unlink(w->spath);
             return st;
         }
         y = next_y;
@@ -406,7 +492,7 @@ rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config
             last_nonempty = i;
         }
     }
-    if (last_nonempty == SIZE_MAX) {
+    if (last_nonempty == SIZE_MAX && cfg->record == NULL) {
         *out_strips = NULL;
         *out_count = 0U;
         return ROT_OK;
@@ -430,11 +516,11 @@ rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config
         return st;
     }
 
-    size_t spath_cap = strlen(cfg->directory) + 32U;
-    char *spath = malloc(spath_cap);
-    if (spath == NULL) {
+    strip_set set = {0};
+    st = set_open(cfg->directory, cfg->record, &set);
+    if (st != ROT_OK) {
         scratch_free(&scratch);
-        return ROT_ERR_NO_MEMORY;
+        return st;
     }
 
     strip_writer_state ws = {
@@ -442,22 +528,25 @@ rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config
         .cfg = cfg,
         .params = params,
         .scratch = &scratch,
-        .spath = spath,
-        .spath_cap = spath_cap,
+        .set = &set,
     };
-    for (size_t ri = 0; ri < range_count; ++ri) {
+    for (size_t ri = 0; st == ROT_OK && ri < range_count; ++ri) {
         st = write_strip_range(&ws, ranges[ri], ri == last_nonempty);
-        if (st != ROT_OK) {
-            unlink_written_strips(cfg->directory, ws.count);
-            free(ws.items);
-            free(spath);
-            scratch_free(&scratch);
-            return st;
-        }
     }
-
-    free(spath);
+    if (st == ROT_OK && cfg->record != NULL) {
+        st = set_path(&set, set.to, set.staging, "", set.count)
+                 ? cfg->write_record(cfg->record_context, set.to, ws.items, ws.count)
+                 : ROT_ERR_IO;
+    }
+    if (st == ROT_OK) {
+        st = set_replace(&set);
+    }
+    set_close(&set);
     scratch_free(&scratch);
+    if (st != ROT_OK) {
+        free(ws.items);
+        return st;
+    }
     *out_strips = ws.items;
     *out_count = ws.count;
     return ROT_OK;

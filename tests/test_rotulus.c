@@ -714,6 +714,22 @@ static void test_commit_side_output_failure_keeps_picture(void) {
     read_text_file(strips_as_file, jbuf, sizeof jbuf);
     assert(strcmp(jbuf, "ORIGINAL") == 0);
 
+    /* Strips that cannot be written leave the earlier set and its record. */
+    char old_set[512];
+    char old_record[640];
+    char blocked[640];
+    snprintf(old_set, sizeof old_set, "%s/old", tmp_dir);
+    snprintf(old_record, sizeof old_record, "%s/strips.json", old_set);
+    snprintf(blocked, sizeof blocked, "%s/strip-0001.png", old_set);
+    assert(mkdir(old_set, 0700) == 0 && mkdir(blocked, 0700) == 0);
+    write_text_file(old_record, "ORIGINAL");
+    rot_cli_opts set_opts = {.cmd = "scroll", .strips_dir = old_set, .strip_max_height = 240U};
+    rot_cli_result set_res = {.geometry = "0,0 320x240", .parts = &part, .part_count = 1U};
+    assert(rot_cli_commit_capture(&set_opts, &cfg, &src, &set_res, ROT_FMT_PNG, "third") == 4);
+    read_text_file(old_record, jbuf, sizeof jbuf);
+    assert(strcmp(jbuf, "ORIGINAL") == 0);
+    assert(unlink(old_record) == 0 && rmdir(blocked) == 0 && rmdir(old_set) == 0);
+
     DIR *dir = opendir(cfg.output_dir);
     assert(dir != NULL);
     size_t pictures = 0U;
@@ -729,7 +745,7 @@ static void test_commit_side_output_failure_keeps_picture(void) {
         pictures += 1U;
     }
     closedir(dir);
-    assert(pictures == 2U);
+    assert(pictures == 3U);
 
     rmdir(cfg.output_dir);
     rmdir(json_as_dir);

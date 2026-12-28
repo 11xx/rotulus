@@ -43,8 +43,13 @@ typedef struct rot_strip_config {
     const rot_row_range *keep; /* ordered, not overlapping */
     size_t keep_count;
     bool (*cancelled)(void); /* NULL, or asked between strips */
+    /* NULL, or the name of one more file of the set, which write_record writes to path when every strip is written. */
+    const char *record;
+    rot_status (*write_record)(void *record_context, const char *path, const rot_strip *strips, size_t count);
+    void *record_context;
 } rot_strip_config;
 
+/* An earlier set in the directory stays as it was until the new one is complete, record and all. */
 rot_status rot_strips_write(const rot_row_source *source, const rot_strip_config *cfg, rot_strip **out_strips,
                             size_t *out_count);
 void rot_strips_free(rot_strip *strips);

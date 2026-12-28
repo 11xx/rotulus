@@ -656,6 +656,91 @@ static void test_strips_fallback_and_cancel(const char *dir) {
     free(dense);
 }
 
+static void write_bytes(const char *path, const uint8_t *data, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    if (len > 0U) {
+        assert(fwrite(data, 1U, len, fp) == len);
+    }
+    assert(fclose(fp) == 0);
+}
+
+static rot_status write_test_record(void *context, const char *path, const rot_strip *strips, size_t count) {
+    const char *text = context;
+    if (text == NULL) {
+        return ROT_ERR_NO_SPACE;
+    }
+    assert(count > 0U && strips[count - 1U].index == count);
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL && fputs(text, fp) >= 0 && fclose(fp) == 0);
+    return ROT_OK;
+}
+
+static void assert_file_text(const char *dir, const char *name, const char *expected) {
+    char path[2100];
+    char text[64] = {0};
+    assert(snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path);
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    size_t n = fread(text, 1U, sizeof text - 1U, fp);
+    assert(fclose(fp) == 0 && n == strlen(expected) && strcmp(text, expected) == 0);
+}
+
+/* Until a set is complete, record and all, the one before it is whole. */
+static void test_strips_keep_earlier_set(const char *dir) {
+    uint8_t *px = make_pattern(64U, 256U, false);
+    mem_source ms = {.width = 64U, .height = 256U, .rgba = px};
+    rot_row_source rs = {.width = 64U, .height = 256U, .has_unseen = false, .context = &ms, .read = mem_read};
+    char sdir[2048];
+    assert(snprintf(sdir, sizeof sdir, "%s/strips5", dir) < (int)sizeof sdir);
+    assert(mkdir(sdir, 0755) == 0);
+    const char *names[] = {"strip-0001.png", "strip-0002.png", "set.json"};
+    char path[3][2100];
+    for (size_t i = 0; i < 3U; ++i) {
+        assert(snprintf(path[i], sizeof path[i], "%s/%s", sdir, names[i]) < (int)sizeof path[i]);
+        write_bytes(path[i], (const uint8_t *)names[i], strlen(names[i]));
+    }
+    char blocked[2100];
+    assert(snprintf(blocked, sizeof blocked, "%s/strip-0003.png", sdir) < (int)sizeof blocked);
+    char new_record[] = "new";
+    rot_strip_config cfg = {
+        .directory = sdir, .max_height = 64U, .record = "set.json", .write_record = write_test_record};
+    rot_strip *strips = NULL;
+    size_t count = 0;
+
+    for (int fault = 0; fault < 3; ++fault) {
+        rot_status expected = ROT_ERR_IO;
+        cfg.record_context = new_record;
+        cfg.cancelled = NULL;
+        if (fault == 0) {
+            assert(mkdir(blocked, 0755) == 0);
+        } else if (fault == 1) {
+            cfg.record_context = NULL;
+            expected = ROT_ERR_NO_SPACE;
+        } else {
+            g_cancel_flag = false;
+            g_cancel_calls = 0;
+            cfg.cancelled = cancel_after_one;
+            expected = ROT_ERR_CANCELLED;
+        }
+        assert(rot_strips_write(&rs, &cfg, &strips, &count) == expected);
+        assert(count_dir_entries(sdir) == (fault == 0 ? 4U : 3U));
+        for (size_t i = 0; i < 3U; ++i) {
+            assert_file_text(sdir, names[i], names[i]);
+        }
+        (void)rmdir(blocked);
+    }
+
+    cfg.record_context = new_record;
+    cfg.cancelled = NULL;
+    assert(rot_strips_write(&rs, &cfg, &strips, &count) == ROT_OK);
+    assert(count >= 4U && count_dir_entries(sdir) == count + 1U);
+    assert_file_text(sdir, "set.json", "new");
+    assert_picture_matches(path[0], 64U, strips[0].y_end, px, false);
+    rot_strips_free(strips);
+    free(px);
+}
+
 static void test_strips(const char *dir) {
     /* Text page with static vertical dividers and unseen pixels -> blank_row cuts, unseen -> white. */
     uint32_t w = 400U;
@@ -732,15 +817,7 @@ static void test_strips(const char *dir) {
     free(dark);
 
     test_strips_fallback_and_cancel(dir);
-}
-
-static void write_bytes(const char *path, const uint8_t *data, size_t len) {
-    FILE *fp = fopen(path, "wb");
-    assert(fp != NULL);
-    if (len > 0U) {
-        assert(fwrite(data, 1U, len, fp) == len);
-    }
-    assert(fclose(fp) == 0);
+    test_strips_keep_earlier_set(dir);
 }
 
 static void test_malformed_files(const char *dir) {
