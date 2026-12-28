@@ -97,6 +97,10 @@ void rot_page_record_recent(rot_part_rec *part, int32_t x, int32_t y) {
     }
 }
 
+enum {
+    CELL_PIXELS = ROT_FIXED_CELL * ROT_FIXED_CELL,
+};
+
 typedef struct corr_accum {
     uint32_t n;
     uint32_t sum_a;
@@ -352,101 +356,177 @@ static inline void accum_moved_pixel(moved_cell_stats *s, uint8_t vc, uint8_t vp
     }
 }
 
-static inline void accum_static_contra(cell_metrics *m, uint8_t vc, uint32_t diff, uint32_t tol_strong) {
-    if (diff >= tol_strong) {
-        m->static_strong_px++;
+/* The pixels of one cell, without the rows of the view between them. */
+typedef struct cell_pixels {
+    uint8_t curr[CELL_PIXELS];
+    uint8_t prev[CELL_PIXELS];
+    uint8_t ref[CELL_PIXELS];
+    uint8_t back[CELL_PIXELS]; /* the current view where the content of this cell was one step before */
+    uint8_t seen[CELL_PIXELS]; /* all ones where the page has a pixel to compare with */
+    uint8_t same[CELL_PIXELS]; /* all ones where the last view looked the same */
+    uint32_t count;
+} cell_pixels;
+
+typedef struct cell_tolerance {
+    uint8_t same;
+    uint8_t contra;
+    uint8_t strong;
+} cell_tolerance;
+
+/* One picture of a cell against another. Pixels that contradict it although the view stands still are held. */
+typedef struct cell_side {
+    corr_accum corr;
+    uint32_t sum_diff;
+    uint32_t contra;
+    uint32_t held;
+    uint32_t held_strong;
+    uint8_t held_min;
+    uint8_t held_max;
+} cell_side;
+
+ROT_AVX2_CLONES
+static cell_side measure_cell_side(const cell_pixels *restrict cell, const uint8_t *restrict a,
+                                   const uint8_t *restrict b, const uint8_t *restrict keep, cell_tolerance tol) {
+    const uint32_t n = cell->count;
+    int16_t wide_a[CELL_PIXELS];
+    int16_t wide_b[CELL_PIXELS];
+    uint8_t kept = 0U;
+    uint8_t contra = 0U;
+    uint8_t held = 0U;
+    uint8_t strong = 0U;
+    corr_accum c = {.amin = 255U, .bmin = 255U};
+    cell_side side = {.held_min = 255U};
+    uint32_t sum_diff = 0U;
+    for (uint32_t i = 0U; i < n; ++i) {
+        uint8_t va = a[i] & keep[i];
+        uint8_t vb = b[i] & keep[i];
+        uint8_t diff = va > vb ? (uint8_t)(va - vb) : (uint8_t)(vb - va);
+        /* Tolerances are above zero, so a pixel that is not kept contradicts nothing. */
+        uint8_t is_contra = diff >= tol.contra ? UINT8_MAX : 0U;
+        uint8_t is_held = is_contra & cell->same[i];
+        uint8_t is_strong = diff >= tol.strong ? is_held : 0U;
+        kept = (uint8_t)(kept + (keep[i] & 1U));
+        contra = (uint8_t)(contra + (is_contra & 1U));
+        held = (uint8_t)(held + (is_held & 1U));
+        strong = (uint8_t)(strong + (is_strong & 1U));
+        sum_diff += diff;
+        wide_a[i] = va;
+        wide_b[i] = vb;
     }
-    if (vc < m->static_min) {
-        m->static_min = vc;
+    for (uint32_t i = 0U; i < n; ++i) {
+        uint8_t va = a[i] & keep[i];
+        uint8_t vb = b[i] & keep[i];
+        uint8_t low_a = a[i] | (uint8_t)~keep[i];
+        uint8_t low_b = b[i] | (uint8_t)~keep[i];
+        c.amin = low_a < c.amin ? low_a : c.amin;
+        c.amax = va > c.amax ? va : c.amax;
+        c.bmin = low_b < c.bmin ? low_b : c.bmin;
+        c.bmax = vb > c.bmax ? vb : c.bmax;
     }
-    if (vc > m->static_max) {
-        m->static_max = vc;
+    int32_t sums[5] = {0};
+    for (uint32_t i = 0U; i < n; ++i) {
+        sums[0] += wide_a[i];
+        sums[1] += wide_b[i];
+        sums[2] += wide_a[i] * wide_a[i];
+        sums[3] += wide_b[i] * wide_b[i];
+        sums[4] += wide_a[i] * wide_b[i];
+    }
+    for (uint32_t i = 0U; held > 0U && i < n; ++i) {
+        uint8_t diff = a[i] > b[i] ? (uint8_t)(a[i] - b[i]) : (uint8_t)(b[i] - a[i]);
+        if ((keep[i] & cell->same[i]) != 0U && diff >= tol.contra) {
+            side.held_min = cell->curr[i] < side.held_min ? cell->curr[i] : side.held_min;
+            side.held_max = cell->curr[i] > side.held_max ? cell->curr[i] : side.held_max;
+        }
+    }
+    c.n = kept;
+    c.sum_a = (uint32_t)sums[0];
+    c.sum_b = (uint32_t)sums[1];
+    c.sum_aa = (uint32_t)sums[2];
+    c.sum_bb = (uint32_t)sums[3];
+    c.sum_ab = (uint32_t)sums[4];
+    side.corr = c;
+    side.sum_diff = sum_diff;
+    side.contra = contra;
+    side.held = held;
+    side.held_strong = strong;
+    return side;
+}
+
+ROT_AVX2_CLONES
+static void measure_cell_view(cell_pixels *restrict cell, cell_tolerance tol, cell_metrics *restrict m) {
+    uint8_t same = 0U;
+    uint8_t glass = 0U;
+    uint32_t sum = 0U;
+    for (uint32_t i = 0U; i < cell->count; ++i) {
+        uint8_t vc = cell->curr[i];
+        uint8_t vp = cell->prev[i];
+        uint8_t diff = vc > vp ? (uint8_t)(vc - vp) : (uint8_t)(vp - vc);
+        uint8_t is_same = diff <= tol.same ? UINT8_MAX : 0U;
+        cell->same[i] = is_same;
+        cell->seen[i] = cell->seen[i] >= 2U ? UINT8_MAX : 0U;
+        same = (uint8_t)(same + (is_same & 1U));
+        glass = (uint8_t)(glass + (diff <= 14U ? 1U : 0U));
+        sum += diff;
+    }
+    m->pixels = cell->count;
+    m->same_px = same;
+    m->glass_same_px = glass;
+    m->sum_view_diff = sum;
+}
+
+static void copy_cell(uint8_t *restrict out, const uint8_t *restrict from, uint32_t stride, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0U; y < h; ++y) {
+        if (w == ROT_FIXED_CELL) {
+            memcpy(out + (size_t)y * ROT_FIXED_CELL, from + (size_t)y * stride, ROT_FIXED_CELL);
+        } else {
+            memcpy(out + (size_t)y * w, from + (size_t)y * stride, w);
+        }
     }
 }
 
-static void measure_and_scan_cell(const rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
-                                  uint32_t cy, int32_t dx, int32_t dy, bool exact, bool scan_moved, uint8_t page_bg,
-                                  cell_metrics *out_m, moved_cell_stats *out_s) {
-    uint32_t x0 = cx * ROT_FIXED_CELL;
-    uint32_t y0 = cy * ROT_FIXED_CELL;
-    uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
-    uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
-    uint32_t tol_same = exact ? 0U : 6U;
-    uint32_t tol_contra = exact ? 6U : 22U;
-    uint32_t tol_strong = exact ? 16U : 24U;
+static cell_metrics measure_cell(const rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
+                                 uint32_t cy, int32_t dx, int32_t dy, bool exact) {
+    const uint32_t x0 = cx * ROT_FIXED_CELL;
+    const uint32_t y0 = cy * ROT_FIXED_CELL;
+    const uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+    const uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+    const uint32_t w = x1 - x0;
+    const uint32_t h = y1 - y0;
+    const cell_tolerance tol =
+        exact ? (cell_tolerance){.same = 0U, .contra = 6U, .strong = 16U} : (cell_tolerance){6U, 22U, 24U};
+    cell_metrics m = {.bdx = dx, .bdy = dy};
+    m.use_bwd = find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &m.bdx, &m.bdy);
 
-    int32_t bdx = dx;
-    int32_t bdy = dy;
-    bool use_bwd = find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &bdx, &bdy);
-    cell_metrics m = {
-        .fwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
-        .bwd = {.amin = 255U, .amax = 0U, .bmin = 255U, .bmax = 0U},
-        .bdx = bdx,
-        .bdy = bdy,
-        .use_bwd = use_bwd,
-        .static_min = 255U,
-    };
+    const size_t off = (size_t)y0 * page->width + x0;
+    cell_pixels cell;
+    cell.count = w * h;
+    copy_cell(cell.curr, page->curr_plane.luma + off, page->width, w, h);
+    copy_cell(cell.prev, page->prev_plane.luma + off, page->width, w, h);
+    copy_cell(cell.ref, page->ref_plane.luma + off, page->width, w, h);
+    copy_cell(cell.seen, page->ref_qual + off, page->width, w, h);
+    measure_cell_view(&cell, tol, &m);
 
-    int64_t sx0 = (int64_t)x0 + (int64_t)dx;
-    int64_t sy0 = (int64_t)y0 + (int64_t)dy;
-    bool has_prev_sh = scan_moved && sx0 >= 0 && sy0 >= 0 && sx0 + (int64_t)(x1 - x0) <= (int64_t)page->width &&
-                       sy0 + (int64_t)(y1 - y0) <= (int64_t)page->height;
-    moved_cell_stats s = {
-        .has_prev = has_prev_sh, .min_diff_q = 255U, .min_strong_q = 255U, .cmin = 255U, .rmin = 255U};
-
-    for (uint32_t y = y0; y < y1; ++y) {
-        size_t off = (size_t)y * page->width;
-        const uint8_t *pc = page->curr_plane.luma + off;
-        const uint8_t *pp = page->prev_plane.luma + off;
-        const uint8_t *pr = page->ref_plane.luma + off;
-        const uint8_t *pq = page->ref_qual + off;
-        const uint8_t *pb = use_bwd ? page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)bdy) * page->width : NULL;
-        const uint8_t *psh =
-            has_prev_sh ? page->prev_plane.luma + (size_t)((int64_t)y + (int64_t)dy) * page->width : NULL;
-        for (uint32_t x = x0; x < x1; ++x) {
-            uint8_t vc = pc[x];
-            uint8_t vp = pp[x];
-            uint32_t dv = abs_diff_u8(vc, vp);
-            bool is_same = dv <= tol_same;
-            m.pixels++;
-            m.sum_view_diff += dv;
-            m.same_px += is_same ? 1U : 0U;
-            m.glass_same_px += dv <= 14U ? 1U : 0U;
-            uint8_t qv = pq[x];
-            if (qv >= 2U) {
-                uint8_t vr = pr[x];
-                uint32_t dr = abs_diff_u8(vc, vr);
-                m.valid_fwd++;
-                m.sum_fwd_diff += dr;
-                corr_add(&m.fwd, vc, vr);
-                if (dr >= tol_contra) {
-                    m.fwd_contra_px++;
-                    if (is_same) {
-                        m.static_fwd_px++;
-                        accum_static_contra(&m, vc, dr, tol_strong);
-                    }
-                }
-                if (scan_moved) {
-                    uint8_t vp_sh = has_prev_sh ? psh[(size_t)((int64_t)x + (int64_t)dx)] : 0U;
-                    accum_moved_pixel(&s, vc, vp, vr, qv, vp_sh, page_bg);
-                }
-            }
-            if (use_bwd) {
-                uint8_t vb = pb[(size_t)((int64_t)x - (int64_t)bdx)];
-                uint32_t db = abs_diff_u8(vp, vb);
-                m.sum_bwd_diff += db;
-                corr_add(&m.bwd, vp, vb);
-                if (is_same && db >= tol_contra) {
-                    m.static_bwd_px++;
-                    accum_static_contra(&m, vc, db, tol_strong);
-                }
-            }
-        }
+    cell_side fwd = measure_cell_side(&cell, cell.curr, cell.ref, cell.seen, tol);
+    cell_side bwd = {.corr = {.amin = 255U, .bmin = 255U}, .held_min = 255U};
+    if (m.use_bwd) {
+        uint8_t all[CELL_PIXELS];
+        memset(all, UINT8_MAX, sizeof all);
+        size_t from = (size_t)((int64_t)y0 - m.bdy) * page->width + (size_t)((int64_t)x0 - m.bdx);
+        copy_cell(cell.back, page->curr_plane.luma + from, page->width, w, h);
+        bwd = measure_cell_side(&cell, cell.prev, cell.back, all, tol);
     }
-    *out_m = m;
-    if (out_s != NULL) {
-        *out_s = s;
-    }
+    m.fwd = fwd.corr;
+    m.bwd = bwd.corr;
+    m.valid_fwd = fwd.corr.n;
+    m.fwd_contra_px = fwd.contra;
+    m.static_fwd_px = fwd.held;
+    m.static_bwd_px = bwd.held;
+    m.static_strong_px = fwd.held_strong + bwd.held_strong;
+    m.sum_fwd_diff = fwd.sum_diff;
+    m.sum_bwd_diff = bwd.sum_diff;
+    m.static_min = fwd.held_min < bwd.held_min ? fwd.held_min : bwd.held_min;
+    m.static_max = fwd.held_max > bwd.held_max ? fwd.held_max : bwd.held_max;
+    return m;
 }
 
 static uint8_t cell_max_view_qual(const rot_page *page, uint32_t cx, uint32_t cy) {
@@ -1170,9 +1250,7 @@ static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, 
                 continue;
             }
             bool on_edge = edge_y || cx == 0U || cx + 1U == page->cells_w;
-            cell_metrics m = {0};
-            moved_cell_stats s = {0};
-            measure_and_scan_cell(page, part, x, y, cx, cy, dx, dy, exact, exact, page_bg, &m, &s);
+            cell_metrics m = measure_cell(page, part, x, y, cx, cy, dx, dy, exact);
             bool fwd_true_fade = false;
             bool curr_faded = false;
             bool curr_is_bg = false;
@@ -1190,6 +1268,8 @@ static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, 
             } else if (exact) {
                 uint32_t x0 = cx * ROT_FIXED_CELL;
                 uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+                corr_accum fwd = {0};
+                moved_cell_stats s = scan_moved_cell(page, x0, y0, x1, y1, dx, dy, page_bg, &fwd);
                 st = apply_moved_cell_policy(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &s, fwd_true_fade,
                                              curr_faded, curr_is_bg, row_has_fixed, io_shielded);
                 if (st != ROT_OK) {
