@@ -199,8 +199,9 @@ static void draw(rot_canvas *c) {
 static void caption(rot_canvas *c, float progress) {
     rot_shelf_box b = c->l->hint;
     int folded = (int)roundf((float)b.w * progress);
-    c->clip[0] = (int)roundf((float)(b.x + (c->l->left ? 0 : folded)) * c->scale);
-    c->clip[2] = (int)roundf((float)(b.x + b.w - (c->l->left ? folded : 0)) * c->scale);
+    int left = b.x + (c->l->left ? 0 : folded);
+    c->clip[0] = (int)roundf((float)left * c->scale);
+    c->clip[2] = (int)roundf((float)(left + b.w - folded) * c->scale) - c->clip[0];
     c->clip[3] = (int)roundf((float)c->l->height * c->scale);
     snprintf(c->hint, sizeof c->hint, c->m->count == 1 ? "Drag to take this picture" : "Drag to take all %s",
              c->number);

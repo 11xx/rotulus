@@ -1083,7 +1083,32 @@ static void skins(void) {
     free(items);
 }
 
+/* The tip folds away at the side of the pile, so what is left of it ends where it always ended. */
+static void folding(void) {
+    char why[128];
+    umber *core = umber_open(NULL, rot_spines.faces, rot_spines.fonts, why, sizeof why);
+    assert(core);
+    const char *corners[] = {"top-left", "bottom-right"};
+    rot_shelf_model m = {.skin = &rot_spines, .count = 2, .expanded = true};
+    rot_item items[2] = {{.record = json_object()}};
+    items[1].record = items[0].record;
+    m.items = items;
+    for (int i = 0; i < 2 * 11; i++) {
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1280, 720, corners[i % 2]);
+        rot_canvas c = {.scale = i % 3 ? 1.25f : 2, .core = core, .l = &l, .m = &m, .number = "2"};
+        float left = (float)l.hint.x * c.scale, right = (float)(l.hint.x + l.hint.w) * c.scale;
+        float folded = (float)l.hint.w * (float)(i / 2) / 10 * c.scale;
+        rot_spines.caption(&c, (float)(i / 2) / 10);
+        assert(fabsf((float)c.clip[0] - (l.left ? left : left + folded)) <= 2);
+        assert(fabsf((float)(c.clip[0] + c.clip[2]) - (l.left ? right - folded : right)) <= 2);
+    }
+    json_decref(items[0].record);
+    umber_close(core);
+}
+
 int main(void) {
+    folding();
     hint_clock();
     skins();
     ground();
