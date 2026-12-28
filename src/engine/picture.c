@@ -71,7 +71,7 @@ static void png_read_silent_warning(png_structp png, png_const_charp msg) {
     (void)msg;
 }
 
-static rot_status pread_all(int fd, uint8_t *dst, size_t len, off_t off) {
+rot_status rot_spill_read(int fd, uint8_t *dst, size_t len, off_t off) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = pread(fd, dst + done, len - done, off + (off_t)done);
@@ -89,7 +89,7 @@ static rot_status pread_all(int fd, uint8_t *dst, size_t len, off_t off) {
     return ROT_OK;
 }
 
-static rot_status pwrite_all(int fd, const uint8_t *src, size_t len, off_t off) {
+rot_status rot_spill_write(int fd, const uint8_t *src, size_t len, off_t off) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = pwrite(fd, src + done, len - done, off + (off_t)done);
@@ -124,7 +124,7 @@ static rot_status mkdir_parents(char *path) {
     return ROT_OK;
 }
 
-static rot_status open_spill_file(uint64_t total_bytes, int *out_fd) {
+rot_status rot_spill_open(uint64_t total_bytes, int *out_fd) {
     const char *xdg = getenv("XDG_CACHE_HOME");
     const char *home = getenv("HOME");
     size_t cap = 0;
@@ -210,7 +210,7 @@ static rot_status picture_alloc_storage(rot_picture *pic, uint32_t width, uint32
         }
         return ROT_OK;
     }
-    return open_spill_file(total, &pic->spill_fd);
+    return rot_spill_open(total, &pic->spill_fd);
 }
 
 static bool row_has_transparent(const uint8_t *rgba, uint32_t width) {
@@ -268,7 +268,7 @@ static rot_status read_png_to_spill(png_structp png, png_read_ctx *ctx, int pass
             size_t bytes = (size_t)rows * row_stride;
             off_t off = (off_t)((uint64_t)y0 * (uint64_t)row_stride);
             if (p > 0) {
-                rot_status st = pread_all(pic->spill_fd, ctx->band_buf, bytes, off);
+                rot_status st = rot_spill_read(pic->spill_fd, ctx->band_buf, bytes, off);
                 if (st != ROT_OK) {
                     return st;
                 }
@@ -280,7 +280,7 @@ static rot_status read_png_to_spill(png_structp png, png_read_ctx *ctx, int pass
                     pic->has_unseen = true;
                 }
             }
-            rot_status st = pwrite_all(pic->spill_fd, ctx->band_buf, bytes, off);
+            rot_status st = rot_spill_write(pic->spill_fd, ctx->band_buf, bytes, off);
             if (st != ROT_OK) {
                 return st;
             }
@@ -393,7 +393,7 @@ static rot_status jxl_band_flush(jxl_read_ctx *ctx) {
     uint32_t y0 = ctx->cur_band * ctx->band_rows;
     uint32_t rows = (pic->height - y0 < ctx->band_rows) ? (pic->height - y0) : ctx->band_rows;
     off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
-    rot_status st = pwrite_all(pic->spill_fd, ctx->band_buf, (size_t)rows * pic->row_stride, off);
+    rot_status st = rot_spill_write(pic->spill_fd, ctx->band_buf, (size_t)rows * pic->row_stride, off);
     ctx->band_touched[ctx->cur_band >> 3U] |= (uint8_t)(1U << (ctx->cur_band & 7U));
     ctx->has_band = false;
     return st;
@@ -413,7 +413,7 @@ static rot_status jxl_band_select(jxl_read_ctx *ctx, uint32_t band) {
     size_t bytes = (size_t)rows * pic->row_stride;
     if ((ctx->band_touched[band >> 3U] & (1U << (band & 7U))) != 0U) {
         off_t off = (off_t)((uint64_t)y0 * (uint64_t)pic->row_stride);
-        st = pread_all(pic->spill_fd, ctx->band_buf, bytes, off);
+        st = rot_spill_read(pic->spill_fd, ctx->band_buf, bytes, off);
         if (st != ROT_OK) {
             return st;
         }
@@ -594,11 +594,11 @@ static rot_status picture_read_rows(void *context, uint32_t y, uint32_t rows, ui
     }
     if (stride == pic->row_stride) {
         off_t off = (off_t)((uint64_t)y * (uint64_t)pic->row_stride);
-        return pread_all(pic->spill_fd, rgba, (size_t)rows * pic->row_stride, off);
+        return rot_spill_read(pic->spill_fd, rgba, (size_t)rows * pic->row_stride, off);
     }
     for (uint32_t i = 0; i < rows; ++i) {
         off_t off = (off_t)((uint64_t)(y + i) * (uint64_t)pic->row_stride);
-        rot_status st = pread_all(pic->spill_fd, rgba + (size_t)i * stride, pic->row_stride, off);
+        rot_status st = rot_spill_read(pic->spill_fd, rgba + (size_t)i * stride, pic->row_stride, off);
         if (st != ROT_OK) {
             return st;
         }

@@ -26,8 +26,8 @@ PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
 PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
 PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
-PKG_JXL_CFLAGS := $(shell pkg-config --cflags libjxl libjxl_threads)
-PKG_JXL_LIBS := $(shell pkg-config --libs libjxl libjxl_threads)
+PKG_JXL_CFLAGS := $(shell pkg-config --cflags libjxl)
+PKG_JXL_LIBS := $(shell pkg-config --libs libjxl)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
@@ -82,6 +82,8 @@ SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
 LIB_BASE_SRCS = src/image.c
 LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/prefix_code.c \
+	src/engine/jxl_encode.c src/engine/jxl_group.c src/engine/jxl_predict.c src/engine/jxl_difference.c \
+	src/engine/jxl_match.c src/engine/jxl_tree.c src/engine/jxl_ans.c src/engine/jxl_entropy.c \
 	src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
 LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
 	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
@@ -118,8 +120,7 @@ build/rotulus build/rotulus.asan build/test_shelf build/shelf/rotulus: build/pro
 
 # The command loads these libraries when it first calls them. src/lazy_*.c stand in for them in its link.
 soname = '"$(shell objdump -p $$(pkg-config --variable=libdir $(1))/$(1).so | awk '/SONAME/ { print $$2 }')"'
-LAZY_CFLAGS := -DROT_SONAME_JXL=$(call soname,libjxl) -DROT_SONAME_JXL_THREADS=$(call soname,libjxl_threads) \
-	-DROT_SONAME_CRYPTO=$(call soname,libcrypto)
+LAZY_CFLAGS := -DROT_SONAME_JXL=$(call soname,libjxl) -DROT_SONAME_CRYPTO=$(call soname,libcrypto)
 LAZY_SRCS = src/lazy.c src/lazy_codecs.c
 CLI_LINK_LIBS = -Wl,--as-needed $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 jansson) $(PKG_WL_LIBS) $(PKG_USH_LIBS) \
 	-lm -ldl -lpthread
@@ -281,7 +282,7 @@ build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/ro
 	$(AR) rcs $@ $^
 
 build/rotulus.pc: Makefile VERSION | build/lib
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
 build/proto/presentation-time.c build/proto/presentation-time-client-protocol.h &: $(WL_PROTO_DIR)/stable/presentation-time/presentation-time.xml | build/proto
 	wayland-scanner client-header $< build/proto/presentation-time-client-protocol.h
@@ -417,7 +418,7 @@ install: build/rotulus build/librotulus.a build/rotulus.pc
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl libjxl_threads\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 libjxl\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
 	chmod 0644 $(PREFIX)/lib/pkgconfig/rotulus.pc
 
 clean:

@@ -55,7 +55,7 @@ Use dotted names, for example `rotulus config set capture.copy path` and `rotulu
 
 Without `-o`, permanent files go to `output.directory` or, when unset, `~/Pictures/Screenshots`. Names follow `rotulus-YYYYMMDD-HHMMSS-<kind>.<ext>`. The file is claimed exclusively with `O_CREAT | O_EXCL`, adding `-2`, `-3` and so on before the extension to prevent collisions.
 
-When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL where the lossless encoder reaches a strong compression profile within its memory cap and PNG where it would fall back to minimal effort (very large pages, or wide pages with unseen areas). Standard output (`-`) always writes PNG.
+When `--format` and `[output].format` are `auto` and the output path does not name `.png` or `.jxl`, `rotulus` delegates to `rot_picture_format`, picking JPEG XL except for very large pages and wide pages with unseen areas, which become PNG. Standard output (`-`) always writes PNG.
 
 ## Screenshots and recent pictures
 
@@ -273,4 +273,4 @@ Notes:
 
 ## Static Library (`librotulus.a` / `rotulus.pc`)
 
-`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `libjxl`, `libjxl_threads`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not pull in `wayland-client`.
+`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `libjxl`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not pull in `wayland-client`.
