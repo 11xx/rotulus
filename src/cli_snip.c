@@ -2,6 +2,7 @@
 #include "cli_snip.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,7 +121,57 @@ static rot_status clean_selection(rot_screen_stream *stream, rot_frame *frame, r
     }
 }
 
-static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *item, rot_image *preview, bool *show) {
+/* Work that a capture needs later and that runs beside the drag. */
+typedef struct ahead {
+    const rot_config *cfg;
+    pthread_t connect, tidy;
+    bool connecting, tidying;
+    rot_wl_capture *wl;
+} ahead;
+
+static void *connect_ahead(void *data) {
+    ahead *a = data;
+    (void)rot_wl_open(&a->wl);
+    return NULL;
+}
+
+static void *tidy_ahead(void *data) {
+    ahead *a = data;
+    rot_digest_prepare();
+    rot_store_sweep(a->cfg);
+    return NULL;
+}
+
+static void start_tidy(ahead *a) {
+    a->tidying = pthread_create(&a->tidy, NULL, tidy_ahead, a) == 0;
+}
+
+static void on_press(void *data) {
+    ahead *a = data;
+    a->connecting = pthread_create(&a->connect, NULL, connect_ahead, a) == 0;
+    start_tidy(a);
+}
+
+static rot_wl_capture *finish_connect(ahead *a) {
+    if (a->connecting) {
+        pthread_join(a->connect, NULL);
+        a->connecting = false;
+    }
+    if (!a->wl) {
+        (void)rot_wl_open(&a->wl);
+    }
+    return a->wl;
+}
+
+static void finish_tidy(ahead *a) {
+    if (a->tidying) {
+        pthread_join(a->tidy, NULL);
+        a->tidying = false;
+    }
+}
+
+static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_image *preview, bool *show) {
+    const rot_config *cfg = work->cfg;
     rot_screen_stream_config scfg = {0};
     rot_selector *selector = NULL;
     bool interactive = !opts->geometry && !opts->monitor && !opts->screen;
@@ -128,17 +179,24 @@ static int capture(const rot_cli_opts *opts, const rot_config *cfg, rot_item *it
     int rc = 0;
     if (interactive) {
         char buf[128];
-        rc = rot_select_region(opts, cfg, buf, sizeof buf, &scfg.region, &selector);
+        rc = rot_select_region(opts, cfg, buf, sizeof buf, &scfg.region, &selector,
+                               &(rot_select_hook){.pressed = on_press, .data = work});
         if (rc != 0) {
             rot_shelf_release(shelf);
+            if (work->connecting) {
+                rot_wl_close(finish_connect(work));
+            }
             return rc;
         }
     } else if (opts->geometry && !rot_cli_parse_geometry(opts->geometry, &scfg.region)) {
         fprintf(stderr, "rotulus: invalid geometry\n");
         return 2;
     }
-    rot_wl_capture *wl = NULL;
-    if (rot_wl_open(&wl) != ROT_OK) {
+    if (!work->tidying) {
+        start_tidy(work);
+    }
+    rot_wl_capture *wl = finish_connect(work);
+    if (!wl) {
         fprintf(stderr, "rotulus: could not connect to Wayland display\n");
         rot_selector_close(selector);
         rot_shelf_release(shelf);
@@ -211,14 +269,16 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
             return 2;
         }
     }
-    rot_store_sweep(cfg);
     rot_sig_install();
     rot_item item = {0};
     rot_image preview = {0};
     bool show = false;
-    int rc = capture(opts, cfg, &item, &preview, &show);
+    ahead work = {.cfg = cfg};
+    int rc = capture(opts, &work, &item, &preview, &show);
     rot_sig_close();
+    finish_tidy(&work);
     if (!item.record) {
+        rot_store_sweep(cfg);
         return rc;
     }
     if (item.id[0] && show) {
@@ -233,16 +293,18 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
         }
         (void)rot_clipboard_copy(&item, mode, true);
     }
-    if (opts->notify_set ? opts->notify : cfg->capture_notify) {
-        rot_notify_snip();
-    }
     if (opts->save && rc == 0 && !rot_recent_save(cfg, &item, NULL)) {
         fprintf(stderr, "rotulus: permanent save failed, temporary picture retained\n");
         rc = 2;
     }
+    bool notify = opts->notify_set ? opts->notify : cfg->capture_notify;
     if (opts->text) {
+        if (notify) {
+            rot_notify_snip();
+        }
         int text_rc = rot_cmd_text(opts, cfg, &item);
         json_decref(item.record);
+        rot_store_sweep(cfg);
         return text_rc ? text_rc : rc;
     }
     if (opts->print_json) {
@@ -254,7 +316,15 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
         puts(item.path);
     }
     json_decref(item.record);
-    return fflush(stdout) == 0 && !ferror(stdout) ? rc : 2;
+    rc = fflush(stdout) == 0 && !ferror(stdout) ? rc : 2;
+    if (notify) {
+        rot_notify_snip();
+    }
+    /* A pile that shows the picture has swept the store to find it. */
+    if (!show) {
+        rot_store_sweep(cfg);
+    }
+    return rc;
 }
 
 bool rot_prepare_replace(rot_cli_opts *opts, const rot_config *cfg, rot_origin *origin) {

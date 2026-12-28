@@ -125,6 +125,7 @@ def select(pointer, table, binary, size, label):
     captured = when(log, "frame destroy", release)
     published = when(log, "published", release)
     table.add(binary, f"{label} release to dimming gone", ms(gone, release))
+    table.add(binary, f"{label} dimming gone to frame asked for", ms(when(log, "frame capture", release), gone))
     table.add(binary, f"{label} dimming gone to frame", ms(captured, gone))
     table.add(binary, f"{label} frame to published", ms(published, captured))
     table.add(binary, f"{label} release to published", ms(published, release))

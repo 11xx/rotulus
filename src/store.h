@@ -40,6 +40,8 @@ static inline bool rot_item_can_scroll(const rot_item *item) {
 }
 
 bool rot_digest_file(const char *file, char digest[65], int64_t *bytes);
+/* Loads what the first digest needs. */
+void rot_digest_prepare(void);
 
 /* The open store holds the directory lock. Item pointers are borrowed until close. */
 bool rot_store_open(rot_store *store, const rot_config *cfg);

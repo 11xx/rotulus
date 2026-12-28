@@ -394,6 +394,11 @@ rot_item *rot_store_find(rot_store *store, const char *id) {
     return NULL;
 }
 
+void rot_digest_prepare(void) {
+    SHA256_CTX ctx;
+    (void)SHA256_Init(&ctx);
+}
+
 bool rot_digest_file(const char *file, char digest[65], int64_t *bytes) {
     FILE *fp = fopen(file, "rb");
     if (!fp) {

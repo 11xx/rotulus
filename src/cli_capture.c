@@ -326,7 +326,7 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
         }
     } else if (!opts->monitor && !opts->screen) {
         shelf = rot_shelf_select();
-        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
+        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector, NULL);
         if (selection != 0) {
             rc = selection;
             goto done;
@@ -798,7 +798,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
             goto cleanup;
         }
         shelf = rot_shelf_select();
-        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector);
+        int selection = rot_select_region(opts, cfg, geom_buf, sizeof geom_buf, &rect, &selector, NULL);
         if (selection != 0) {
             rc = selection;
             goto cleanup;

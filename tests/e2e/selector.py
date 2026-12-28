@@ -194,9 +194,11 @@ def check_cost(pointer):
     with log.open("w") as stderr:
         app = start("snip", "--copy", "none", stderr=stderr, env=dict(os.environ, WAYLAND_DEBUG="client"))
     time.sleep(0.2)
+    before = log.read_text().count("get_registry")
     pointer.event(2, 272, 1)
     time.sleep(0.2)
     begin = len(log.read_text().splitlines())
+    assert log.read_text().count("get_registry") == before + 1, "the press opened no capture connection"
     moves = 400
     for i in range(moves):
         pointer.position(120 + i, 100 + i)

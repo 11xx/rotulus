@@ -71,6 +71,7 @@ struct rot_selector {
     point anchor, tip;
     rot_rect region;
     ush_font_set fonts;
+    rot_select_hook hook;
     size_t hovered; /* The output under the pointer, or count before it enters one. */
 };
 
@@ -513,6 +514,10 @@ static bool select_and_clear(rot_selector *s) {
         return false;
     }
     while (s->state == HOVER || s->state == DRAG) {
+        if (s->state == DRAG && s->hook.pressed) {
+            s->hook.pressed(s->hook.data);
+            s->hook.pressed = NULL;
+        }
         if (!draw_changes(s) || (s->hovered < s->count && !open_label(s, s->hovered))) {
             return false;
         }
@@ -542,10 +547,13 @@ static bool select_and_clear(rot_selector *s) {
 }
 
 int rot_select_region(const rot_cli_opts *opts, const rot_config *cfg, char *geometry, size_t cap, rot_rect *out,
-                      rot_selector **selector) {
+                      rot_selector **selector, const rot_select_hook *hook) {
     rot_selector *s = calloc(1, sizeof *s);
     if (!s) {
         return 2;
+    }
+    if (hook) {
+        s->hook = *hook;
     }
     if (cfg->select_slurp || !connect_layer(s)) {
         rot_selector_close(s);

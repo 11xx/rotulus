@@ -173,7 +173,11 @@ def check_default(pointer):
             env=dict(os.environ, PATH=helpers), capture_output=True, check=True,
         )
         assert b"wl-copy not found" in missing.stderr
-        assert Path("notification").read_text().strip() == "--app-name=rotulus Picture captured"
+        end = time.monotonic() + 3
+        while not (sent := Path("notification")).exists() or not sent.read_text():
+            assert time.monotonic() < end, "no notification"
+            time.sleep(0.01)
+        assert sent.read_text().strip() == "--app-name=rotulus Picture captured"
         Path("notification").unlink()
         untouched()
     rot("recent", "clear")

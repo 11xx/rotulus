@@ -12,11 +12,8 @@
 
 #include "cli_opts.h"
 
-static bool run_helper(int input, rot_copy_mode mode, const char *path) {
+static pid_t start_helper(int input, rot_copy_mode mode, const char *path) {
     pid_t pid = fork();
-    if (pid < 0) {
-        return false;
-    }
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
         if (devnull < 0 || dup2(input >= 0 ? input : devnull, STDIN_FILENO) < 0 || dup2(devnull, STDOUT_FILENO) < 0 ||
@@ -37,6 +34,14 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
         }
         _exit(errno == ENOENT ? 127 : 126);
     }
+    return pid;
+}
+
+static bool run_helper(int input, rot_copy_mode mode, const char *path) {
+    pid_t pid = start_helper(input, mode, path);
+    if (pid < 0) {
+        return false;
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -46,10 +51,8 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         return true;
     }
-    if (mode != ROT_COPY_NONE) {
-        fprintf(stderr, "rotulus: nothing copied (%s)\n",
-                WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH" : "wl-copy failed");
-    }
+    fprintf(stderr, "rotulus: nothing copied (%s)\n",
+            WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH" : "wl-copy failed");
     return false;
 }
 
@@ -66,7 +69,7 @@ bool rot_clipboard_text(const char *text) {
 }
 
 void rot_notify_snip(void) {
-    (void)run_helper(-1, ROT_COPY_NONE, NULL);
+    (void)start_helper(-1, ROT_COPY_NONE, NULL);
 }
 
 static bool offer(const rot_item *item, rot_copy_mode mode) {
