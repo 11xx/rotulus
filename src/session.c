@@ -166,15 +166,13 @@ static bool session_info_alive(const rot_session_info *info) {
     }
     char state = '\0';
     uint64_t ticks = 0U;
-    if (read_proc_stat_info(info->pid, &state, info->has_proc_start ? &ticks : NULL)) {
-        if (state == 'Z' || state == 'X') {
-            return false;
-        }
-        if (info->has_proc_start && ticks != info->proc_start_ticks) {
-            return false;
-        }
+    if (!read_proc_stat_info(info->pid, &state, info->has_proc_start ? &ticks : NULL)) {
+        return !info->has_proc_start;
     }
-    return true;
+    if (state == 'Z' || state == 'X') {
+        return false;
+    }
+    return !info->has_proc_start || ticks == info->proc_start_ticks;
 }
 
 static void skip_ws(const char *s, size_t len, size_t *pos) {
@@ -575,8 +573,14 @@ bool rot_session_parse_json(const char *json, size_t len, rot_session_info *out)
     }
     for (;;) {
         char key[64];
+        size_t key_start = pos;
         if (!parse_json_string(json, len, &pos, key, sizeof key)) {
-            return false;
+            /* A name that this buffer cannot hold is none that is known here. */
+            key[0] = '\0';
+            pos = key_start;
+            if (!skip_json_string(json, len, &pos)) {
+                return false;
+            }
         }
         skip_ws(json, len, &pos);
         if (pos >= len || json[pos] != ':') {
@@ -838,10 +842,7 @@ static void unlink_session_files_locked(const char *dir) {
     }
 }
 
-static rot_session_result read_active_locked(const char *dir, rot_session_info *out_info, bool *out_from_json) {
-    if (out_from_json != NULL) {
-        *out_from_json = false;
-    }
+static rot_session_result read_active_locked(const char *dir, rot_session_info *out_info) {
     char json_path[ROT_SESSION_PATH_CAP];
     char pid_path[ROT_SESSION_PATH_CAP];
     if (!join_path(dir, "session.json", json_path, sizeof json_path) ||
@@ -855,23 +856,15 @@ static rot_session_result read_active_locked(const char *dir, rot_session_info *
     if (rjs == READ_FILE_IO_ERR) {
         return ROT_SESSION_ERR_IO;
     }
-    if (rjs == READ_FILE_OK) {
+    if (rjs != READ_FILE_MISSING) {
+        /* The PID beside a record that says nothing or names a dead process may belong to anyone by now. */
         rot_session_info info = {0};
-        if (rot_session_parse_json(buf, len, &info)) {
-            if (session_info_alive(&info)) {
-                *out_info = info;
-                if (out_from_json != NULL) {
-                    *out_from_json = true;
-                }
-                return ROT_SESSION_OK;
-            }
-            (void)unlink(json_path);
-            (void)unlink(pid_path);
-            return ROT_SESSION_NONE;
+        if (rjs == READ_FILE_OK && rot_session_parse_json(buf, len, &info) && session_info_alive(&info)) {
+            *out_info = info;
+            return ROT_SESSION_OK;
         }
-        (void)unlink(json_path);
-    } else if (rjs == READ_FILE_TOO_LARGE) {
-        (void)unlink(json_path);
+        unlink_session_files_locked(dir);
+        return ROT_SESSION_NONE;
     }
 
     int64_t mtime_ms = 0;
@@ -969,7 +962,7 @@ rot_session_result rot_session_claim_at(const char *dir, const char *phase, cons
     }
 
     rot_session_info existing = {0};
-    rot_session_result rd = read_active_locked(resolved, &existing, NULL);
+    rot_session_result rd = read_active_locked(resolved, &existing);
     if (rd == ROT_SESSION_OK) {
         if (out_conflict_pid != NULL) {
             *out_conflict_pid = existing.pid;
@@ -1090,7 +1083,7 @@ rot_session_result rot_session_read_at(const char *dir, rot_session_info *out_in
     if (!lock_session_dir(resolved, false, &lock_fd, &missing_dir)) {
         return missing_dir ? ROT_SESSION_NONE : ROT_SESSION_ERR_IO;
     }
-    rot_session_result res = read_active_locked(resolved, out_info, NULL);
+    rot_session_result res = read_active_locked(resolved, out_info);
     unlock_session_dir(lock_fd);
     return res;
 }
@@ -1109,7 +1102,7 @@ rot_session_result rot_session_signal_at(const char *dir, int sig, pid_t *out_pi
         return missing_dir ? ROT_SESSION_NONE : ROT_SESSION_ERR_IO;
     }
     rot_session_info info = {0};
-    rot_session_result res = read_active_locked(resolved, &info, NULL);
+    rot_session_result res = read_active_locked(resolved, &info);
     if (res != ROT_SESSION_OK) {
         unlock_session_dir(lock_fd);
         return res;

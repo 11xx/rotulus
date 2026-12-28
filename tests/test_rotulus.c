@@ -176,6 +176,7 @@ static int run_rotulus_cli_env(const char *xdg_dir, const char *cache_dir, const
         assert(dup2(err_fd, STDERR_FILENO) >= 0);
         close(out_fd);
         close(err_fd);
+        alarm(60);
         execv(rotulus_bin_path(), exec_argv);
         _exit(127);
     }
@@ -1086,6 +1087,53 @@ static void test_session_esrch_cleanup(void) {
     rmdir(xdg_tmpl);
 }
 
+/* A record that names another process, or none, must not lend its credit to the PID beside it. */
+static void test_session_pid_needs_its_record(void) {
+    char xdg_tmpl[] = "/tmp/rotulus-sess-pid-XXXXXX";
+    assert(mkdtemp(xdg_tmpl) != NULL);
+    char rot_dir[512], json_path[640], pid_path[640];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", xdg_tmpl);
+    snprintf(json_path, sizeof json_path, "%s/session.json", rot_dir);
+    snprintf(pid_path, sizeof pid_path, "%s/session.pid", rot_dir);
+    assert(mkdir(rot_dir, 0700) == 0);
+
+    char long_key[200];
+    memset(long_key, 'x', sizeof long_key - 1U);
+    long_key[sizeof long_key - 1U] = '\0';
+    char own_pid[32], reused[640], live[640];
+    snprintf(own_pid, sizeof own_pid, "%ld\n", (long)getpid());
+    snprintf(reused, sizeof reused,
+             "{\"schema\":\"rotulus/session-1\",\"pid\":%ld,\"phase\":\"capturing\",\"starttime\":1,\"%s\":123}",
+             (long)getpid(), long_key);
+    snprintf(live, sizeof live, "{\"schema\":\"rotulus/session-1\",\"%s\":[],\"pid\":%ld,\"phase\":\"capturing\"}",
+             long_key, (long)getpid());
+
+    struct sigaction sa = {0}, old = {0};
+    sa.sa_handler = test_on_signal;
+    sigemptyset(&sa.sa_mask);
+    assert(sigaction(SIGUSR1, &sa, &old) == 0);
+    g_test_last_sig = 0;
+    const char *stale[] = {reused, "{\"schema\":\"rotulus/session-1\",\"pid\":", "", "{}"};
+    for (size_t i = 0U; i < sizeof stale / sizeof *stale; ++i) {
+        write_text_file(json_path, stale[i]);
+        write_text_file(pid_path, own_pid);
+        assert(rot_session_signal_at(rot_dir, SIGUSR1, NULL) == ROT_SESSION_NONE);
+        assert(g_test_last_sig == 0 && !file_exists(json_path) && !file_exists(pid_path));
+    }
+    write_text_file(json_path, live);
+    rot_session_info info = {0};
+    assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK && info.pid == getpid());
+    assert(unlink(json_path) == 0);
+
+    /* The PID alone still stands for a session. */
+    write_text_file(pid_path, own_pid);
+    assert(rot_session_signal_at(rot_dir, SIGUSR1, NULL) == ROT_SESSION_OK && g_test_last_sig == SIGUSR1);
+    assert(sigaction(SIGUSR1, &old, NULL) == 0);
+
+    cleanup_session_dir(rot_dir);
+    rmdir(xdg_tmpl);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1190,6 +1238,7 @@ int main(void) {
     test_doctor_and_help_cli();
     test_session_json_and_lifecycle();
     test_session_esrch_cleanup();
+    test_session_pid_needs_its_record();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;
