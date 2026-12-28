@@ -18,7 +18,9 @@ CFLAGS_BASE = -std=c11 -O2 -g -Iinclude -Isrc -isystem build/proto -isystem $(DE
     -Wstrict-prototypes -Wmissing-prototypes -Wmissing-variable-declarations \
     -Wvla -Wundef -Wcast-qual -Wwrite-strings -Wformat=2 -Wimplicit-fallthrough
 CFLAGS_STRICT = $(CFLAGS_BASE) $(WERROR)
-CFLAGS_LIB = $(CFLAGS_STRICT) -O3 -ffunction-sections -fdata-sections
+# Nothing reads the floating-point exception flags, and without them loops with a choice in them run in vectors.
+CFLAGS_FLOAT = -fno-trapping-math
+CFLAGS_LIB = $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) -ffunction-sections -fdata-sections
 CFLAGS_PROTO = -std=c11 -O2 -ffunction-sections -fdata-sections -Ibuild/proto $(PKG_WL_CFLAGS)
 PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
@@ -139,7 +141,7 @@ build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENE
 build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp
 
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
+	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 
 engine-test: $(ENGINE_TESTS)
@@ -240,9 +242,6 @@ build/obj/%.o: %.c $(PROTO_HDRS) $(ENGINE_HDRS) $(CLI_HDRS) $(PUBLIC_HDRS)
 
 build/lib:
 	mkdir -p build/lib
-
-# Nothing reads the floating-point exception flags, and without them the tone curves run eight pixels at a time.
-build/obj/src/screen_stream_fmt.o: CFLAGS_LIB += -fno-trapping-math
 
 build/lib/rotulus_base.o: $(LIB_BASE_OBJS) Makefile | build/lib
 	printf '%s\n' $(BASE_PUBLIC_SYMS) > build/lib/base.syms

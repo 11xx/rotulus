@@ -1347,20 +1347,13 @@ static inline void catmull_rom_weights(double t, float w[4]) {
 }
 
 static inline float clamp_channel(float v) {
-    if (v < 0.0f) {
-        return 0.0f;
-    }
-    if (v > 255.0f) {
-        return 255.0f;
-    }
-    return v;
+    v = v > 0.0f ? v : 0.0f;
+    return v < 255.0f ? v : 255.0f;
 }
 
 /* Branchless IEEE-754 round-half-to-even in [0, 255] via the 2^23 magic bias. */
-static inline uint8_t round_u8_fast(float v) {
-    float clamped = clamp_channel(v);
-    float rounded = (clamped + 8388608.0f) - 8388608.0f;
-    return (uint8_t)(int)rounded;
+static inline uint32_t round_u8_fast(float v) {
+    return (uint32_t)(int32_t)((clamp_channel(v) + 8388608.0f) - 8388608.0f);
 }
 
 typedef struct blend_params {
@@ -1373,69 +1366,109 @@ typedef struct blend_params {
     size_t cell_cols;
 } blend_params;
 
-ROT_AVX2_CLONES static bool blend_row_pixels(uint8_t *restrict dst, const uint8_t *const src_rows[4], size_t ix0,
-                                             size_t len, const uint8_t *restrict row_q, const float wx[4],
-                                             const float wy[4], bool bgr, uint8_t *out_min_q, uint8_t *out_max_q) {
-    float vr[ROT_CANVAS_TILE + 3];
-    float vg[ROT_CANVAS_TILE + 3];
-    float vb[ROT_CANVAS_TILE + 3];
-    size_t ri = bgr ? 2U : 0U;
-    size_t bi = bgr ? 0U : 2U;
-    size_t base = (ix0 - 1U) * 4U;
+/* How the pixels of one row are mixed: page * old + view * fresh, times scale. */
+typedef struct blend_mix {
+    float old[ROT_CANVAS_TILE];
+    float fresh[ROT_CANVAS_TILE];
+    float scale[ROT_CANVAS_TILE];
+    uint32_t take[ROT_CANVAS_TILE]; /* all ones where the pixel is written */
+    uint32_t quality[ROT_CANVAS_TILE]; /* afterwards */
+} blend_mix;
 
-    for (size_t k = 0; k < len + 3U; ++k) {
-        size_t o = base + k * 4U;
-        vr[k] = wy[0] * (float)src_rows[0][o + ri] + wy[1] * (float)src_rows[1][o + ri] +
-                wy[2] * (float)src_rows[2][o + ri] + wy[3] * (float)src_rows[3][o + ri];
-        vg[k] = wy[0] * (float)src_rows[0][o + 1] + wy[1] * (float)src_rows[1][o + 1] +
-                wy[2] * (float)src_rows[2][o + 1] + wy[3] * (float)src_rows[3][o + 1];
-        vb[k] = wy[0] * (float)src_rows[0][o + bi] + wy[1] * (float)src_rows[1][o + bi] +
-                wy[2] * (float)src_rows[2][o + bi] + wy[3] * (float)src_rows[3][o + bi];
-    }
+static inline uint32_t load_pixel(const uint8_t *src, size_t i) {
+    uint32_t px;
+    memcpy(&px, src + i * 4U, sizeof px);
+    return px;
+}
 
-    uint8_t any_wrote = 0;
-    uint8_t min_q = 255;
-    uint8_t max_q = 0;
+ROT_AVX2_CLONES static bool weigh_blend_row(const uint8_t *restrict dst, const uint8_t *restrict row_q, size_t len,
+                                            blend_mix *restrict mix, uint8_t *out_min_q, uint8_t *out_max_q) {
+    uint32_t any = 0U;
+    uint32_t min_q = 255U;
+    uint32_t max_q = 0U;
     for (size_t i = 0; i < len; ++i) {
-        float sr = clamp_channel(wx[0] * vr[i] + wx[1] * vr[i + 1] + wx[2] * vr[i + 2] + wx[3] * vr[i + 3]);
-        float sg = clamp_channel(wx[0] * vg[i] + wx[1] * vg[i + 1] + wx[2] * vg[i + 2] + wx[3] * vg[i + 3]);
-        float sb = clamp_channel(wx[0] * vb[i] + wx[1] * vb[i + 1] + wx[2] * vb[i + 2] + wx[3] * vb[i + 3]);
-
-        uint8_t sq = row_q[i];
-        uint8_t w = dst[i * 4 + 3];
-        bool write_fixed = (sq == 1U) && (w == 0U);
-        bool write_clean = (sq >= 2U);
-        bool do_write = write_fixed || write_clean;
-
-        uint32_t raw_dw = (uint32_t)((sq + 15U) >> 4);
-        uint32_t dw = write_clean ? (raw_dw < 2U ? 2U : raw_dw) : 1U;
-        uint32_t eff_w = (w >= 2U && write_clean) ? (uint32_t)w : 0U;
-        uint32_t sum_w = eff_w + dw;
-        float wf = (float)eff_w;
-        float dwf = eff_w == 0U ? 1.0f : (float)dw;
-        float inv = eff_w == 0U ? 1.0f : (1.0f / (float)sum_w);
-
-        uint8_t nr = round_u8_fast(((float)dst[i * 4 + 0] * wf + sr * dwf) * inv);
-        uint8_t ng = round_u8_fast(((float)dst[i * 4 + 1] * wf + sg * dwf) * inv);
-        uint8_t nb = round_u8_fast(((float)dst[i * 4 + 2] * wf + sb * dwf) * inv);
-        uint8_t nw = sum_w > 255U ? 255U : (uint8_t)sum_w;
-        uint8_t fq = do_write ? nw : w;
-
-        dst[i * 4 + 0] = do_write ? nr : dst[i * 4 + 0];
-        dst[i * 4 + 1] = do_write ? ng : dst[i * 4 + 1];
-        dst[i * 4 + 2] = do_write ? nb : dst[i * 4 + 2];
-        dst[i * 4 + 3] = fq;
-        if (fq < min_q) {
-            min_q = fq;
-        }
-        if (fq > max_q) {
-            max_q = fq;
-        }
-        any_wrote |= (uint8_t)do_write;
+        uint32_t sq = row_q[i];
+        uint32_t w = load_pixel(dst, i) >> 24;
+        uint32_t clean = sq >= 2U ? UINT32_MAX : 0U;
+        uint32_t first = (sq == 1U ? UINT32_MAX : 0U) & (w == 0U ? UINT32_MAX : 0U);
+        uint32_t dw = (sq + 15U) >> 4;
+        dw = dw < 2U ? 2U : dw;
+        dw = (dw & clean) | (1U & ~clean);
+        uint32_t old = (w >= 2U ? w : 0U) & clean;
+        uint32_t sum = old + dw;
+        float share = 1.0f / (float)(int32_t)sum;
+        float weight = (float)(int32_t)dw;
+        mix->old[i] = (float)(int32_t)old;
+        mix->fresh[i] = old == 0U ? 1.0f : weight;
+        mix->scale[i] = old == 0U ? 1.0f : share;
+        uint32_t take = clean | first;
+        uint32_t quality = sum > 255U ? 255U : sum;
+        quality = (quality & take) | (w & ~take);
+        mix->take[i] = take;
+        mix->quality[i] = quality;
     }
-    *out_min_q = min_q;
-    *out_max_q = max_q;
-    return any_wrote != 0;
+    for (size_t i = 0; i < len; ++i) {
+        any |= mix->take[i];
+        min_q = mix->quality[i] < min_q ? mix->quality[i] : min_q;
+        max_q = mix->quality[i] > max_q ? mix->quality[i] : max_q;
+    }
+    *out_min_q = (uint8_t)min_q;
+    *out_max_q = (uint8_t)max_q;
+    return any != 0U;
+}
+
+/* Mixes one channel, at dst_shift in the page and src_shift in the view, into out. */
+ROT_AVX2_CLONES static void blend_channel(const uint8_t *restrict dst, const uint8_t *const src_rows[4], size_t base,
+                                          size_t len, const float wx[4], const float wy[4], uint32_t dst_shift,
+                                          uint32_t src_shift, const blend_mix *restrict mix, uint32_t *restrict out) {
+    const uint8_t *restrict s0 = src_rows[0] + base;
+    const uint8_t *restrict s1 = src_rows[1] + base;
+    const uint8_t *restrict s2 = src_rows[2] + base;
+    const uint8_t *restrict s3 = src_rows[3] + base;
+    const float x0 = wx[0];
+    const float x1 = wx[1];
+    const float x2 = wx[2];
+    const float x3 = wx[3];
+    const float y0 = wy[0];
+    const float y1 = wy[1];
+    const float y2 = wy[2];
+    const float y3 = wy[3];
+    float v[ROT_CANVAS_TILE + 3];
+    for (size_t k = 0; k < len + 3U; ++k) {
+        v[k] = y0 * (float)(int32_t)((load_pixel(s0, k) >> src_shift) & 0xFFU) +
+               y1 * (float)(int32_t)((load_pixel(s1, k) >> src_shift) & 0xFFU) +
+               y2 * (float)(int32_t)((load_pixel(s2, k) >> src_shift) & 0xFFU) +
+               y3 * (float)(int32_t)((load_pixel(s3, k) >> src_shift) & 0xFFU);
+    }
+    for (size_t i = 0; i < len; ++i) {
+        float seen = clamp_channel(x0 * v[i] + x1 * v[i + 1] + x2 * v[i + 2] + x3 * v[i + 3]);
+        float page = (float)(int32_t)((load_pixel(dst, i) >> dst_shift) & 0xFFU);
+        out[i] |= round_u8_fast((page * mix->old[i] + seen * mix->fresh[i]) * mix->scale[i]) << dst_shift;
+    }
+}
+
+ROT_AVX2_CLONES static void store_blend_row(uint8_t *restrict dst, const uint32_t *restrict colour, size_t len,
+                                            const blend_mix *restrict mix) {
+    for (size_t i = 0; i < len; ++i) {
+        uint32_t px = load_pixel(dst, i) & 0x00FFFFFFU;
+        px = (colour[i] & mix->take[i]) | (px & ~mix->take[i]) | (mix->quality[i] << 24);
+        memcpy(dst + i * 4U, &px, sizeof px);
+    }
+}
+
+static bool blend_row_pixels(uint8_t *restrict dst, const uint8_t *const src_rows[4], size_t ix0, size_t len,
+                             const uint8_t *restrict row_q, const float wx[4], const float wy[4], bool bgr,
+                             uint8_t *out_min_q, uint8_t *out_max_q) {
+    blend_mix mix;
+    if (!weigh_blend_row(dst, row_q, len, &mix, out_min_q, out_max_q)) {
+        return false;
+    }
+    uint32_t colour[ROT_CANVAS_TILE] = {0};
+    for (uint32_t shift = 0U; shift <= 16U; shift += 8U) {
+        blend_channel(dst, src_rows, (ix0 - 1U) * 4U, len, wx, wy, shift, bgr ? 16U - shift : shift, &mix, colour);
+    }
+    store_blend_row(dst, colour, len, &mix);
+    return true;
 }
 
 static rot_status blend_one_tile(rot_canvas *c, const rot_frame *view, const rot_view_quality *quality,
