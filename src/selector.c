@@ -28,6 +28,31 @@ typedef enum phase {
     CANCELLED,
 } phase;
 
+enum {
+    STRIPS = 4,
+    LABEL_WIDTH = 240,
+    LABEL_HEIGHT = 32,
+};
+
+/* All that decides what one output shows, in its own logical coordinates. An empty hole dims everything. */
+typedef struct picture {
+    int32_t width, height;
+    int32_t left, top, right, bottom;
+    bool labelled;
+    point pointer;
+    uint32_t region_width, region_height;
+    uint32_t scale;
+} picture;
+
+/* The compositor stretches one pixel over each strip, so a move sends geometry and no pixels. */
+typedef struct view {
+    ush_layer_strip *strips[STRIPS];
+    ush_layer_strip_spec specs[STRIPS];
+    ush_layer_surface *label;
+    ush_layer_cpu_target *text;
+    picture shown;
+} view;
+
 struct rot_selector {
     ush_layer *layer;
     struct wp_presentation *presentation;
@@ -37,6 +62,7 @@ struct rot_selector {
     struct wp_cursor_shape_manager_v1 *shapes;
     struct wp_cursor_shape_device_v1 *cursor;
     rot_layer_target *targets;
+    view *views;
     ush_layer_output_info *outputs;
     size_t count;
     rot_rect *boxes;
@@ -144,9 +170,6 @@ static void on_pointer(void *data, const ush_layer_pointer_event *ev) {
     if (left && !ev->pressed && s->state == DRAG) {
         s->state = s->region.width ? SELECTED : HOVER;
     }
-    for (size_t i = 0; i < s->count; i++) {
-        ush_layer_surface_mark_dirty(s->targets[i].surface);
-    }
 }
 
 static void on_key(void *data, const ush_layer_key_event *ev) {
@@ -158,72 +181,184 @@ static void on_key(void *data, const ush_layer_key_event *ev) {
     }
 }
 
-static umber_command dim(float x, float y, float w, float h) {
-    return (umber_command){.kind = UMBER_FILL, .x = x, .y = y, .w = w, .h = h, .colour = 0x68000000U};
+static int32_t clamp(int64_t value, int32_t limit) {
+    return value < 0 ? 0 : value > limit ? limit : (int32_t)value;
 }
 
-static float edge(int64_t value, float scale, float limit) {
-    return fminf(limit, fmaxf(0, roundf((float)value * scale)));
-}
-
-static bool draw(const rot_selector *s, size_t i) {
-    const rot_layer_target *t = &s->targets[i];
+static picture compose(const rot_selector *s, size_t i) {
     const ush_layer_output_info *o = &s->outputs[i];
-    uint32_t pw, ph;
-    ush_layer_surface_pixel_size(t->surface, &pw, &ph);
-    float w = (float)pw, h = (float)ph, scale = ush_layer_surface_scale(t->surface);
+    uint32_t w, h;
+    ush_layer_surface_logical_size(s->targets[i].surface, &w, &h);
     rot_rect r = s->region;
     int64_t x = (int64_t)r.x - o->logical_x, y = (int64_t)r.y - o->logical_y;
-    float l = edge(x, scale, w), top = edge(y, scale, h);
-    float right = edge(x + r.width, scale, w), bottom = edge(y + r.height, scale, h);
-    if (l >= right || top >= bottom) {
-        return ush_layer_cpu_target_draw(t->cpu, &(umber_frame){.clear = 0x68000000U}) == USH_OK;
-    }
-    umber_command cmds[6] = {
-        dim(0, 0, w, top),
-        dim(0, bottom, w, h - bottom),
-        dim(0, top, l, bottom - top),
-        dim(right, top, w - right, bottom - top),
+    picture p = {
+        .width = (int32_t)w,
+        .height = (int32_t)h,
+        .left = clamp(x, (int32_t)w),
+        .top = clamp(y, (int32_t)h),
+        .right = clamp(x + r.width, (int32_t)w),
+        .bottom = clamp(y + r.height, (int32_t)h),
+        .scale = ush_layer_surface_scale_num(s->targets[i].surface),
     };
-    umber_frame frame = {.commands = cmds, .count = 4};
-    char label[32];
-    int64_t px = s->tip.x - o->logical_x, py = s->tip.y - o->logical_y;
-    if (px >= 0 && px < o->logical_w && py >= 0 && py < o->logical_h) {
-        int n = snprintf(label, sizeof label, "%u x %u", r.width, r.height);
-        if (n <= 0 || (size_t)n >= sizeof label) {
+    if (p.left >= p.right || p.top >= p.bottom) {
+        p.left = p.top = p.right = p.bottom = 0;
+        return p;
+    }
+    point tip = {.x = s->tip.x - o->logical_x, .y = s->tip.y - o->logical_y};
+    if (tip.x >= 0 && tip.x < p.width && tip.y >= 0 && tip.y < p.height) {
+        p.labelled = true;
+        p.pointer = tip;
+        p.region_width = r.width;
+        p.region_height = r.height;
+    }
+    return p;
+}
+
+static bool same_picture(const picture *a, const picture *b) {
+    return a->width == b->width && a->height == b->height && a->left == b->left && a->top == b->top &&
+           a->right == b->right && a->bottom == b->bottom && a->labelled == b->labelled &&
+           a->pointer.x == b->pointer.x && a->pointer.y == b->pointer.y && a->region_width == b->region_width &&
+           a->region_height == b->region_height && a->scale == b->scale;
+}
+
+/* An empty strip stays mapped as one clear pixel. Unmapping it makes Hyprland move the pointer focus and
+ * show its own cursor, which a capture would include. */
+static ush_layer_strip_spec strip(int32_t x, int32_t y, int32_t right, int32_t bottom) {
+    if (x >= right || y >= bottom) {
+        return (ush_layer_strip_spec){.width = 1, .height = 1, .visible = true};
+    }
+    return (ush_layer_strip_spec){
+        .x = x,
+        .y = y,
+        .width = right - x,
+        .height = bottom - y,
+        .rgba = 0x68000000U,
+        .visible = true,
+    };
+}
+
+static bool place_strips(view *v, ush_layer_surface *surface, const ush_layer_strip_spec specs[STRIPS]) {
+    for (size_t i = 0; i < STRIPS; i++) {
+        const ush_layer_strip_spec *a = &specs[i], *b = &v->specs[i];
+        if (!v->strips[i]) {
+            if (ush_layer_strip_open(surface, a, &v->strips[i]) != USH_OK) {
+                return false;
+            }
+        } else if ((a->x != b->x || a->y != b->y || a->width != b->width || a->height != b->height ||
+                    a->rgba != b->rgba) &&
+                   ush_layer_strip_update(v->strips[i], a) != USH_OK) {
             return false;
         }
-        float size = roundf(14 * scale);
-        umber_extent ext =
-            umber_measure(ush_layer_cpu_target_measure_core(t->cpu), label, (uint32_t)n, size, 400, 0, 0, NULL, 0);
-        float bw = ext.width + 16 * scale, bh = ext.line + 8 * scale;
-        float bx = fmaxf(0, fminf(w - bw, ((float)px + 12) * scale));
-        float by = ((float)py + 16) * scale;
-        if (by + bh > h) {
-            by = fmaxf(0, ((float)py - 16) * scale - bh);
-        }
-        cmds[4] = (umber_command){
-            .kind = UMBER_FILL,
-            .x = bx,
-            .y = by,
-            .w = bw,
-            .h = bh,
-            .colour = 0xF026201CU,
-        };
-        cmds[5] = (umber_command){
+        v->specs[i] = *a;
+    }
+    return true;
+}
+
+static bool draw_label(view *v, const picture *p) {
+    if (!p->labelled) {
+        return !v->shown.labelled || ush_layer_cpu_target_draw(v->text, &(umber_frame){0}) == USH_OK;
+    }
+    char text[32];
+    int n = snprintf(text, sizeof text, "%u x %u", p->region_width, p->region_height);
+    if (n <= 0 || (size_t)n >= sizeof text) {
+        return false;
+    }
+    float scale = ush_layer_surface_scale(v->label), size = roundf(14 * scale);
+    umber_extent ext =
+        umber_measure(ush_layer_cpu_target_measure_core(v->text), text, (uint32_t)n, size, 400, 0, 0, NULL, 0);
+    float w = ext.width + 16 * scale, h = ext.line + 8 * scale;
+    float x = fmaxf(0, fminf((float)p->width * scale - w, (float)(p->pointer.x + 12) * scale));
+    float y = (float)(p->pointer.y + 16) * scale;
+    if (y + h > (float)p->height * scale) {
+        y = fmaxf(0, (float)(p->pointer.y - 16) * scale - h);
+    }
+    /* The box moves inside its surface near an edge, because a compositor may clip a child to its parent. */
+    int32_t left = clamp((int64_t)floorf(x / scale), p->width > LABEL_WIDTH ? p->width - LABEL_WIDTH : 0);
+    int32_t top = clamp((int64_t)floorf(y / scale), p->height > LABEL_HEIGHT ? p->height - LABEL_HEIGHT : 0);
+    x = roundf(x - (float)left * scale);
+    y = roundf(y - (float)top * scale);
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .x = x, .y = y, .w = w, .h = h, .colour = 0xF026201CU},
+        {
             .kind = UMBER_TEXT,
-            .x = bx + 8 * scale,
-            .y = by + 4 * scale,
-            .w = bw,
-            .h = bh,
+            .x = x + 8 * scale,
+            .y = y + 4 * scale,
+            .w = w,
+            .h = h,
             .colour = UINT32_MAX,
             .p = {size, 400},
             .length = (uint32_t)n,
-            .text = label,
-        };
-        frame.count = 6;
+            .text = text,
+        },
+    };
+    return ush_layer_surface_request_geometry(v->label, left, top, LABEL_WIDTH, LABEL_HEIGHT) == USH_OK &&
+           ush_layer_cpu_target_draw(v->text, &(umber_frame){.commands = cmds, .count = 2}) == USH_OK;
+}
+
+/* The strips and their parent share one flush after the label, whose own draw flushes. */
+static bool draw(rot_selector *s, size_t i, const picture *p) {
+    view *v = &s->views[i];
+    ush_layer_surface *surface = s->targets[i].surface;
+    const ush_layer_strip_spec specs[STRIPS] = {
+        strip(0, 0, p->width, p->top),
+        strip(0, p->bottom, p->width, p->height),
+        strip(0, p->top, p->left, p->bottom),
+        strip(p->right, p->top, p->width, p->bottom),
+    };
+    if (!draw_label(v, p) || !place_strips(v, surface, specs) || ush_layer_surface_request_frame(surface) != USH_OK ||
+        ush_layer_surface_commit(surface) != USH_OK) {
+        return false;
     }
-    return ush_layer_cpu_target_draw(t->cpu, &frame) == USH_OK;
+    v->shown = *p;
+    return ush_layer_flush(s->layer) != USH_ERR_IO;
+}
+
+static bool hide(view *v, ush_layer_surface *surface) {
+    ush_layer_strip_spec specs[STRIPS];
+    for (size_t i = 0; i < STRIPS; i++) {
+        specs[i] = strip(0, 0, 0, 0);
+    }
+    return draw_label(v, &(picture){0}) && place_strips(v, surface, specs);
+}
+
+/* One frame per callback: while one is owed, the pointer moves on and only its latest position is drawn. */
+static bool draw_changes(rot_selector *s) {
+    for (size_t i = 0; i < s->count; i++) {
+        ush_layer_surface *surface = s->targets[i].surface;
+        if (ush_layer_surface_is_closed(surface)) {
+            return false;
+        }
+        if (ush_layer_surface_frame_pending(surface)) {
+            continue;
+        }
+        picture p = compose(s, i);
+        if (!same_picture(&p, &s->views[i].shown) && !draw(s, i, &p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool open_labels(rot_selector *s) {
+    ush_font_set fonts = {0};
+    ush_font_discover_config local = {.skip_fontconfig = true};
+    if (ush_fonts_discover(&local, &fonts) != USH_OK || !fonts.count) {
+        ush_font_set_deinit(&fonts);
+        if (ush_fonts_discover(NULL, &fonts) != USH_OK || !fonts.count) {
+            ush_font_set_deinit(&fonts);
+            return false;
+        }
+    }
+    ush_layer_cpu_config cpu = {.transparent = true, .faces = fonts.faces, .face_count = 1};
+    bool ok = true;
+    for (size_t i = 0; ok && i < s->count; i++) {
+        view *v = &s->views[i];
+        ok = ush_layer_child_open(s->targets[i].surface, 0, 0, LABEL_WIDTH, LABEL_HEIGHT, &v->label) == USH_OK &&
+             ush_layer_surface_set_input_region(v->label, USH_LAYER_INPUT_NONE, NULL, 0) == USH_OK &&
+             ush_layer_surface_open_cpu_target(v->label, &cpu, &v->text) == USH_OK;
+    }
+    ush_font_set_deinit(&fonts);
+    return ok;
 }
 
 static void on_global(void *data, struct wl_registry *registry, uint32_t name, const char *iface, uint32_t version) {
@@ -258,14 +393,15 @@ static bool connect_layer(rot_selector *s) {
     }
     bool ok = wl_registry_add_listener(reg, &globals, s) == 0 && ush_layer_roundtrip(s->layer) == USH_OK;
     wl_registry_destroy(reg);
-    return ok && ush_layer_has_shell(s->layer) && s->presentation;
+    return ok && ush_layer_has_shell(s->layer) && ush_layer_has_subcompositor(s->layer) && s->presentation;
 }
 
 static bool open_outputs(rot_selector *s) {
     size_t count = ush_layer_output_count(s->layer);
     s->targets = calloc(count, sizeof *s->targets);
     s->outputs = calloc(count, sizeof *s->outputs);
-    if (!count || !s->targets || !s->outputs) {
+    s->views = calloc(count, sizeof *s->views);
+    if (!count || !s->targets || !s->outputs || !s->views) {
         return false;
     }
     s->count = count;
@@ -298,28 +434,12 @@ static bool open_outputs(rot_selector *s) {
     if (ush_layer_roundtrip(s->layer) != USH_OK) {
         return false;
     }
-    ush_font_set fonts = {0};
-    ush_font_discover_config local = {.skip_fontconfig = true};
-    if (ush_fonts_discover(&local, &fonts) != USH_OK || !fonts.count) {
-        ush_font_set_deinit(&fonts);
-        if (ush_fonts_discover(NULL, &fonts) != USH_OK || !fonts.count) {
-            ush_font_set_deinit(&fonts);
+    for (size_t i = 0; i < count; i++) {
+        if (!ush_layer_surface_is_configured(s->targets[i].surface)) {
             return false;
         }
     }
-    ush_layer_cpu_config cpu = {.transparent = true, .faces = fonts.faces, .face_count = 1};
-    bool ok = true;
-    for (size_t i = 0; i < count; i++) {
-        rot_layer_target *t = &s->targets[i];
-        if (!ush_layer_surface_is_configured(t->surface) ||
-            ush_layer_surface_open_cpu_target(t->surface, &cpu, &t->cpu) != USH_OK) {
-            ok = false;
-            break;
-        }
-        ush_layer_surface_mark_dirty(t->surface);
-    }
-    ush_font_set_deinit(&fonts);
-    return ok;
+    return true;
 }
 
 void rot_selector_close(rot_selector *s) {
@@ -327,7 +447,10 @@ void rot_selector_close(rot_selector *s) {
         return;
     }
     for (size_t i = 0; i < s->count; i++) {
-        ush_layer_cpu_target_close(s->targets[i].cpu);
+        for (size_t j = 0; j < STRIPS; j++) {
+            ush_layer_strip_close(s->views[i].strips[j]);
+        }
+        ush_layer_cpu_target_close(s->views[i].text);
         ush_layer_surface_close(s->targets[i].surface);
     }
     if (s->cursor) {
@@ -348,26 +471,19 @@ void rot_selector_close(rot_selector *s) {
     ush_layer_close(s->layer);
     free(s->targets);
     free(s->outputs);
+    free(s->views);
     free(s->boxes);
     free(s);
 }
 
 static bool select_and_clear(rot_selector *s) {
-    if (!open_outputs(s)) {
+    /* The first dimmed frame waits for no font. */
+    if (!open_outputs(s) || !draw_changes(s) || !open_labels(s)) {
         return false;
     }
     while (s->state == HOVER || s->state == DRAG) {
-        for (size_t i = 0; i < s->count; i++) {
-            ush_layer_surface *surface = s->targets[i].surface;
-            if (ush_layer_surface_is_closed(surface)) {
-                return false;
-            }
-            if (ush_layer_surface_is_dirty(surface)) {
-                if (!draw(s, i)) {
-                    return false;
-                }
-                ush_layer_surface_clear_dirty(surface);
-            }
+        if (!draw_changes(s)) {
+            return false;
         }
         if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
             s->state = CANCELLED;
@@ -386,6 +502,9 @@ static bool select_and_clear(rot_selector *s) {
             s->state != SELECTED ||
             ((int64_t)r.x < (int64_t)o->logical_x + o->logical_w && (int64_t)r.x + r.width > o->logical_x &&
              (int64_t)r.y < (int64_t)o->logical_y + o->logical_h && (int64_t)r.y + r.height > o->logical_y);
+        if (!hide(&s->views[i], s->targets[i].surface)) {
+            return false;
+        }
     }
     bool cleared = rot_layer_clear_presented(s->layer, s->presentation, s->targets, s->count);
     return cleared && s->state == SELECTED;

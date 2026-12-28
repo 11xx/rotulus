@@ -4,11 +4,13 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 import time
 
 from snip import Pointer, recent, rot, select_snip, wait_for_selector
+from verify import decode_png_rgba
 
 SCALE = float(os.environ["NESTED_SCALE"])
 NAMESPACE = b"rotulus-select"
@@ -99,8 +101,8 @@ def check_motion(client, pointer):
     time.sleep(0.1)
 
 
-def start(*args):
-    app = subprocess.Popen(["./rotulus", *args, "--json"], stdout=subprocess.PIPE)
+def start(*args, **kwargs):
+    app = subprocess.Popen(["./rotulus", *args, "--json"], stdout=subprocess.PIPE, **kwargs)
     wait_for_selector(app, NAMESPACE)
     return app
 
@@ -157,6 +159,89 @@ def check_commands(pointer, reference):
     print("shot and scroll pixel exact")
 
 
+def read_frames(log, begin):
+    """Return the output of each layer surface and its commits after BEGIN: (outran its callback, pixels sent)."""
+    outputs, parents, callbacks = {}, {}, {}
+    damage, pending, frames = {}, set(), {}
+    for number, line in enumerate(log):
+        if m := re.search(r"get_layer_surface\(.*?wl_surface[#@](\d+), wl_output[#@](\d+)", line):
+            outputs[m[1]] = m[2]
+            frames[m[1]] = []
+        elif m := re.search(r"get_subsurface\(.*?wl_surface[#@](\d+), wl_surface[#@](\d+)\)", line):
+            parents[m[1]] = m[2]
+        elif m := re.search(r"wl_callback[#@](\d+)\.done\(", line):
+            pending.discard(callbacks.pop(m[1], None))
+        elif m := re.search(r"-> wl_surface[#@](\d+)\.(\w+)\((.*)\)", line):
+            surface, request, values = m.groups()
+            top = parents.get(surface, surface)
+            if request == "frame":
+                callbacks[re.search(r"wl_callback[#@](\d+)", values)[1]] = top
+            elif request in ("damage", "damage_buffer"):
+                w, h = map(int, values.split(", ")[2:])
+                damage[top] = damage.get(top, 0) + w * h
+            elif request == "commit" and top == surface and surface in frames:
+                if number >= begin:
+                    frames[surface].append((surface in pending, damage.get(surface, 0)))
+                damage[surface] = 0
+                pending.add(surface)
+    return outputs, frames
+
+
+def check_cost(pointer):
+    """A fast drag on the first of two outputs, judged by what the selector asks of the compositor."""
+    log = Path("wayland.log")
+    with log.open("w") as stderr:
+        app = start("snip", "--copy", "none", stderr=stderr, env=dict(os.environ, WAYLAND_DEBUG="client"))
+    pointer.position(80, 60)
+    time.sleep(0.2)
+    pointer.event(2, 272, 1)
+    time.sleep(0.2)
+    begin = len(log.read_text().splitlines())
+    moves = 400
+    for i in range(moves):
+        pointer.position(120 + i, 100 + i)
+        time.sleep(0.002)
+    time.sleep(0.2)
+    lines = log.read_text().splitlines()
+    pointer.event(2, 273, 1)
+    pointer.event(2, 273, 0)
+    assert app.wait(timeout=4) == 130
+    outputs, frames = read_frames(lines, begin)
+    assert len(set(outputs.values())) == 2, outputs
+    drawn = [f for f in frames.values() if f]
+    assert len(drawn) == 1, ("an untouched output was redrawn", {k: len(f) for k, f in frames.items()})
+    seen = sum("wl_pointer" in line and ".motion(" in line for line in lines[begin:])
+    assert seen >= moves and 10 <= len(drawn[0]) < moves, (seen, len(drawn[0]))
+    assert not any(early for early, _ in drawn[0]), "a commit did not wait for its frame"
+    largest = max(area for _, area in drawn[0])
+    assert 0 < largest <= 1280 * 720 // 50, ("one move damaged a large area", largest)
+    print(f"{moves} moves made {len(drawn[0])} commits of at most {largest} pixels, the other output none")
+
+
+def check_dim(pointer):
+    """The region keeps its pixels and the strips around it meet without a gap or an overlap."""
+    around = "40,20 80x80"
+    shot = lambda: decode_png_rgba(Path(rot("snip", "--geometry", around, "--copy", "none")))
+    w, h, plain = shot()
+    ctl("eval", "hl.config({animations={enabled=false}})")
+    app = start("snip", "--copy", "none")
+    pointer.position(80, 60)
+    time.sleep(0.05)
+    pointer.event(2, 272, 1)
+    pointer.position(399, 299)
+    time.sleep(0.2)
+    _, _, dimmed = shot()
+    pointer.event(2, 273, 1)
+    pointer.event(2, 273, 0)
+    assert app.wait(timeout=4) == 130
+    ctl("eval", "hl.config({animations={enabled=true}})")
+    for i, (a, b) in enumerate(zip(plain, dimmed)):
+        x, y = i // 4 % w, i // 4 // w
+        inside = i % 4 == 3 or (x >= 40 * SCALE and y >= 40 * SCALE)
+        assert abs(b - (a if inside else a * (1 - 0x68 / 255))) <= 1, (x, y, a, b)
+    print("dimmed around the region without a seam")
+
+
 def check_outputs(pointer):
     width, height = pointer.desktop
     ctl("eval", f'hl.monitor({{output="second",mode="1280x720@60",position="{width}x0",scale={SCALE}}})')
@@ -164,8 +249,11 @@ def check_outputs(pointer):
     time.sleep(0.4)
     pointer.desktop = width * 2, height
     pointer.region = width - 120, 80, 240, 180
-    pointer.capture({pointer.reference()})
+    reference = pointer.reference()
+    for i in range(6):
+        pointer.capture({reference}, quick=i % 2 == 0)
     print("drag across two outputs pixel exact")
+    check_cost(pointer)
     ctl("dispatch", 'hl.dsp.dpms({action="disable",monitor="second"})')
     time.sleep(0.3)
     assert b"dpmsStatus: 0" in ctl("monitors")
@@ -202,6 +290,7 @@ def main():
     report("still 480x360", [pointer.capture({reference}, quick=i % 2 == 0) for i in range(60)], 80)
     check_motion(client, pointer)
     check_commands(pointer, reference)
+    check_dim(pointer)
     check_controls(pointer, reference)
     if SCALE <= 1.25:
         pointer.region = 160, 120, 480, 360

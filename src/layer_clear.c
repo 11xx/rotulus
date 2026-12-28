@@ -101,7 +101,9 @@ bool rot_layer_clear_presented(ush_layer *layer, struct wp_presentation *present
         }
         /* Even a previous empty frame needs a fresh commit for this feedback object. */
         ush_layer_cpu_target_invalidate(targets[i].cpu);
-        if (ush_layer_cpu_target_draw(targets[i].cpu, &(umber_frame){0}) != USH_OK) {
+        ush_status st = targets[i].cpu ? ush_layer_cpu_target_draw(targets[i].cpu, &(umber_frame){0})
+                                       : ush_layer_surface_commit(surface);
+        if (st != USH_OK) {
             goto done;
         }
     }
