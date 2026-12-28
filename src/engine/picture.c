@@ -407,23 +407,26 @@ static rot_status read_jxl_to_spill(titellus_reader *reader, rot_picture *pic, b
     return st;
 }
 
+/* The same reader for both ways, so that both ask the same of a file. */
 static rot_status decode_jxl(const uint8_t *file, size_t size, rot_picture *pic) {
     titellus_info info;
     rot_status st = status_from_titellus(titellus_read_info(file, size, &info));
-    if (st == ROT_OK) {
-        st = picture_alloc_storage(pic, info.width, info.height);
-    }
     if (st != ROT_OK) {
-        return st;
-    }
-    if (pic->pixels != NULL) {
-        st = status_from_titellus(titellus_read(file, size, NULL, TITELLUS_RGBA, pic->pixels, pic->row_stride));
-        pic->has_unseen = st == ROT_OK && info.has_alpha && band_has_transparent(pic->pixels, pic->width, pic->height);
         return st;
     }
     titellus_reader *reader = NULL;
     st = status_from_titellus(titellus_reader_open(file, size, NULL, &reader));
+    if (st == ROT_OK && info.has_other_colours) {
+        st = ROT_ERR_UNSUPPORTED; /* nothing here converts them */
+    }
     if (st == ROT_OK) {
+        st = picture_alloc_storage(pic, info.width, info.height);
+    }
+    if (st == ROT_OK && pic->pixels != NULL) {
+        const titellus_rectangle all = {.width = pic->width, .height = pic->height};
+        st = status_from_titellus(titellus_reader_read(reader, all, TITELLUS_RGBA, pic->pixels, pic->row_stride));
+        pic->has_unseen = st == ROT_OK && info.has_alpha && band_has_transparent(pic->pixels, pic->width, pic->height);
+    } else if (st == ROT_OK) {
         st = read_jxl_to_spill(reader, pic, info.has_alpha);
     }
     titellus_reader_close(reader);

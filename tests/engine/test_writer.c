@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,7 +267,14 @@ static void test_format_selection(const char *dir) {
     }
 }
 
-static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, bool lossless) {
+typedef enum jxl_kind {
+    JXL_LOSSLESS = 0,
+    JXL_LOSSY,
+    JXL_LINEAR, /* lossless, in linear light */
+} jxl_kind;
+
+static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, jxl_kind kind) {
+    const bool lossless = kind != JXL_LOSSY;
     JxlEncoder *enc = JxlEncoderCreate(NULL);
     assert(enc != NULL);
     JxlBasicInfo info;
@@ -278,7 +286,11 @@ static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, boo
     info.num_color_channels = 3;
     assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
     JxlColorEncoding ce;
-    JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+    if (kind == JXL_LINEAR) {
+        JxlColorEncodingSetToLinearSRGB(&ce, JXL_FALSE);
+    } else {
+        JxlColorEncodingSetToSRGB(&ce, JXL_FALSE);
+    }
     assert(JxlEncoderSetColorEncoding(enc, &ce) == JXL_ENC_SUCCESS);
 
     JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
@@ -328,9 +340,7 @@ static void test_spilled_center_first_jxl(const char *dir) {
     assert(snprintf(path, sizeof path, "%s/center_spill.jxl", dir) < (int)sizeof path);
     rot_picture *pic = NULL;
     rot_row_source src = {0};
-    write_center_first_jxl(path, 300U, 200U, false);
-    assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
-    write_center_first_jxl(path, w, h, true);
+    write_center_first_jxl(path, w, h, JXL_LOSSLESS);
     assert(rot_picture_open(path, &pic, &src) == ROT_OK);
     assert(src.width == w && src.height == h && !src.has_unseen);
 
@@ -349,6 +359,51 @@ static void test_spilled_center_first_jxl(const char *dir) {
     }
     free(row);
     rot_picture_close(pic);
+    (void)unlink(path);
+}
+
+/* The answer is the same for a picture that fits in memory and for one that does not. */
+static void test_foreign_jxl(const char *dir) {
+    static const uint32_t sizes[][2] = {{300U, 200U}, {1600U, 2800U}};
+    static const uint8_t container[] = {
+        0, 0, 0, 12, 'J', 'X', 'L', ' ', 13,  10,  0x87, 10, /* signature */
+        0, 0, 0, 20, 'f', 't', 'y', 'p', 'j', 'x', 'l',  ' ', 0, 0, 0, 0, 'j', 'x', 'l', ' ',
+    };
+    static const uint8_t cut_box[] = {0, 0, 0, 56, 'f', 'r', 'e', 'e', 1, 2, 3}; /* promises 48 bytes */
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/foreign.jxl", dir) < (int)sizeof path);
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        rot_picture *pic = NULL;
+        rot_row_source src = {0};
+        write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_LOSSY);
+        assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
+        write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_LINEAR);
+        assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
+
+        write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_LOSSLESS);
+        struct stat st = {0};
+        assert(stat(path, &st) == 0);
+        const size_t size = (size_t)st.st_size;
+        uint8_t *stream = malloc(size);
+        FILE *fp = fopen(path, "rb");
+        assert(stream != NULL && fp != NULL && fread(stream, 1U, size, fp) == size && fclose(fp) == 0);
+        const uint32_t boxed = (uint32_t)size + 8U;
+        const uint8_t head[8] = {(uint8_t)(boxed >> 24U),
+                                 (uint8_t)(boxed >> 16U),
+                                 (uint8_t)(boxed >> 8U),
+                                 (uint8_t)boxed,
+                                 'j',
+                                 'x',
+                                 'l',
+                                 'c'};
+        fp = fopen(path, "wb");
+        assert(fp != NULL && fwrite(container, 1U, sizeof container, fp) == sizeof container);
+        assert(fwrite(head, 1U, sizeof head, fp) == sizeof head && fwrite(stream, 1U, size, fp) == size);
+        assert(fwrite(cut_box, 1U, sizeof cut_box, fp) == sizeof cut_box && fclose(fp) == 0);
+        free(stream);
+        assert(rot_picture_open(path, &pic, &src) == ROT_OK && src.width == sizes[i][0]);
+        rot_picture_close(pic);
+    }
     (void)unlink(path);
 }
 
@@ -1250,6 +1305,36 @@ static void test_write_cancel_preserves_target(const char *dir) {
     free(px);
 }
 
+typedef struct lone_poll {
+    gen_source rows;
+    atomic_int inside;
+    atomic_int asked;
+    atomic_bool overlapped;
+} lone_poll;
+
+static bool poll_alone(void *opaque) {
+    lone_poll *poll = opaque;
+    if (atomic_fetch_add(&poll->inside, 1) != 0) {
+        atomic_store(&poll->overlapped, true);
+    }
+    atomic_fetch_add(&poll->asked, 1);
+    const struct timespec moment = {.tv_nsec = 200000};
+    (void)nanosleep(&moment, NULL);
+    atomic_fetch_sub(&poll->inside, 1);
+    return false;
+}
+
+/* A caller's cancel function need not be safe to run twice at once, however many threads write the picture. */
+static void test_cancel_is_asked_by_one_thread_at_a_time(const char *dir) {
+    lone_poll poll = {.rows = {.width = 2560U, .height = 1440U}};
+    rot_row_source rs = {.width = 2560U, .height = 1440U, .context = &poll.rows, .read = gen_read};
+    char path[2048];
+    assert(snprintf(path, sizeof path, "%s/polled.jxl", dir) < (int)sizeof path);
+    assert(rot_picture_write_cancel(path, ROT_FMT_JXL, &rs, poll_alone, &poll) == ROT_OK);
+    assert(atomic_load(&poll.asked) > 2 && !atomic_load(&poll.overlapped));
+    (void)unlink(path);
+}
+
 static void test_jxl_band_cache_efficiency(const char *dir) {
     uint32_t w = 1024U;
     uint32_t h = 256U;
@@ -1342,9 +1427,11 @@ int main(void) {
     test_failing_source_leaves_no_file(dir);
     test_external_png_variants_and_spill(dir);
     test_spilled_center_first_jxl(dir);
+    test_foreign_jxl(dir);
     test_jxl_large_box_and_limits(dir);
     test_spilled_adam7_png(dir);
     test_write_cancel_preserves_target(dir);
+    test_cancel_is_asked_by_one_thread_at_a_time(dir);
     test_jxl_band_cache_efficiency(dir);
     test_permissions_and_enospc(dir);
     test_strips(dir);

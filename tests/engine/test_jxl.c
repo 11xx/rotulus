@@ -318,7 +318,6 @@ static void test_many_groups(const char *path) {
     free(file);
     unlink(path);
 #endif
-    /* titellus has no groups large enough for this one, few as its pixels are. */
     rot_row_source thread = {.width = 1U, .height = 15000000U, .read = read_blank};
     assert(rot_picture_write(path, ROT_FMT_JXL, &thread) == ROT_OK && unlink(path) == 0);
     rot_row_source too_large = {.width = 65536U, .height = UINT32_MAX, .read = read_blank};
@@ -398,15 +397,15 @@ static void test_memory(const char *path) {
         return;
     }
     for (int turn = 0; turn < 2 * PATTERN_COUNT + 2; ++turn) {
-        const bool wide = turn >= 2 * PATTERN_COUNT;
+        const bool wide = turn >= 2 * PATTERN_COUNT; /* few pixels, and still not one for titellus */
         const int kind = wide ? PATTERN_STACKED : turn / 2;
         const pid_t child = fork();
         assert(child >= 0);
         if (child == 0) {
             picture p = {.kind = (pattern)kind, .unseen = turn % 2 == 0, .width = 2560U, .height = 3500U};
             if (wide) {
-                p.width = 150000U;
-                p.height = 300U;
+                p.width = turn % 2 == 0 ? 150000U : 4000000U;
+                p.height = turn % 2 == 0 ? 300U : 1U;
             }
             rot_row_source source = {
                 .width = p.width,
