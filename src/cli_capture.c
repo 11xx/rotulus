@@ -24,8 +24,10 @@
 #include "overlay.h"
 #include "screen_stream.h"
 #include "selector.h"
+#include "shelf.h"
 #include "shelf_socket.h"
 #include "wayland_capture.h"
+#include "wayland_capture_internal.h"
 
 enum {
     ROT_NS_PER_MS = 1000000,
@@ -41,6 +43,13 @@ typedef struct scroll_loop_state {
     rot_status error_status;
     bool error_from_stream;
 } scroll_loop_state;
+
+/* What the pile gets to open with, once everything the scroll held is closed. */
+typedef struct scroll_arrival {
+    bool wanted;
+    char id[ROT_ID_LEN + 1];
+    rot_image preview;
+} scroll_arrival;
 
 static int64_t monotonic_ns(void) {
     struct timespec ts = {0};
@@ -647,7 +656,8 @@ static bool build_scroll_parts_and_gaps(const rot_page_part *parts, size_t part_
 }
 
 static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *cfg, const char *geom_buf,
-                                   rot_page *page, double scale, uint32_t init_h, const scroll_loop_state *loop_st) {
+                                   rot_page *page, double scale, uint32_t init_h, const scroll_loop_state *loop_st,
+                                   scroll_arrival *arrival) {
     bool use_marks = opts->marks_set ? opts->marks : cfg->marks;
     rot_row_source source = {0};
     rot_status st = rot_page_finish(page, use_marks, scale, &source);
@@ -707,6 +717,10 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
     };
     rot_image_format req_fmt = resolve_requested_format(opts, cfg);
     int rc = rot_cli_commit_capture(opts, cfg, &source, &res, req_fmt, "scroll");
+    if (arrival->wanted && res.recent_id[0]) {
+        memcpy(arrival->id, res.recent_id, sizeof arrival->id);
+        rot_shelf_thumbnail(source, &arrival->preview);
+    }
     free(cli_parts);
     free(cli_gaps);
     return rc;
@@ -838,6 +852,7 @@ static int claim_foreground_session(const rot_cli_opts *opts, rot_session_handle
 }
 
 int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, rot_session_handle *preclaimed) {
+    scroll_arrival arrival = {0};
     rot_selector *selector = NULL;
     int shelf = -1;
     char geom_buf[128] = "";
@@ -914,6 +929,8 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
         fprintf(stderr, "rotulus: could not create ready file %s\n", opts->ready_file);
     }
     double scale = rot_screen_stream_scale(stream);
+    /* The Scroll button belongs to a pile, which sees the new picture by itself. */
+    arrival.wanted = cfg->shelf_enabled && !opts->replaces && wl->has_layer_shell && wl->has_presentation;
 
     rot_overlay_close(ov);
     rot_screen_stream_close(stream);
@@ -930,7 +947,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     if (session != NULL && rot_session_update(session, "assembling", geom_buf) != ROT_SESSION_OK) {
         fprintf(stderr, "rotulus: warning: failed to update session phase to assembling\n");
     }
-    rc = finish_and_write_scroll(opts, cfg, geom_buf, page, scale, init_h, &loop_st);
+    rc = finish_and_write_scroll(opts, cfg, geom_buf, page, scale, init_h, &loop_st, &arrival);
     rot_page_close(page);
 
 cleanup:
@@ -938,6 +955,10 @@ cleanup:
     rot_selector_close(selector);
     rot_session_release(session);
     rot_sig_close();
+    if (arrival.id[0]) {
+        rot_shelf_publish(opts, cfg, arrival.id, arrival.preview);
+    }
+    rot_image_free(&arrival.preview);
     return rc;
 }
 

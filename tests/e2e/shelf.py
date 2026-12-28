@@ -572,6 +572,18 @@ def check_pixels(p, client):
     until(badge, "pending snip after scroll")
     print("new shelf waited for a running scroll")
     clear()
+    direct = ["scroll", "--geometry", ELSEWHERE, "--duration", "0.1", "--no-overlay"]
+    rot(*direct, "-o", "kept.png")
+    rot("config", "set", "shelf.enabled", "false")
+    rot(*direct)
+    rot("config", "set", "shelf.enabled", "true")
+    time.sleep(0.3)
+    assert not badge() and [item["kind"] for item in recent()] == ["scroll"]
+    rot(*direct)
+    until(badge, "pile after a direct scroll")
+    assert [item["kind"] for item in recent()] == ["scroll"] * 2
+    print("a direct scroll opened the pile, unless it was saved elsewhere or the pile is off")
+    clear()
 
 
 def check_failure():

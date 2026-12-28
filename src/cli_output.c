@@ -508,6 +508,8 @@ static rot_status commit_picture(const rot_cli_opts *opts, const rot_config *cfg
         }
         if (!rot_store_finish(&store, cfg, item, st == ROT_OK && !cancelled)) {
             st = ROT_ERR_IO;
+        } else if (st == ROT_OK && !cancelled) {
+            memcpy(res->recent_id, item->id, sizeof res->recent_id);
         }
         json_decref(item->record);
     }

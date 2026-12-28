@@ -59,6 +59,7 @@ typedef struct rot_cli_result {
     const rot_cli_capture_stats *capture;
     rot_status error_status;
     const char *error_message;
+    char recent_id[ROT_ID_LEN + 1]; /* set by the commit when the picture joined the recent ones */
 } rot_cli_result;
 
 /* Resolves the concrete output format via rot_picture_format, rejecting JXL on stdout. */
