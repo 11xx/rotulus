@@ -229,9 +229,10 @@ static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height)
     page->cells = calloc(page->cell_count, sizeof *page->cells);
     page->fixed_cells = calloc(page->cell_count, 1U);
     page->refresh_fixed = malloc(page->cell_count);
+    page->cell_scan = malloc((size_t)page->cells_w * ROT_CELL_SCAN_WORDS * sizeof *page->cell_scan);
     if (page->ref_qual == NULL || page->ref_mask == NULL || page->qual_row == NULL || page->qual_col == NULL ||
         page->qual_two_row == NULL || page->qual_two_col == NULL || page->cells == NULL || page->fixed_cells == NULL ||
-        page->refresh_fixed == NULL) {
+        page->refresh_fixed == NULL || page->cell_scan == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
     rot_page_build_ramps(page);
@@ -985,6 +986,8 @@ static void free_capture_scratch(rot_page *page) {
     page->fixed_cells = NULL;
     free(page->refresh_fixed);
     page->refresh_fixed = NULL;
+    free(page->cell_scan);
+    page->cell_scan = NULL;
     rot_anchors_free(&page->curr_anchors);
     rot_anchor_index_close(page->index);
     page->index = NULL;

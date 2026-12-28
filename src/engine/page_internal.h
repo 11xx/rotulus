@@ -101,6 +101,10 @@ typedef struct rot_match_result {
     size_t hit_cap;
 } rot_match_result;
 
+enum {
+    ROT_CELL_SCAN_WORDS = 4, /* of cell_scan, for each cell of a row */
+};
+
 struct rot_page {
     size_t memory_limit;
     char *spill_dir;
@@ -155,6 +159,7 @@ struct rot_page {
     rot_cell_state *cells;
     uint8_t *fixed_cells;
     uint8_t *refresh_fixed;
+    uint64_t *cell_scan; /* scratch for one row of cells */
     uint32_t fixed_count;
     rot_anchor_list curr_anchors;
     uint32_t curr_anchors_level_mask;

@@ -1050,6 +1050,59 @@ static inline uint64_t cell_row(const uint8_t *p) {
     return word;
 }
 
+/* Gathers, for the first cells of a row, one word a cell: seen_all and seen_any have the top bit of each byte whose
+ * column was seen in every row or in any, and differs and moved are zero where the cell equals the page and where it
+ * shows what the last frame had there. Whole rows are read at a time because the planes lie outside the cache. */
+ROT_AVX2_CLONES
+static void scan_cell_row(const rot_page *page, uint32_t cy, uint32_t cells, int32_t dx, int32_t dy,
+                          uint64_t *restrict scan) {
+    uint64_t *restrict seen_all = scan;
+    uint64_t *restrict seen_any = scan + cells;
+    uint64_t *restrict differs = scan + (size_t)cells * 2U;
+    uint64_t *restrict moved = scan + (size_t)cells * 3U;
+    memset(seen_all, 0xFF, cells * sizeof *scan);
+    memset(seen_any, 0, (size_t)cells * 3U * sizeof *scan);
+    int64_t from_y = (int64_t)cy * ROT_FIXED_CELL - (int64_t)dy;
+    bool inside = from_y >= 0 && from_y + ROT_FIXED_CELL <= (int64_t)page->height;
+    /* Cells whose source lies in the view. The shift is never larger than the view. */
+    uint32_t first = dx > 0 ? ((uint32_t)dx + ROT_FIXED_CELL - 1U) / ROT_FIXED_CELL : 0U;
+    uint32_t last = dx < 0 ? (page->width - (uint32_t)-dx) / ROT_FIXED_CELL : cells;
+    last = inside ? last : 0U;
+
+    for (uint32_t r = 0U; r < ROT_FIXED_CELL; ++r) {
+        size_t off = ((size_t)cy * ROT_FIXED_CELL + r) * page->width;
+        const uint8_t *qual = page->ref_qual + off;
+        const uint8_t *curr = page->curr_plane.luma + off;
+        const uint8_t *ref = page->ref_plane.luma + off;
+        for (uint32_t cx = 0U; cx < cells; ++cx) {
+            uint64_t seen = cell_row(qual + (size_t)cx * ROT_FIXED_CELL) & UINT64_C(0xFEFEFEFEFEFEFEFE);
+            seen = (((seen & BYTE_LOW_BITS) + BYTE_LOW_BITS) | seen) & ~BYTE_LOW_BITS;
+            seen_all[cx] &= seen;
+            seen_any[cx] |= seen;
+            differs[cx] |= cell_row(curr + (size_t)cx * ROT_FIXED_CELL) ^ cell_row(ref + (size_t)cx * ROT_FIXED_CELL);
+        }
+        const uint8_t *prev = page->prev_plane.luma + off;
+        for (uint32_t cx = first; cx < last; ++cx) {
+            size_t x = (size_t)cx * ROT_FIXED_CELL;
+            const uint8_t *from =
+                page->curr_plane.luma + (size_t)(from_y + r) * page->width + (size_t)((int64_t)x - (int64_t)dx);
+            moved[cx] |= cell_row(prev + x) ^ cell_row(from);
+        }
+    }
+}
+
+static bool cell_shows_last_frame(const rot_page *page, uint32_t x0, uint32_t y0, int32_t dx, int32_t dy) {
+    for (uint32_t y = y0; y < y0 + ROT_FIXED_CELL; ++y) {
+        const uint8_t *prev = page->prev_plane.luma + (size_t)y * page->width + x0;
+        const uint8_t *from = page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)dy) * page->width +
+                              (size_t)((int64_t)x0 - (int64_t)dx);
+        if (cell_row(prev) != cell_row(from)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
                                uint32_t cy, int32_t dx, int32_t dy) {
     size_t idx = (size_t)cy * page->cells_w + cx;
@@ -1065,20 +1118,11 @@ static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t
     uint32_t x1 = x0 + ROT_FIXED_CELL;
     uint32_t y1 = y0 + ROT_FIXED_CELL;
 
-    uint64_t seen_everywhere = UINT64_MAX;
-    uint64_t seen_somewhere = 0U;
-    uint64_t differs = 0U;
-    for (uint32_t y = y0; y < y1; ++y) {
-        size_t off = (size_t)y * page->width + x0;
-        uint64_t seen = cell_row(page->ref_qual + off) & UINT64_C(0xFEFEFEFEFEFEFEFE);
-        seen = (((seen & BYTE_LOW_BITS) + BYTE_LOW_BITS) | seen) & ~BYTE_LOW_BITS;
-        seen_everywhere &= seen;
-        seen_somewhere |= seen;
-        differs |= cell_row(page->curr_plane.luma + off) ^ cell_row(page->ref_plane.luma + off);
-    }
-    bool all_seen = seen_everywhere == ~BYTE_LOW_BITS;
-    bool all_unseen = seen_somewhere == 0U;
-    if ((!all_seen && !all_unseen) || (all_seen && differs != 0U)) {
+    const uint32_t cells = page->width / ROT_FIXED_CELL;
+    const uint64_t *scan = page->cell_scan + cx;
+    bool all_seen = scan[0] == ~BYTE_LOW_BITS;
+    bool all_unseen = scan[cells] == 0U;
+    if ((!all_seen && !all_unseen) || (all_seen && scan[(size_t)cells * 2U] != 0U)) {
         return false;
     }
     if (all_unseen && cs->contra_count != 0U) {
@@ -1088,13 +1132,10 @@ static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t
     int32_t bdx = dx;
     int32_t bdy = dy;
     if (find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &bdx, &bdy)) {
-        for (uint32_t y = y0; y < y1; ++y) {
-            const uint8_t *pp = page->prev_plane.luma + (size_t)y * page->width + x0;
-            const uint8_t *pb = page->curr_plane.luma + (size_t)((int64_t)y - (int64_t)bdy) * page->width +
-                                (size_t)((int64_t)x0 - (int64_t)bdx);
-            if (cell_row(pp) != cell_row(pb)) {
-                return false;
-            }
+        bool same =
+            (bdx == dx && bdy == dy) ? scan[(size_t)cells * 3U] == 0U : cell_shows_last_frame(page, x0, y0, bdx, bdy);
+        if (!same) {
+            return false;
         }
     }
 
@@ -1121,6 +1162,9 @@ static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, 
         bool row_has_fixed = cell_row_has_fixed(page, cy);
         uint32_t y0 = cy * ROT_FIXED_CELL;
         uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+        if (exact && y0 + ROT_FIXED_CELL <= page->height) {
+            scan_cell_row(page, cy, page->width / ROT_FIXED_CELL, dx, dy, page->cell_scan);
+        }
         for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
             if (exact && cell_try_fast_skip(page, part, x, y, cx, cy, dx, dy)) {
                 continue;
