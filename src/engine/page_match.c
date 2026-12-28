@@ -1307,6 +1307,7 @@ static bool select_part_winner(const rot_page *page, uint32_t part_id, const exa
         .exact = true,
         .score = winner->eq_ratio,
         .equal = winner->agr.equal,
+        .overlap = winner->agr.overlap,
     };
     return true;
 }
@@ -1374,6 +1375,23 @@ static rot_status evaluate_raw_offsets(rot_page *page, const uint8_t *curr_mask,
     }
     *out_count = eval_count;
     return ROT_OK;
+}
+
+/* A thin, imperfect match in one part beside far more support in another is a copy, and would join the two parts. */
+static void drop_thin_copies(const rot_page *page, rot_match_result *res) {
+    uint32_t most = 0U;
+    for (size_t i = 0U; i < res->hit_count; ++i) {
+        most = res->hits[i].equal > most ? res->hits[i].equal : most;
+    }
+    size_t kept = 0U;
+    for (size_t i = 0U; i < res->hit_count; ++i) {
+        const rot_match_hit *hit = &res->hits[i];
+        bool thin = hit->overlap * 4U < (uint64_t)page->width * page->height;
+        if (!thin || hit->score >= 0.995 || (uint64_t)hit->equal * 2U >= most) {
+            res->hits[kept++] = *hit;
+        }
+    }
+    res->hit_count = kept;
 }
 
 static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exact_eval evals[ROT_EVAL_MAX],
@@ -1463,6 +1481,7 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exac
         }
     }
 
+    drop_thin_copies(page, out);
     if (any_ambiguous && out->hit_count == 0U) {
         rot_page_match_result_free(out);
         *out = (rot_match_result){.kind = ROT_MATCH_AMBIGUOUS};
