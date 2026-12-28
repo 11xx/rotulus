@@ -143,6 +143,7 @@ static void test_geometry_of_a_shifted_neighbour(void) {
             assert(rot_stream_compute_slot_geom(region, 1280, 101, 1280, 720, 1920U, 1080U, &grid, &right));
             assert(left.dst_x0 == 0 && (uint32_t)right.dst_x0 == left.slice_w && left.slice_w + right.slice_w == w);
             assert(left.dst_y0 == 0 && right.dst_y0 == 0 && left.slice_h == h && right.slice_h == h);
+            assert(right.src_y0 == ((y - 101) * 3 + 1) / 2);
             rot_grab got = rot_stream_grab(&right, 1280, 720, 1920U, 1080U);
             assert(got.py <= (uint32_t)right.src_y0 && got.py + got.ph >= (uint32_t)right.src_y0 + h);
         }

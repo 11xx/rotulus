@@ -831,6 +831,14 @@ bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint3
     return true;
 }
 
+/* Rounding on two grids can put the end one pixel past the output. Returns the end. */
+static int64_t fit_slice(int64_t *start, int64_t length, uint32_t size) {
+    if (size > 0U && *start > 0 && *start + length == (int64_t)size + 1) {
+        *start -= 1;
+    }
+    return *start + length;
+}
+
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
                                   int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h,
                                   const rot_pixel_grid *grid, rot_slot_geom *out) {
@@ -856,23 +864,22 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
 
     int64_t reg_px0 = 0;
     int64_t reg_py0 = 0;
-    int64_t out_px0 = 0;
-    int64_t out_py0 = 0;
+    int64_t sx0 = 0;
+    int64_t sy0 = 0;
     int64_t ipx0 = 0;
     int64_t ipx1 = 0;
     int64_t ipy0 = 0;
     int64_t ipy1 = 0;
     if (!round_scaled_i64(rx0, grid->scale_x, &reg_px0) || !round_scaled_i64(ry0, grid->scale_y, &reg_py0) ||
-        !round_scaled_i64(ox0, grid->scale_x, &out_px0) || !round_scaled_i64(oy0, grid->scale_y, &out_py0) ||
+        !round_scaled_i64(ix0 - ox0, grid->scale_x, &sx0) || !round_scaled_i64(iy0 - oy0, grid->scale_y, &sy0) ||
         !round_scaled_i64(ix0, grid->scale_x, &ipx0) || !round_scaled_i64(ix1, grid->scale_x, &ipx1) ||
         !round_scaled_i64(iy0, grid->scale_y, &ipy0) || !round_scaled_i64(iy1, grid->scale_y, &ipy1)) {
         return false;
     }
 
-    int64_t sx0 = ipx0 - out_px0;
-    int64_t sx1 = ipx1 - out_px0;
-    int64_t sy0 = ipy0 - out_py0;
-    int64_t sy1 = ipy1 - out_py0;
+    /* The slices meet on the common grid, but where one starts in its output is counted on that output alone. */
+    int64_t sx1 = fit_slice(&sx0, ipx1 - ipx0, out_upright_w);
+    int64_t sy1 = fit_slice(&sy0, ipy1 - ipy0, out_upright_h);
     int64_t dx0 = ipx0 - reg_px0;
     int64_t dy0 = ipy0 - reg_py0;
 
@@ -926,12 +933,13 @@ static bool is_whole_pixel(int64_t v, const double scale[2]) {
     return true;
 }
 
-static void widen_to_pixels(int32_t *from, int32_t *length, int32_t size, const double scale[2]) {
+/* END is the pixel after the last one that has to be inside. */
+static void widen_to_pixels(int32_t *from, int32_t *length, int32_t size, int64_t end, const double scale[2]) {
     int32_t to = *from + *length;
     while (*from > 0 && !is_whole_pixel(*from, scale)) {
         --*from;
     }
-    while (to < size && !is_whole_pixel(to, scale)) {
+    while (to < size && (!is_whole_pixel(to, scale) || (double)to * scale[0] < (double)end - PIXEL_MARGIN)) {
         ++to;
     }
     *length = to - *from;
@@ -945,8 +953,8 @@ rot_grab rot_stream_grab(const rot_slot_geom *geom, int32_t out_logical_w, int32
         (double)out_upright_h / (double)out_logical_h,
     };
     rot_grab g = {.x = geom->local_x, .y = geom->local_y, .w = geom->local_w, .h = geom->local_h};
-    widen_to_pixels(&g.x, &g.w, out_logical_w, scale);
-    widen_to_pixels(&g.y, &g.h, out_logical_h, scale);
+    widen_to_pixels(&g.x, &g.w, out_logical_w, (int64_t)geom->src_x0 + (int64_t)geom->slice_w, scale);
+    widen_to_pixels(&g.y, &g.h, out_logical_h, (int64_t)geom->src_y0 + (int64_t)geom->slice_h, scale);
     g.px = (uint32_t)llround((double)g.x * scale[0]);
     g.py = (uint32_t)llround((double)g.y * scale[1]);
     g.pw = (uint32_t)llround((double)(g.x + g.w) * scale[0]) - g.px;

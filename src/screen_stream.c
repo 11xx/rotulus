@@ -42,6 +42,7 @@ typedef struct shm_buf {
 
 typedef struct output_slot {
     size_t output_idx;
+    uint32_t output_name; /* An output that comes later can get the index of one that left. */
     rot_color_desc color;
     rot_slot_geom geom;
     rot_grab grab; /* What a buffer holds. */
@@ -630,8 +631,10 @@ static rot_grab whole_output(const rot_wl_output *o) {
 }
 
 static rot_grab grab_around(const rot_slot_geom *geom, const rot_wl_output *o) {
-    return rot_stream_grab(geom, rot_wl_output_logical_w(o), rot_wl_output_logical_h(o), rot_wl_output_upright_w(o),
-                           rot_wl_output_upright_h(o));
+    rot_grab g = rot_stream_grab(geom, rot_wl_output_logical_w(o), rot_wl_output_logical_h(o),
+                                 rot_wl_output_upright_w(o), rot_wl_output_upright_h(o));
+    /* Some compositors turn the part upright and others do not. The size tells which, unless it is a square. */
+    return rot_transform_swaps_axes(o->transform) && g.pw == g.ph ? whole_output(o) : g;
 }
 
 /* Every output counts, as one that the region did not touch can move into it. */
@@ -679,7 +682,9 @@ static bool plan_shows_the_same(const rot_screen_stream *stream, const slot_plan
     }
     for (size_t i = 0; i < plan->count; ++i) {
         const output_slot *s = &stream->slots[i];
-        if (s->output_idx != plan->indices[i] || memcmp(&s->geom, &plan->geoms[i], sizeof s->geom) != 0) {
+        if (s->output_idx != plan->indices[i] ||
+            s->output_name != stream->cap->outputs[plan->indices[i]].registry_name ||
+            memcmp(&s->geom, &plan->geoms[i], sizeof s->geom) != 0) {
             return false;
         }
     }
@@ -711,6 +716,7 @@ static rot_status setup_slots(rot_screen_stream *stream) {
         output_slot *s = &stream->slots[i];
         const rot_wl_output *o = &stream->cap->outputs[plan.indices[i]];
         s->output_idx = plan.indices[i];
+        s->output_name = o->registry_name;
         s->color = o->color;
         s->geom = plan.geoms[i];
         if (stream->backend == BACKEND_WLR) {
