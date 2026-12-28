@@ -496,16 +496,18 @@ shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 # BENCH_BASE names another built checkout to alternate with, BENCH_ROWS an expression that selects rows.
 BENCH_ROUNDS ?= 15
 BENCH_CACHE ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
+# Checkouts whose writer is libjxl need its threads.
+BENCH_LIBS = $(shell pkg-config --libs --silence-errors libjxl_threads)
 BENCH_TREES = $(if $(BENCH_BASE),base=$(BENCH_BASE)) new=.
 BENCH_DRAW_SRCS = tests/bench/bench.c tests/bench/pictures.c $(filter tests/scenes/content%.c tests/scenes/glyphs.c tests/scenes/draw_prim.c,$(SCENES_CORE_SRCS))
 
-.PHONY: bench-png bench-scroll
-bench-png bench-scroll: build/librotulus.a
+.PHONY: bench-png bench-jxl bench-scroll
+bench-png bench-jxl bench-scroll: build/librotulus.a
 	@mkdir -p build/bench
 	@set -e; builds=; for tree in $(BENCH_TREES); do name=$${tree%%=*}; dir=$${tree#*=}; \
 	$(CC) -std=c11 -O2 -I$$dir/include -I$$dir/src -I$$dir/providers -Itests/scenes -Itests/bench $(ENGINE_CFLAGS) $(CLI_CFLAGS) \
 		tests/bench/$(@:bench-%=%).c $(BENCH_DRAW_SRCS) $$(printf "$$dir/%s " $(CLI_UNIT_SRCS)) $$dir/build/obj/src/screen_stream_fmt.o $$dir/build/librotulus.a \
-		-o build/bench/$(@:bench-%=%)-$$name $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread; \
+		-o build/bench/$(@:bench-%=%)-$$name $(ENGINE_LIBS) $(BENCH_LIBS) $(CLI_DEPS) -lm -lpthread; \
 	builds="$$builds $$name=build/bench/$(@:bench-%=%)-$$name"; done; \
 	XDG_CACHE_HOME=$(BENCH_CACHE) python3 tests/bench/compare.py --rounds $(BENCH_ROUNDS) --rows '$(BENCH_ROWS)' $$builds
 
