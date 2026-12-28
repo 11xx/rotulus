@@ -4,10 +4,12 @@
 #include "engine/writer.h"
 
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,7 +33,6 @@ typedef struct picture {
     uint32_t height;
     uint8_t *rgba;
     uint32_t next_row; /* rows must be asked for once, from top to bottom */
-    uint32_t reads;
 } picture;
 
 static uint32_t mix(uint32_t v) {
@@ -84,7 +85,6 @@ static rot_status read_rows(void *context, uint32_t y, uint32_t rows, uint8_t *r
     picture *p = context;
     assert(y == p->next_row && rows > 0U && rows <= p->height - y);
     p->next_row += rows;
-    p->reads += 1U;
     size_t row = (size_t)p->width * 4U;
     for (uint32_t i = 0; i < rows; ++i) {
         memcpy(rgba + i * stride, p->rgba + (y + i) * row, row);
@@ -152,6 +152,128 @@ static void test_sizes(const char *path) {
     assert(check_picture(path, PATTERN_NOISE, 1000U, 800U, false) < raw + raw / 1000U);
 }
 
+typedef enum failure {
+    FAIL_READ = 0,
+    FAIL_CANCEL,
+    FAIL_SPACE,
+} failure;
+
+typedef struct failing_source {
+    picture picture;
+    failure kind;
+    uint32_t rows; /* rows that arrive before the failure */
+} failing_source;
+
+static rot_status read_until_failure(void *context, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
+    failing_source *f = context;
+    if (f->kind == FAIL_READ && y >= f->rows) {
+        return ROT_ERR_OVERFLOW;
+    }
+    return read_rows(&f->picture, y, rows, rgba, stride);
+}
+
+static bool cancelled_midway(void *context) {
+    const failing_source *f = context;
+    return f->kind == FAIL_CANCEL && f->picture.next_row >= f->rows;
+}
+
+/* Fails while several threads code the picture. The status is the first failure's and the old file stays alone. */
+static void check_failure(const char *dir, const char *path, failure kind, rot_status expected) {
+    failing_source f = {.picture = draw(PATTERN_NOISE, 1200U, 1500U, false), .kind = kind, .rows = 700U};
+    rot_row_source source = {
+        .width = f.picture.width,
+        .height = f.picture.height,
+        .context = &f,
+        .read = read_until_failure,
+    };
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL && fputs("keep", fp) >= 0 && fclose(fp) == 0);
+    struct rlimit before = {0};
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    if (kind == FAIL_SPACE) {
+        struct rlimit small = {.rlim_cur = 1500000U, .rlim_max = before.rlim_max};
+        assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    }
+    assert(rot_picture_write_cancel(path, ROT_FMT_PNG, &source, cancelled_midway, &f) == expected);
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0);
+    assert(f.picture.next_row < f.picture.height || kind == FAIL_SPACE);
+    struct stat st = {0};
+    assert(stat(path, &st) == 0 && st.st_size == 4);
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0 && mkdir(dir, 0700) == 0);
+    free(f.picture.rgba);
+}
+
+static void test_failures(const char *dir, const char *path) {
+    assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
+    for (int turn = 0; turn < 5; ++turn) {
+        check_failure(dir, path, FAIL_READ, ROT_ERR_OVERFLOW);
+        check_failure(dir, path, FAIL_CANCEL, ROT_ERR_CANCELLED);
+        check_failure(dir, path, FAIL_SPACE, ROT_ERR_NO_SPACE);
+    }
+}
+
+/* Eight bits a channel, RGB or RGBA, and no chunk but the three every PNG needs. */
+static void test_chunks(const char *path, bool unseen) {
+    picture p = draw(PATTERN_STACKED, 700U, 900U, unseen);
+    rot_row_source source = {.width = 700U, .height = 900U, .has_unseen = unseen, .context = &p, .read = read_rows};
+    assert(rot_picture_write(path, ROT_FMT_PNG, &source) == ROT_OK);
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 8L, SEEK_SET) == 0);
+    uint8_t head[8];
+    size_t index = 0;
+    bool ended = false;
+    while (fread(head, 1U, sizeof head, fp) == sizeof head) {
+        assert(!ended);
+        uint32_t len = (uint32_t)head[0] << 24U | (uint32_t)head[1] << 16U | (uint32_t)head[2] << 8U | head[3];
+        ended = memcmp(head + 4, "IEND", 4U) == 0;
+        assert(ended || memcmp(head + 4, (index == 0U) ? "IHDR" : "IDAT", 4U) == 0);
+        if (index == 0U) {
+            uint8_t fields[13];
+            assert(len == sizeof fields && fread(fields, 1U, sizeof fields, fp) == sizeof fields);
+            const uint8_t expected[5] = {8U, unseen ? 6U : 2U, 0U, 0U, 0U};
+            assert(memcmp(fields + 8, expected, sizeof expected) == 0);
+            len = 0;
+        }
+        assert(fseek(fp, (long)len + 4L, SEEK_CUR) == 0);
+        index += 1U;
+    }
+    assert(ended && index > 3U);
+    fclose(fp);
+    assert(unlink(path) == 0);
+    free(p.rgba);
+}
+
+/* Byte counts that grow like Fibonacci numbers ask for codes longer than an encoder may write. */
+static void test_skewed_bytes(const char *path) {
+    enum { WIDTH = 400, HEIGHT = 300, BYTES = WIDTH * HEIGHT * 4 };
+    picture p = {.width = WIDTH, .height = HEIGHT, .rgba = malloc(BYTES)};
+    assert(p.rgba != NULL);
+    size_t at = 0;
+    for (uint32_t value = 0, count = 1, next = 1; at < BYTES; ++value) {
+        for (uint32_t i = 0; i < count && at < BYTES; ++i) {
+            p.rgba[at++] = (uint8_t)(value * 57U);
+        }
+        uint32_t sum = count + next;
+        count = next;
+        next = sum;
+    }
+    for (size_t i = BYTES; i > 1U; --i) {
+        size_t j = mix((uint32_t)i) % i;
+        uint8_t swap = p.rgba[i - 1U];
+        p.rgba[i - 1U] = p.rgba[j];
+        p.rgba[j] = swap;
+    }
+    rot_row_source source = {.width = WIDTH, .height = HEIGHT, .has_unseen = true, .context = &p, .read = read_rows};
+    assert(rot_picture_write(path, ROT_FMT_PNG, &source) == ROT_OK);
+    rot_image back = {0};
+    assert(rot_png_read(path, &back) == ROT_OK);
+    assert(memcmp(back.rgba, p.rgba, BYTES) == 0);
+    rot_image_free(&back);
+    free(p.rgba);
+    assert(unlink(path) == 0);
+}
+
 static void test_checksum(void) {
     enum { LEN = 20000 };
     uint8_t *data = malloc(LEN);
@@ -186,6 +308,10 @@ int main(void) {
     test_checksum();
     test_shapes(path);
     test_sizes(path);
+    test_chunks(path, false);
+    test_chunks(path, true);
+    test_skewed_bytes(path);
+    test_failures(dir, path);
     assert(rmdir(dir) == 0);
     return 0;
 }
