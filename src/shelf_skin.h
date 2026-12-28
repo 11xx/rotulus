@@ -80,7 +80,7 @@ typedef struct rot_card {
 /* A picture with round corners, which may lean. Its pixels are prepared once and then only copied,
  * because turning or bending it in every frame costs too much. */
 void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card);
-bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_command *img);
+bool rot_shelf_dither(rot_canvas *c, size_t i, rot_shelf_box b, umber_command *img);
 void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink);
 void rot_arrow(rot_canvas *c, uint32_t colour);
 /* The mark of the Settings button in B. */

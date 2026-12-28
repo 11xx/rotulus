@@ -239,8 +239,11 @@ static uint32_t chosen(rot_canvas *c, const rot_card_style *style) {
     if (!c->l->skin->dyed) {
         return style->chosen;
     }
-    uint32_t ref = c->m->colour_rgba ? 0 : rot_shelf_image(c->images, c->target, &c->m->items[0]);
-    return c->m->colour_rgba ? c->m->colour_rgba >> 8 : ref ? c->images->slots[ref - 1].colour : ROT_SLATE;
+    if (c->m->colour_rgba) {
+        return c->m->colour_rgba >> 8;
+    }
+    const rot_shelf_thumb *thumb = rot_shelf_image(c->images, c->cpu, &c->m->items[0]);
+    return thumb ? thumb->colour : ROT_SLATE;
 }
 
 static void words(rot_canvas *c, rot_shelf_box b, const char *text, int px, uint32_t rgb, bool centred) {

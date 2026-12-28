@@ -60,6 +60,8 @@ void rot_shelf_images_init(rot_shelf_images *images) {
     *images = (rot_shelf_images){.ready = -1};
 }
 
+static void discard(rot_shelf_images *images, rot_shelf_thumb *thumb);
+
 static void keep(rot_shelf_images *images, const rot_shelf_thumb *thumb) {
     rot_shelf_thumb *oldest = &images->slots[0];
     for (size_t i = 1; i < sizeof images->slots / sizeof *images->slots; i++) {
@@ -67,7 +69,7 @@ static void keep(rot_shelf_images *images, const rot_shelf_thumb *thumb) {
             oldest = &images->slots[i];
         }
     }
-    rot_image_free(&oldest->image);
+    discard(images, oldest);
     *oldest = *thumb;
     oldest->used = ++images->generation;
 }
@@ -91,7 +93,7 @@ void rot_shelf_images_close(rot_shelf_images *images) {
         rot_shelf_images_finish(images);
     }
     for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
-        rot_image_free(&images->slots[i].image);
+        discard(images, &images->slots[i]);
     }
 }
 
@@ -115,19 +117,80 @@ rot_shelf_thumb *rot_shelf_find(rot_shelf_images *images, const rot_item *item) 
     return NULL;
 }
 
-uint32_t rot_shelf_image(rot_shelf_images *images, ush_layer_cpu_target *target, const rot_item *item) {
+static bool taken(const rot_shelf_images *images, uint32_t ref) {
+    for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
+        const rot_shelf_thumb *t = &images->slots[i];
+        if (t->ref == ref || t->copies[0].ref == ref || t->copies[1].ref == ref || t->copies[2].ref == ref) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t new_ref(rot_shelf_images *images) {
+    do {
+        images->last = images->last % ROT_SHELF_REFS + 1;
+    } while (taken(images, images->last));
+    return images->last;
+}
+
+static void borrowed(void *context, uint8_t *pixels) {
+    (void)context;
+    (void)pixels;
+}
+
+const rot_shelf_thumb *rot_shelf_image(rot_shelf_images *images, umber_cpu *cpu, const rot_item *item) {
     rot_shelf_thumb *slot = rot_shelf_find(images, item);
-    if (!slot) {
-        return 0;
+    if (slot && !slot->ref && slot->image.rgba) {
+        rot_image img = slot->image;
+        uint32_t ref = new_ref(images);
+        images->cpu = cpu;
+        slot->ref =
+            umber_cpu_set_image_take(cpu, ref, (int)img.width, (int)img.height, img.rgba, borrowed, NULL, 0) ? ref : 0;
     }
-    rot_image img = slot->image;
-    uint32_t ref = (uint32_t)(slot - images->slots) + 1;
-    if (!slot->uploaded && img.rgba) {
-        slot->uploaded =
-            umber_cpu_set_image(ush_layer_cpu_target_cpu(target), ref, (int)img.width, (int)img.height, img.rgba);
-        ush_layer_cpu_target_invalidate(target);
+    return slot && slot->ref ? slot : NULL;
+}
+
+static void drop(const rot_shelf_images *images, uint32_t *ref) {
+    if (*ref) {
+        umber_cpu_drop_image(images->cpu, *ref);
+        *ref = 0;
     }
-    return slot->uploaded ? ref : 0;
+}
+
+bool rot_shelf_copy(rot_shelf_images *images, umber_cpu *cpu, rot_shelf_thumb *thumb, size_t place, int holds,
+                    int width, int height, uint8_t *pixels) {
+    images->cpu = cpu;
+    drop(images, &thumb->copies[place].ref);
+    uint32_t ref = new_ref(images);
+    if (!umber_cpu_set_image_take(cpu, ref, width, height, pixels, NULL, NULL, 0)) {
+        return false;
+    }
+    thumb->copies[place].ref = ref;
+    thumb->copies[place].holds = holds;
+    return true;
+}
+
+static void discard(rot_shelf_images *images, rot_shelf_thumb *thumb) {
+    drop(images, &thumb->ref);
+    for (size_t i = 0; i < sizeof thumb->copies / sizeof *thumb->copies; i++) {
+        drop(images, &thumb->copies[i].ref);
+    }
+    rot_image_free(&thumb->image);
+}
+
+void rot_shelf_images_rest(rot_shelf_images *images) {
+    for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
+        drop(images, &images->slots[i].copies[2].ref);
+    }
+}
+
+void rot_shelf_images_forget(rot_shelf_images *images) {
+    images->cpu = NULL;
+    for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
+        images->slots[i].ref = 0;
+        memset(images->slots[i].copies, 0, sizeof images->slots[i].copies);
+    }
 }
 
 uint32_t *rot_shelf_icon(const rot_shelf_images *images, const char *id, uint32_t scale, ush_layer_drag_icon *icon) {

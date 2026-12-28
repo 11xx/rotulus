@@ -73,16 +73,15 @@ void rot_label(rot_canvas *c, rot_shelf_box b, const char *text, int px, int wei
 }
 
 void rot_draw_picture(rot_canvas *c, size_t i, rot_shelf_box b, int radius, bool mono) {
-    rot_shelf_images *images = c->images;
-    uint32_t ref = rot_shelf_image(images, c->target, &c->m->items[i]);
+    const rot_shelf_thumb *thumb = rot_shelf_image(c->images, c->cpu, &c->m->items[i]);
     umber_command *img =
-        rot_put(c, b, ref ? UMBER_IMAGE : UMBER_FILL, ref || mono ? UINT32_MAX : 0xff433a32U, (float)radius);
-    if (ref) {
-        if (mono && rot_shelf_dither(c, ref, b, img)) {
+        rot_put(c, b, thumb ? UMBER_IMAGE : UMBER_FILL, thumb || mono ? UINT32_MAX : 0xff433a32U, (float)radius);
+    if (thumb) {
+        if (mono && rot_shelf_dither(c, i, b, img)) {
             return;
         }
-        img->ref = ref;
-        rot_image src = images->slots[ref - 1].image;
+        img->ref = thumb->ref;
+        rot_image src = thumb->image;
         float ratio = ((float)b.w * (float)src.height) / ((float)b.h * (float)src.width);
         float u = fmaxf(0, (1 - ratio) / 2);
         float v = fmaxf(0, (1 - 1 / ratio) / 2);

@@ -172,14 +172,11 @@ static bool arrange(shelf *s) {
         s->model.expanded &= same_output(&v->output, &output);
         rot_ground_reset(&s->ground);
         s->settings.open &= same_output(&v->output, &output);
+        rot_shelf_images_forget(&s->images);
         if (moved) {
             rot_shelf_view_close(v);
         } else if (!rot_shelf_view_dress(&s->layer, v)) {
             return false;
-        }
-        for (size_t i = 0; i < sizeof s->images.slots / sizeof *s->images.slots; i++) {
-            s->images.slots[i].uploaded = false;
-            memset(s->images.slots[i].prepared, 0, sizeof s->images.slots[i].prepared);
         }
         s->dirty = true;
     }

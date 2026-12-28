@@ -18,16 +18,16 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->hint = rot_place(l, 206, 34, 226, 34);
 }
 
-bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_command *img) {
-    rot_shelf_thumb *slot = &c->images->slots[ref - 1];
-    rot_image src = slot->image;
-    int pile = b.y == c->l->pile[0].y + 24;
-    img->ref = ref + (pile ? 32U : 16U);
+bool rot_shelf_dither(rot_canvas *c, size_t index, rot_shelf_box b, umber_command *img) {
+    rot_shelf_thumb *thumb = rot_shelf_find(c->images, &c->m->items[index]);
+    rot_image src = thumb->image;
+    size_t pile = b.y == c->l->pile[0].y + 24;
     img->x = roundf(img->x);
     img->y = roundf(img->y);
     img->w = roundf(img->w);
     img->h = roundf(img->h);
-    if (slot->prepared[pile] == (int)img->h) {
+    if (thumb->copies[pile].ref && thumb->copies[pile].holds == (int)img->h) {
+        img->ref = thumb->copies[pile].ref;
         return true;
     }
     int w = (int)img->w, h = (int)img->h;
@@ -49,11 +49,8 @@ bool rot_shelf_dither(rot_canvas *c, uint32_t ref, rot_shelf_box b, umber_comman
             q[3] = 255;
         }
     }
-    bool ok = umber_cpu_set_image(ush_layer_cpu_target_cpu(c->target), img->ref, w, h, pixels);
-    free(pixels);
-    if (ok) {
-        slot->prepared[pile] = h;
-    }
+    bool ok = rot_shelf_copy(c->images, c->cpu, thumb, pile, h, w, h, pixels);
+    img->ref = thumb->copies[pile].ref;
     return ok;
 }
 
@@ -123,7 +120,6 @@ static void caption(rot_canvas *c, float progress) {
     if (!step) {
         return;
     }
-    umber_cpu *cpu = ush_layer_cpu_target_cpu(c->target);
     umber_frame f = {.commands = c->commands + start, .count = c->count - start};
     int w = (int)roundf((float)(b.w + 4) * c->scale), h = (int)roundf((float)(b.h + 4) * c->scale);
     uint8_t *pixels = calloc((size_t)w * (size_t)h, 4);
@@ -135,7 +131,7 @@ static void caption(rot_canvas *c, float progress) {
         c->commands[i].y -= (float)b.y * c->scale;
     }
     c->count = start;
-    if (umber_cpu_draw(cpu, &f, pixels, w, h)) {
+    if (umber_cpu_draw(c->cpu, &f, pixels, w, h)) {
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 uint8_t *p = pixels + 4 * (y * w + x);
@@ -143,8 +139,8 @@ static void caption(rot_canvas *c, float progress) {
                 p[3] = p[3] > 127 && pattern[(y * (b.h + 4) / h) % 4][(x * (b.w + 4) / w) % 4] >= step * 4 ? 255 : 0;
             }
         }
-        uint32_t id = 64 + (uint32_t)step;
-        if (umber_cpu_set_image(cpu, id, w, h, pixels)) {
+        uint32_t id = ROT_SHELF_REFS + (uint32_t)step;
+        if (umber_cpu_set_image(c->cpu, id, w, h, pixels)) {
             rot_put(c, rot_area(b.x, b.y, b.w + 4, b.h + 4), UMBER_IMAGE, white, 0)->ref = id;
         }
     }

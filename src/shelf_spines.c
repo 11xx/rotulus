@@ -154,8 +154,8 @@ static uint32_t dye(rot_canvas *c, size_t i, uint32_t newer) {
     if (rgb) {
         rgb = rot_derived(rgb >> 8, i);
     } else {
-        uint32_t ref = rot_shelf_image(c->images, c->target, &c->m->items[i]);
-        rgb = ref ? c->images->slots[ref - 1].colour : ROT_SLATE;
+        const rot_shelf_thumb *thumb = rot_shelf_image(c->images, c->cpu, &c->m->items[i]);
+        rgb = thumb ? thumb->colour : ROT_SLATE;
     }
     return i ? rot_distinct(rgb, newer) : rgb;
 }

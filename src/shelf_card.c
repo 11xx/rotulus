@@ -88,11 +88,6 @@ static void paint(uint8_t *pixels, int w, int h, float hx, float hy, float scale
     }
 }
 
-static uint32_t slot(const rot_shelf_images *images, const rot_shelf_thumb *thumb, rot_card card) {
-    uint32_t row = (uint32_t)(thumb - images->slots);
-    return card.place == ROT_CARD_POINTED ? 49 + images->pointed : (card.place == ROT_CARD_PILE ? 33 : 17) + row;
-}
-
 void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card) {
     rot_shelf_thumb *thumb = rot_shelf_find(c->images, &c->m->items[i]);
     if (!thumb || !thumb->image.rgba) {
@@ -104,32 +99,20 @@ void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card) {
     float pad = card.ring ? 4 * c->scale + 1 : 1;
     int w = 2 * (int)ceilf(cosine * hx + sine * hy + pad), h = 2 * (int)ceilf(cosine * hy + sine * hx + pad);
     int holds = h | (int)(card.degrees * 2 + 32) << 16 | (card.ring != 0) << 24 | (int)card.bend << 25;
-    rot_shelf_images *images = c->images;
-    if (thumb->prepared[card.place] != holds) {
+    if (!thumb->copies[card.place].ref || thumb->copies[card.place].holds != holds) {
         uint8_t *pixels = calloc((size_t)w * (size_t)h, 4);
         if (!pixels) {
             return;
         }
         paint(pixels, w, h, hx, hy, c->scale, card, thumb->image);
-        if (card.place == ROT_CARD_POINTED) {
-            images->pointed ^= 1;
-            for (size_t j = 0; j < sizeof images->slots / sizeof *images->slots; j++) {
-                images->slots[j].prepared[card.place] = 0;
-            }
-        }
-        if (!umber_cpu_set_image_take(c->cpu, slot(images, thumb, card), w, h, pixels, NULL, NULL, 0)) {
+        if (!rot_shelf_copy(c->images, c->cpu, thumb, card.place, holds, w, h, pixels)) {
             return;
         }
-        /* The target notices another size or slot by itself, but not new pixels in the same place. */
-        if (c->target && card.place != ROT_CARD_POINTED && !thumb->prepared[card.place]) {
-            ush_layer_cpu_target_invalidate(c->target);
-        }
-        thumb->prepared[card.place] = holds;
     }
     umber_command *k = rot_put(c, b, UMBER_IMAGE, UINT32_MAX, 0);
     k->x = roundf(k->x + hx) - (float)(w / 2);
     k->y = roundf(k->y + hy) - (float)(h / 2);
     k->w = (float)w;
     k->h = (float)h;
-    k->ref = slot(images, thumb, card);
+    k->ref = thumb->copies[card.place].ref;
 }
