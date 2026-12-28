@@ -336,22 +336,29 @@ static void set_unlink(strip_set *set, const char *folder, size_t strips) {
     }
 }
 
-/* Strips of the earlier set, which are numbered without a hole. */
-static rot_status set_earlier(strip_set *set, size_t *out) {
+/* Leaves the path of the file in TO. A folder in its place is an error, and so is a look that fails. */
+static rot_status set_look(strip_set *set, size_t i, bool *found) {
     struct stat sb;
-    if (set->record != NULL && set_path(set, set->to, set->directory, SET_RECORD) && lstat(set->to, &sb) == 0 &&
-        S_ISDIR(sb.st_mode)) {
+    if (!set_path(set, set->to, set->directory, i)) {
         return ROT_ERR_IO;
     }
+    *found = lstat(set->to, &sb) == 0;
+    if (*found) {
+        return S_ISDIR(sb.st_mode) ? ROT_ERR_IO : ROT_OK;
+    }
+    return errno == ENOENT ? ROT_OK : rot_writer_status_from_errno(errno);
+}
+
+/* Strips of the earlier set, which are numbered without a hole. */
+static rot_status set_earlier(strip_set *set, size_t *out) {
+    bool found = false;
+    rot_status st = set->record != NULL ? set_look(set, SET_RECORD, &found) : ROT_OK;
     size_t n = 0;
-    for (bool found = true; found || n < set->count; ++n) {
-        found = set_path(set, set->to, set->directory, n) && lstat(set->to, &sb) == 0;
-        if (found && S_ISDIR(sb.st_mode)) {
-            return ROT_ERR_IO;
-        }
+    for (found = true; st == ROT_OK && (found || n < set->count); ++n) {
+        st = set_look(set, n, &found);
     }
     *out = n;
-    return ROT_OK;
+    return st;
 }
 
 /* Moves the earlier set aside, its record first, and the new one in, its record last. */
@@ -362,15 +369,12 @@ static rot_status set_swap(strip_set *set) {
         return st;
     }
     const size_t first = set->record != NULL ? 0U : 1U;
-    struct stat sb;
     for (size_t i = first; st == ROT_OK && i <= earlier; ++i) {
         size_t file = i == 0U ? SET_RECORD : earlier - i;
-        if (!set_path(set, set->to, set->directory, file)) {
-            st = ROT_ERR_IO;
-        } else if (lstat(set->to, &sb) == 0) {
+        bool found = false;
+        st = set_look(set, file, &found);
+        if (st == ROT_OK && found) {
             st = set_move(set, set->directory, set->earlier, file);
-        } else if (errno != ENOENT) {
-            st = rot_writer_status_from_errno(errno);
         }
     }
     size_t placed = 0;
