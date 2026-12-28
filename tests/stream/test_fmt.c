@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+
+#include "../work_count.h"
 #include "overlay_geom.h"
 #include "screen_stream_fmt.h"
 
@@ -382,6 +385,29 @@ static void test_rows_match_the_curves(void) {
     }
 }
 
+/* An HDR row goes through tables, not through powf, which would take several hundred instructions a pixel. */
+static void test_hdr_row_work(void) {
+    enum { COUNT = 1920, ROWS = 20 };
+    static uint32_t raw[COUNT];
+    static uint8_t rgba[COUNT * 4];
+    for (uint32_t i = 0; i < COUNT; ++i) {
+        raw[i] = i * 2654435761U;
+    }
+    rot_color_desc pq = {.tf = ROT_COLOR_TF_PQ, .primaries = ROT_COLOR_PRIM_BT2020};
+    rot_shm_convert_row((const uint8_t *)raw, COUNT, WL_SHM_FORMAT_XRGB2101010, pq, rgba);
+    int counter = work_counter_open();
+    work_start(counter);
+    for (int row = 0; row < ROWS; ++row) {
+        rot_shm_convert_row((const uint8_t *)raw, COUNT, WL_SHM_FORMAT_XRGB2101010, pq, rgba);
+    }
+    double work = work_stop(counter) / (COUNT * ROWS);
+    printf("instructions an HDR pixel: %.1f%s\n", work, counter < 0 ? " (not counted here)" : "");
+    assert(work <= 150.0);
+    if (counter >= 0) {
+        close(counter);
+    }
+}
+
 static void test_overlay_clip_spanning(void) {
     rot_rect region = {.x = 1100, .y = 100, .width = 400U, .height = 200U};
     rot_overlay_rect strips[ROT_OVERLAY_STRIP_COUNT];
@@ -413,6 +439,7 @@ int main(void) {
     test_16bit_int_and_fp16();
     test_hdr_tone_mapping();
     test_rows_match_the_curves();
+    test_hdr_row_work();
     test_overlay_clip_spanning();
     puts("PASS test_fmt");
     return 0;

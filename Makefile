@@ -138,7 +138,7 @@ build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENE
 
 build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp
 
-build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) src/image.c $(PUBLIC_HDRS) | build/engine
+build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
 	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 
@@ -303,7 +303,7 @@ build/stream:
 build/stream/pattern_client: $(STREAM_CLIENT_HDRS) $(STREAM_CLIENT_OBJS) tests/stream/pattern_client.c tests/stream/pattern.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) tests/stream/pattern_client.c $(STREAM_CLIENT_OBJS) -o $@ $(PKG_WL_LIBS) -lm
 
-build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overlay_geom.h tests/stream/test_fmt.c include/rotulus/rotulus.h | build/stream
+build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overlay_geom.h tests/stream/test_fmt.c tests/work_count.h include/rotulus/rotulus.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@ -lm
 	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
 
