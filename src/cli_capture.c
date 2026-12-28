@@ -712,6 +712,22 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
     return rc;
 }
 
+/* A low frame rate would pass for a screen at rest, so the wait has a stream of its own. A failure shows again in the
+ * stream that opens next. */
+static bool wait_for_slurp(rot_wl_capture *wl, rot_rect rect) {
+    const rot_screen_stream_config cfg = {.region = rect};
+    rot_screen_stream *stream = NULL;
+    rot_status st = rot_screen_stream_open(wl, &cfg, &stream);
+    if (st == ROT_OK) {
+        rot_frame frame = {0};
+        rot_image kept = {0};
+        st = rot_first_frame(wl, stream, true, &kept, &frame);
+        rot_image_free(&kept);
+        rot_screen_stream_close(stream);
+    }
+    return st != ROT_ERR_CANCELLED;
+}
+
 static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_config *cfg, rot_rect rect, bool slurped,
                                        rot_wl_capture **out_wl, rot_screen_stream **out_stream, rot_page **out_page,
                                        rot_overlay **out_ov, uint32_t *out_init_h, rot_origin *origin) {
@@ -722,6 +738,10 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         return st;
     }
 
+    if (slurped && !wait_for_slurp(wl, rect)) {
+        rot_wl_close(wl);
+        return ROT_ERR_CANCELLED;
+    }
     rot_screen_stream_config scfg = {
         .region = rect,
         .max_fps = opts->fps_set ? opts->fps : cfg->fps,
@@ -742,20 +762,17 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
     }
 
     rot_frame first = {0};
-    rot_image kept = {0};
-    st = rot_first_frame(wl, stream, slurped, &kept, &first);
+    st = rot_first_frame(wl, stream, false, NULL, &first);
     if (st != ROT_OK) {
         if (st != ROT_ERR_CANCELLED) {
             fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
         }
-        rot_image_free(&kept);
         rot_screen_stream_close(stream);
         rot_wl_close(wl);
         return st;
     }
 
     if (!rot_capture_origin(origin, wl, rect, rot_screen_stream_scale(stream))) {
-        rot_image_free(&kept);
         rot_screen_stream_close(stream);
         rot_wl_close(wl);
         return ROT_ERR_OVERFLOW;
@@ -773,7 +790,6 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         rot_page_step step = {0};
         st = rot_page_add(page, &first, &step);
     }
-    rot_image_free(&kept);
     if (st != ROT_OK) {
         fprintf(stderr, "rotulus: failed to initialise capture page (%s)\n", rot_status_name(st));
         rot_page_close(page);
