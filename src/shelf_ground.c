@@ -6,13 +6,17 @@
 
 enum { COVERED = 128, STEP = 2 };
 
+/* The cell at AT along an axis of LENGTH pixels with COUNT cells, or -1. FORWARD: they count from its start. */
+static int along(int at, int length, bool forward, int count) {
+    int n = (forward ? at : length - 1 - at) / ROT_GROUND_CELL;
+    return at >= 0 && at < length && n < count ? n : -1;
+}
+
 /* The index of the cell at X and Y, or -1. */
 static int cell(const rot_shelf_layout *l, int x, int y) {
-    int row = (l->top ? y : l->surface_height - 1 - y) / ROT_GROUND_CELL;
-    int column = (l->left ? x : l->surface_width - 1 - x) / ROT_GROUND_CELL;
-    bool inside = x >= 0 && y >= 0 && x < l->surface_width && y < l->surface_height;
-    inside &= row < ROT_GROUND_ROWS && column < ROT_GROUND_COLUMNS;
-    return inside ? row * ROT_GROUND_COLUMNS + column : -1;
+    int row = along(y, l->surface_height, l->top, ROT_GROUND_ROWS);
+    int column = along(x, l->surface_width, l->left, ROT_GROUND_COLUMNS);
+    return row >= 0 && column >= 0 ? row * ROT_GROUND_COLUMNS + column : -1;
 }
 
 void rot_ground_reset(rot_shelf_ground *g) {
@@ -94,14 +98,22 @@ void rot_ground_follow(rot_shelf_ground *g, ush_layer *host, const char *output,
 
 void rot_ground_read(rot_shelf_ground *g, const uint32_t *pixels, int width, int height) {
     uint32_t sum[ROT_GROUND_CELLS] = {0}, samples[ROT_GROUND_CELLS] = {0};
-    for (int i = 0; i < width * height; i++) {
-        int x = g->area.x + (2 * (i % width) + 1) * g->area.w / (2 * width);
-        int y = g->area.y + (2 * (i / width) + 1) * g->area.h / (2 * height);
-        int at = cell(&g->sampled, x, y);
-        if (at >= 0 && !(g->cells[at] & COVERED)) {
-            uint32_t p = pixels[i];
-            sum[at] += (54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 19 * (p & 255)) >> 9;
-            samples[at]++;
+    const rot_shelf_layout *l = &g->sampled;
+    for (int row = 0; row < height; row++) {
+        int y = g->area.y + (2 * row + 1) * g->area.h / (2 * height);
+        int cells = along(y, l->surface_height, l->top, ROT_GROUND_ROWS) * ROT_GROUND_COLUMNS;
+        /* X is the middle of the sample: area.w * (2 * i + 1) / (2 * width), carried from one to the next. */
+        int x = g->area.x + g->area.w / (2 * width), part = g->area.w % (2 * width);
+        for (int i = 0; i < width && cells >= 0; i++) {
+            int column = along(x, l->surface_width, l->left, ROT_GROUND_COLUMNS);
+            if (column >= 0 && !(g->cells[cells + column] & COVERED)) {
+                uint32_t p = pixels[row * width + i];
+                sum[cells + column] += (54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 19 * (p & 255)) >> 9;
+                samples[cells + column]++;
+            }
+            for (part += 2 * g->area.w; part >= 2 * width; part -= 2 * width) {
+                x++;
+            }
         }
     }
     int compared = 0, changed = 0;
