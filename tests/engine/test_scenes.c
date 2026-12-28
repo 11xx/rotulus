@@ -888,6 +888,76 @@ static void test_table_scrolls(void) {
     }
 }
 
+/* Content that repeats, with the most parts and lost frames each scene may end with. */
+static void test_repeating_content(void) {
+    static const struct {
+        uint64_t seed;
+        uint32_t parts; /* most that may remain */
+        uint32_t lost;
+    } cases[] = {
+        /* a calendar that jumps by several cells */
+        {UINT64_C(0x7613d872b612aa76), 2U, 3U},
+    };
+    sc_run_opts opts = {.ignore_rss_limit = running_under_asan()};
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        char name[64];
+        sc_scene *sc = NULL;
+        assert(sc_random_open(cases[i].seed, name, sizeof name, &sc));
+        sc_result res = sc_run_scene_open(sc, &opts);
+        assert(res.false_joins == 0U);
+        assert(res.parts <= cases[i].parts && res.lost_frames <= cases[i].lost);
+        sc_scene_close(sc);
+    }
+}
+
+/* A sheet of ruled cells repeats both ways, but the few filled ones tell its places apart. */
+static void test_sparse_sheet(void) {
+    enum { DOC_W = 1600, DOC_H = 2400, VIEW_W = 320, VIEW_H = 240, CELL_W = 88, CELL_H = 25, STEPS = 24 };
+    const size_t stride = (size_t)DOC_W * 4U;
+    uint8_t *doc = malloc(stride * DOC_H);
+    assert(doc != NULL);
+    memset(doc, 255, stride * DOC_H);
+    for (int y = 0; y < DOC_H; y += CELL_H) {
+        sc_fill_rect(doc, DOC_W, DOC_H, stride, 0, y, DOC_W, 1, (sc_rgba){212U, 212U, 212U, 255U});
+    }
+    for (int x = 0; x < DOC_W; x += CELL_W) {
+        sc_fill_rect(doc, DOC_W, DOC_H, stride, x, 0, 1, DOC_H, (sc_rgba){212U, 212U, 212U, 255U});
+    }
+    sc_font font = {0};
+    assert(sc_font_init(&font, 13.0f, false, false));
+    sc_rng rng = {.state = 3U};
+    for (int y = 0; y + CELL_H <= DOC_H; y += CELL_H) {
+        for (int x = 0; x + CELL_W <= DOC_W; x += CELL_W) {
+            if (sc_rng_u32(&rng, 100U) < 12U) {
+                char text[16];
+                (void)snprintf(text, sizeof text, "%u", sc_rng_u32(&rng, 100000U));
+                sc_font_draw(&font, doc, DOC_W, DOC_H, stride, x + 5, y + 3, text, (sc_rgba){30U, 30U, 30U, 255U});
+            }
+        }
+    }
+    sc_font_deinit(&font);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    int x = 0;
+    int y = 0;
+    int lost = 0;
+    for (int i = 0; i < STEPS; ++i) {
+        rot_frame frame = {
+            .width = VIEW_W, .height = VIEW_H, .stride = stride, .pixels = doc + (size_t)y * stride + (size_t)x * 4U};
+        rot_page_step step = {0};
+        assert(rot_page_add(page, &frame, &step) == ROT_OK);
+        lost += step.event == ROT_PAGE_LOST ? 1 : 0;
+        if (step.event != ROT_PAGE_LOST && step.part == 0U) {
+            assert(step.x == x && step.y == y);
+        }
+        x += (int)sc_rng_u32(&rng, 50U);
+        y += 8 + (int)sc_rng_u32(&rng, 72U);
+    }
+    assert(lost <= 3); /* a view of hardly more than rules cannot be placed */
+    rot_page_close(page);
+    free(doc);
+}
+
 static void test_flicker_placement(void) {
     char name[64];
     sc_scene *sc = NULL;
@@ -943,6 +1013,8 @@ int main(void) {
     test_child_status();
     test_random_consistency_and_pointer_rules();
     test_table_scrolls();
+    test_repeating_content();
+    test_sparse_sheet();
     test_flicker_placement();
     test_linked_page_smoke();
     puts("test_scenes: OK");

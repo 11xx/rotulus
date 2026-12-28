@@ -76,6 +76,12 @@ typedef struct rot_part_rec {
     uint32_t recent_count;
 } rot_part_rec;
 
+/* How far apart the cells of repeating content lie, both 0 where it does not repeat both ways. */
+typedef struct rot_grid {
+    uint32_t x;
+    uint32_t y;
+} rot_grid;
+
 typedef struct rot_match_hit {
     uint32_t part;
     int32_t x;
@@ -171,6 +177,8 @@ struct rot_page {
     size_t curr_xn;
     uint32_t curr_ylags[4];
     size_t curr_yn;
+    bool curr_grid_known;
+    rot_grid curr_grid;
     uint32_t *period_scratch;
     uint8_t *foot_mask;
     bool curr_blank_valid;

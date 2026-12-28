@@ -606,7 +606,75 @@ static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
     find_1d_min_lags(rs1, rs2, h, page->curr_ylags, &page->curr_yn);
     find_1d_min_lags(cs1, cs2, w, page->curr_xlags, &page->curr_xn);
     page->curr_periods_valid = true;
+    page->curr_grid_known = false;
     return ROT_OK;
+}
+
+/* The shortest lag along one axis at which the view agrees with itself in half its blocks, or 0. */
+static uint32_t find_self_period(const rot_page *page, const uint8_t *mask, const uint32_t *lags, size_t count,
+                                 bool across) {
+    uint32_t period = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (period > 0U && lags[i] >= period) {
+            continue;
+        }
+        int32_t dx = across ? (int32_t)lags[i] : 0;
+        int32_t dy = across ? 0 : (int32_t)lags[i];
+        rot_agreement agr = rot_plane_compare_above(&page->curr_plane, mask, &page->curr_plane, mask, dx, dy, 0.50);
+        if (agr.textured >= 8U && (uint64_t)agr.equal * 2U >= agr.textured) {
+            period = lags[i];
+        }
+    }
+    return period;
+}
+
+/* Whether the view repeats both across and down, as a calendar does. A page that repeats one way still differs along the
+ * other, but on a grid a perfect match can lie whole cells away from the truth. */
+static rot_status find_view_grid(rot_page *page, const uint8_t *mask, rot_grid *out) {
+    rot_status st = ensure_curr_periods(page, mask);
+    if (st == ROT_OK && !page->curr_grid_known) {
+        uint32_t across = find_self_period(page, mask, page->curr_xlags, page->curr_xn, true);
+        uint32_t down = across > 0U ? find_self_period(page, mask, page->curr_ylags, page->curr_yn, false) : 0U;
+        page->curr_grid = down > 0U ? (rot_grid){across, down} : (rot_grid){0};
+        page->curr_grid_known = true;
+    }
+    *out = st == ROT_OK ? page->curr_grid : (rot_grid){0};
+    return st;
+}
+
+/* Marks what the view cannot compare at this place: its own masked pixels and those the canvas has not seen. */
+static rot_status mask_footprint(rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask,
+                                 const uint8_t **out) {
+    *out = curr_mask;
+    if (ref_mask == NULL) {
+        return ROT_OK;
+    }
+    size_t pixels = (size_t)page->width * (size_t)page->height;
+    if (page->foot_mask == NULL) {
+        page->foot_mask = malloc(pixels);
+        if (page->foot_mask == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
+    }
+    if (curr_mask == NULL) {
+        memcpy(page->foot_mask, ref_mask, pixels);
+    } else {
+        for (size_t i = 0U; i < pixels; ++i) {
+            page->foot_mask[i] = (ref_mask[i] != 0U || curr_mask[i] != 0U) ? 1U : 0U;
+        }
+    }
+    *out = page->foot_mask;
+    return ROT_OK;
+}
+
+/* Whether the matched part of the view differs enough from itself one cell on, across as well as down. Without that every
+ * cell of the grid would have matched. */
+static bool footprint_is_distinct(const rot_page *page, const uint8_t *foot_mask, rot_grid grid) {
+    const uint32_t enough = min_textured_blocks(page->width, page->height, 8U);
+    const rot_plane *view = &page->curr_plane;
+    rot_agreement across = rot_plane_compare(view, foot_mask, view, foot_mask, (int32_t)grid.x, 0);
+    rot_agreement down = rot_plane_compare(view, foot_mask, view, foot_mask, 0, (int32_t)grid.y);
+    return across.textured - across.equal >= enough && down.textured - down.equal >= enough;
 }
 
 static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double tie_eq,
@@ -789,23 +857,10 @@ static rot_status check_canvas_periodic_rivals(rot_page *page, rot_canvas *canva
         sdy[sc++] = -dy;
     }
 
-    size_t pixels = (size_t)page->width * (size_t)page->height;
-    const uint8_t *foot_mask = curr_mask;
-    if (base_ref_mask != NULL) {
-        if (page->foot_mask == NULL) {
-            page->foot_mask = malloc(pixels);
-            if (page->foot_mask == NULL) {
-                return ROT_ERR_NO_MEMORY;
-            }
-        }
-        if (curr_mask == NULL) {
-            memcpy(page->foot_mask, base_ref_mask, pixels);
-        } else {
-            for (size_t i = 0U; i < pixels; ++i) {
-                page->foot_mask[i] = (base_ref_mask[i] != 0U || curr_mask[i] != 0U) ? 1U : 0U;
-            }
-        }
-        foot_mask = page->foot_mask;
+    const uint8_t *foot_mask = NULL;
+    st = mask_footprint(page, base_ref_mask, curr_mask, &foot_mask);
+    if (st != ROT_OK) {
+        return st;
     }
     double tie_eq = eq_ratio - 0.015;
     double least = fmin(fmin(tie_eq, rival_floor), (eq_ratio < 0.9999) ? 0.65 : ROT_NO_FLOOR);
@@ -915,6 +970,33 @@ static bool is_conclusive(const rot_page *page, const exact_eval *ev, const exac
     return true;
 }
 
+/* Candidates with real votes that share a row and others that share a column show content that repeats both ways. */
+static rot_grid find_candidate_grid(const exact_eval *evals, size_t eval_count) {
+    uint32_t top = 0U;
+    for (size_t i = 0U; i < eval_count; ++i) {
+        top = evals[i].votes > top ? evals[i].votes : top;
+    }
+    rot_grid grid = {0};
+    for (size_t i = 0U; i < eval_count; ++i) {
+        for (size_t j = 0U; j < i; ++j) {
+            const exact_eval *a = &evals[i];
+            const exact_eval *b = &evals[j];
+            if (a->part != b->part || a->eq_ratio < 0.25 || b->eq_ratio < 0.25 || (uint64_t)a->votes * 8U < top ||
+                (uint64_t)b->votes * 8U < top) {
+                continue;
+            }
+            uint32_t dx = (uint32_t)abs(a->x - b->x);
+            uint32_t dy = (uint32_t)abs(a->y - b->y);
+            if (dy < ROT_RIVAL_DIST_PX && dx >= ROT_RIVAL_DIST_PX && (grid.x == 0U || dx < grid.x)) {
+                grid.x = dx;
+            } else if (dx < ROT_RIVAL_DIST_PX && dy >= ROT_RIVAL_DIST_PX && (grid.y == 0U || dy < grid.y)) {
+                grid.y = dy;
+            }
+        }
+    }
+    return grid.x > 0U && grid.y > 0U ? grid : (rot_grid){0};
+}
+
 /* Repeating content can match where the page is not, so a step needs more than its pixels: motion or anchor votes. */
 static bool is_doubtful_step(const rot_page *page, const exact_eval *winner, const exact_eval *evals,
                              size_t eval_count) {
@@ -971,7 +1053,7 @@ static bool is_doubtful_step(const rot_page *page, const exact_eval *winner, con
 }
 
 static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t x, int32_t y, double eq_ratio,
-                                      const uint8_t *curr_mask, bool *out_unique, bool *out_ambiguous) {
+                                      rot_grid grid, const uint8_t *curr_mask, bool *out_unique, bool *out_ambiguous) {
     *out_unique = true;
     *out_ambiguous = false;
     rot_status st = rot_page_read_ref(page, page->parts[part_id].canvas, x, y);
@@ -985,6 +1067,22 @@ static rot_status verify_exact_unique(rot_page *page, uint32_t part_id, int32_t 
         rot_agreement base = rot_plane_compare(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, 0, 0);
         if (base.overlap < min_overlap_pixels(page->width, page->height, 8U)) {
             *out_unique = false;
+            return ROT_OK;
+        }
+    }
+
+    if (!is_expected_step(page, part_id, x, y)) {
+        const uint8_t *foot_mask = NULL;
+        st = grid.x > 0U ? ROT_OK : find_view_grid(page, curr_mask, &grid);
+        if (st == ROT_OK && grid.x > 0U) {
+            st = mask_footprint(page, ref_mask, curr_mask, &foot_mask);
+        }
+        if (st != ROT_OK) {
+            return st;
+        }
+        if (grid.x > 0U && !footprint_is_distinct(page, foot_mask, grid)) {
+            *out_unique = false;
+            *out_ambiguous = true;
             return ROT_OK;
         }
     }
@@ -1321,6 +1419,7 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exac
     }
 
     *out_eval_count = eval_count;
+    rot_grid grid = find_candidate_grid(evals, eval_count);
     bool any_ambiguous = false;
     for (size_t p = 0; p < page->part_count; ++p) {
         if (!page->parts[p].alive) {
@@ -1330,10 +1429,10 @@ static rot_status try_exact_match(rot_page *page, const uint8_t *curr_mask, exac
         bool amb = false;
         bool need_rival = false;
         if (select_part_winner(page, (uint32_t)p, evals, eval_count, &hit, &amb, &need_rival)) {
-            if (need_rival) {
+            if (need_rival || grid.x > 0U) {
                 bool unique = true;
                 bool p_amb = false;
-                st = verify_exact_unique(page, (uint32_t)p, hit.x, hit.y, hit.score, curr_mask, &unique, &p_amb);
+                st = verify_exact_unique(page, (uint32_t)p, hit.x, hit.y, hit.score, grid, curr_mask, &unique, &p_amb);
                 if (st != ROT_OK) {
                     return st;
                 }
@@ -1905,7 +2004,7 @@ static rot_status verify_approx_not_periodic(rot_page *page, rot_canvas *canvas,
     if (upgraded_exact) {
         bool unique = true;
         bool amb = false;
-        rot_status st = verify_exact_unique(page, part_id, ix, iy, 0.995, curr_mask, &unique, &amb);
+        rot_status st = verify_exact_unique(page, part_id, ix, iy, 0.995, (rot_grid){0}, curr_mask, &unique, &amb);
         if (st != ROT_OK) {
             return st;
         }
@@ -2380,8 +2479,8 @@ static rot_status try_held_predicted(rot_page *page, const uint8_t *curr_mask, r
     return ROT_OK;
 }
 
-rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_match_hit *out_hit, bool *out_found,
-                               bool *out_periodic) {
+static rot_status match_held(rot_page *page, const uint8_t *curr_mask, rot_match_hit *out_hit, bool *out_found,
+                             bool *out_periodic) {
     *out_found = false;
     *out_periodic = false;
     if (!page->has_held || page->held_canvas == NULL || page->held_index == NULL) {
@@ -2467,6 +2566,28 @@ rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_mat
     }
     return estimate_against_canvas(page, page->held_canvas, 0U, page->held_x, page->held_y, NULL, curr_mask, true, true,
                                    out_hit, out_found, out_periodic);
+}
+
+rot_status rot_page_match_held(rot_page *page, const uint8_t *curr_mask, rot_match_hit *out_hit, bool *out_found,
+                               bool *out_periodic) {
+    rot_status st = match_held(page, curr_mask, out_hit, out_found, out_periodic);
+    if (st != ROT_OK || !*out_found) {
+        return st;
+    }
+    /* On a grid only a step much shorter than its period tells the nearest cell from the next. */
+    rot_grid grid = {0};
+    st = find_view_grid(page, curr_mask, &grid);
+    double reach = 0.35 * (double)(grid.x < grid.y ? grid.x : grid.y);
+    if (st != ROT_OK || grid.x == 0U || hypot(out_hit->fx - page->held_fx, out_hit->fy - page->held_fy) <= reach) {
+        return st;
+    }
+    st = rot_page_read_ref(page, page->held_canvas, out_hit->x, out_hit->y);
+    const uint8_t *foot_mask = NULL;
+    if (st == ROT_OK) {
+        st = mask_footprint(page, get_ref_mask(page), curr_mask, &foot_mask);
+    }
+    *out_found = st == ROT_OK && footprint_is_distinct(page, foot_mask, grid);
+    return st;
 }
 
 rot_status rot_page_verify_join_overlap(rot_page *page, rot_part_rec *keep, rot_part_rec *drop, int32_t dx, int32_t dy,
