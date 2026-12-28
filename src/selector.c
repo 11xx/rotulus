@@ -70,6 +70,8 @@ struct rot_selector {
     bool move;
     point anchor, tip;
     rot_rect region;
+    ush_font_set fonts;
+    size_t hovered; /* The output under the pointer, or count before it enters one. */
 };
 
 static bool read_boxes(rot_selector *s, const char *path) {
@@ -154,6 +156,7 @@ static void on_pointer(void *data, const ush_layer_pointer_event *ev) {
             s->anchor.y += p.y - s->tip.y;
         }
         s->tip = p;
+        s->hovered = i;
         break;
     }
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_RIGHT && ev->pressed) {
@@ -253,19 +256,70 @@ static bool place_strips(view *v, ush_layer_surface *surface, const ush_layer_st
     return true;
 }
 
-static bool draw_label(view *v, const picture *p) {
+/* A face costs more to set up than all else here, so the one that draws the text also measures it. */
+static bool measure(const view *v, const char *text, float size, float *width, float *line) {
+    umber_text_caret_rect end = {0};
+    uint32_t n = (uint32_t)strlen(text);
+    if (!umber_cpu_text_caret(ush_layer_cpu_target_cpu(v->text), text, n, size, 400, 0, n, &end)) {
+        return false;
+    }
+    *width = floorf(end.x);
+    *line = umber_measure(ush_layer_cpu_target_measure_core(v->text), "", 0, size, 400, 0, 0, NULL, 0).line;
+    return true;
+}
+
+static float text_size(const view *v) {
+    return roundf(14 * ush_layer_surface_scale(v->label));
+}
+
+/* Draw every character a size can have where nobody sees it, so that the first label waits for no hinter. */
+static bool warm(const view *v) {
+    static const char text[] = "0123456789 x";
+    umber_command cmd = {
+        .kind = UMBER_TEXT,
+        .w = LABEL_WIDTH,
+        .h = LABEL_HEIGHT,
+        .colour = UINT32_MAX,
+        .p = {text_size(v), 400},
+        .length = sizeof text - 1,
+        .text = text,
+    };
+    uint8_t *pixels = calloc((size_t)LABEL_WIDTH * LABEL_HEIGHT, 4);
+    bool ok = pixels && umber_cpu_draw(ush_layer_cpu_target_cpu(v->text), &(umber_frame){.commands = &cmd, .count = 1},
+                                       pixels, LABEL_WIDTH, LABEL_HEIGHT);
+    free(pixels);
+    return ok;
+}
+
+/* Output I gets its label once, when the pointer enters it. */
+static bool open_label(rot_selector *s, size_t i) {
+    view *v = &s->views[i];
+    if (v->text) {
+        return true;
+    }
+    if (!s->fonts.count && !rot_layer_font(&s->fonts)) {
+        return false;
+    }
+    ush_layer_cpu_config cpu = {.transparent = true, .faces = s->fonts.faces, .face_count = 1};
+    return ush_layer_child_open(s->targets[i].surface, 0, 0, LABEL_WIDTH, LABEL_HEIGHT, &v->label) == USH_OK &&
+           ush_layer_surface_set_input_region(v->label, USH_LAYER_INPUT_NONE, NULL, 0) == USH_OK &&
+           ush_layer_surface_open_cpu_target(v->label, &cpu, &v->text) == USH_OK && warm(v);
+}
+
+static bool draw_label(rot_selector *s, size_t i, const picture *p) {
+    view *v = &s->views[i];
     if (!p->labelled) {
         return !v->shown.labelled || ush_layer_cpu_target_draw(v->text, &(umber_frame){0}) == USH_OK;
     }
     char text[32];
     int n = snprintf(text, sizeof text, "%u x %u", p->region_width, p->region_height);
-    if (n <= 0 || (size_t)n >= sizeof text) {
+    float w, h;
+    if (n <= 0 || (size_t)n >= sizeof text || !open_label(s, i) || !measure(v, text, text_size(v), &w, &h)) {
         return false;
     }
-    float scale = ush_layer_surface_scale(v->label), size = roundf(14 * scale);
-    umber_extent ext =
-        umber_measure(ush_layer_cpu_target_measure_core(v->text), text, (uint32_t)n, size, 400, 0, 0, NULL, 0);
-    float w = ext.width + 16 * scale, h = ext.line + 8 * scale;
+    float scale = ush_layer_surface_scale(v->label);
+    w += 16 * scale;
+    h += 8 * scale;
     float x = fmaxf(0, fminf((float)p->width * scale - w, (float)(p->pointer.x + 12) * scale));
     float y = (float)(p->pointer.y + 16) * scale;
     if (y + h > (float)p->height * scale) {
@@ -285,7 +339,7 @@ static bool draw_label(view *v, const picture *p) {
             .w = w,
             .h = h,
             .colour = UINT32_MAX,
-            .p = {size, 400},
+            .p = {text_size(v), 400},
             .length = (uint32_t)n,
             .text = text,
         },
@@ -304,20 +358,20 @@ static bool draw(rot_selector *s, size_t i, const picture *p) {
         strip(0, p->top, p->left, p->bottom),
         strip(p->right, p->top, p->width, p->bottom),
     };
-    if (!draw_label(v, p) || !place_strips(v, surface, specs) || ush_layer_surface_request_frame(surface) != USH_OK ||
-        ush_layer_surface_commit(surface) != USH_OK) {
+    if (!draw_label(s, i, p) || !place_strips(v, surface, specs) ||
+        ush_layer_surface_request_frame(surface) != USH_OK || ush_layer_surface_commit(surface) != USH_OK) {
         return false;
     }
     v->shown = *p;
     return ush_layer_flush(s->layer) != USH_ERR_IO;
 }
 
-static bool hide(view *v, ush_layer_surface *surface) {
+static bool hide(rot_selector *s, size_t i) {
     ush_layer_strip_spec specs[STRIPS];
-    for (size_t i = 0; i < STRIPS; i++) {
-        specs[i] = strip(0, 0, 0, 0);
+    for (size_t j = 0; j < STRIPS; j++) {
+        specs[j] = strip(0, 0, 0, 0);
     }
-    return draw_label(v, &(picture){0}) && place_strips(v, surface, specs);
+    return draw_label(s, i, &(picture){0}) && place_strips(&s->views[i], s->targets[i].surface, specs);
 }
 
 /* One frame per callback: while one is owed, the pointer moves on and only its latest position is drawn. */
@@ -336,23 +390,6 @@ static bool draw_changes(rot_selector *s) {
         }
     }
     return true;
-}
-
-static bool open_labels(rot_selector *s) {
-    ush_font_set fonts;
-    if (!rot_layer_font(&fonts)) {
-        return false;
-    }
-    ush_layer_cpu_config cpu = {.transparent = true, .faces = fonts.faces, .face_count = 1};
-    bool ok = true;
-    for (size_t i = 0; ok && i < s->count; i++) {
-        view *v = &s->views[i];
-        ok = ush_layer_child_open(s->targets[i].surface, 0, 0, LABEL_WIDTH, LABEL_HEIGHT, &v->label) == USH_OK &&
-             ush_layer_surface_set_input_region(v->label, USH_LAYER_INPUT_NONE, NULL, 0) == USH_OK &&
-             ush_layer_surface_open_cpu_target(v->label, &cpu, &v->text) == USH_OK;
-    }
-    ush_font_set_deinit(&fonts);
-    return ok;
 }
 
 static void on_global(void *data, struct wl_registry *registry, uint32_t name, const char *iface, uint32_t version) {
@@ -398,7 +435,7 @@ static bool open_outputs(rot_selector *s) {
     if (!count || !s->targets || !s->outputs || !s->views) {
         return false;
     }
-    s->count = count;
+    s->count = s->hovered = count;
     if (s->shapes && s->seat && ush_layer_has_cursor_shape(s->layer)) {
         s->pointer = wl_seat_get_pointer(s->seat);
         if (s->pointer) {
@@ -463,6 +500,7 @@ void rot_selector_close(rot_selector *s) {
         wp_presentation_destroy(s->presentation);
     }
     ush_layer_close(s->layer);
+    ush_font_set_deinit(&s->fonts);
     free(s->targets);
     free(s->outputs);
     free(s->views);
@@ -471,12 +509,11 @@ void rot_selector_close(rot_selector *s) {
 }
 
 static bool select_and_clear(rot_selector *s) {
-    /* The first dimmed frame waits for no font. */
-    if (!open_outputs(s) || !draw_changes(s) || !open_labels(s)) {
+    if (!open_outputs(s)) {
         return false;
     }
     while (s->state == HOVER || s->state == DRAG) {
-        if (!draw_changes(s)) {
+        if (!draw_changes(s) || (s->hovered < s->count && !open_label(s, s->hovered))) {
             return false;
         }
         if (rot_sig_cancel_requested() || rot_sig_finish_requested()) {
@@ -496,7 +533,7 @@ static bool select_and_clear(rot_selector *s) {
             s->state != SELECTED ||
             ((int64_t)r.x < (int64_t)o->logical_x + o->logical_w && (int64_t)r.x + r.width > o->logical_x &&
              (int64_t)r.y < (int64_t)o->logical_y + o->logical_h && (int64_t)r.y + r.height > o->logical_y);
-        if (!hide(&s->views[i], s->targets[i].surface)) {
+        if (!hide(s, i)) {
             return false;
         }
     }

@@ -190,9 +190,9 @@ def read_frames(log, begin):
 def check_cost(pointer):
     """A fast drag on the first of two outputs, judged by what the selector asks of the compositor."""
     log = Path("wayland.log")
+    pointer.position(80, 60)
     with log.open("w") as stderr:
         app = start("snip", "--copy", "none", stderr=stderr, env=dict(os.environ, WAYLAND_DEBUG="client"))
-    pointer.position(80, 60)
     time.sleep(0.2)
     pointer.event(2, 272, 1)
     time.sleep(0.2)
@@ -210,6 +210,8 @@ def check_cost(pointer):
     assert len(set(outputs.values())) == 2, outputs
     drawn = [f for f in frames.values() if f]
     assert len(drawn) == 1, ("an untouched output was redrawn", {k: len(f) for k, f in frames.items()})
+    children = re.findall(r"get_subsurface\(.*?, wl_surface[#@](\d+)\)", "".join(lines))
+    assert sorted(map(children.count, set(children))) == [4, 5], "an output without the pointer paid for a label"
     seen = sum("wl_pointer" in line and ".motion(" in line for line in lines[begin:])
     assert seen >= moves and 10 <= len(drawn[0]) < moves, (seen, len(drawn[0]))
     assert not any(early for early, _ in drawn[0]), "a commit did not wait for its frame"
