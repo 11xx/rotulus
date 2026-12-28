@@ -79,7 +79,7 @@ SCENES_LIBS := $(ENGINE_LIBS)
 SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
 LIB_BASE_SRCS = src/image.c
-LIB_IO_SRCS = src/engine/writer.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
+LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
 LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
 	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
 	src/engine/page_match.c
@@ -479,3 +479,19 @@ shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
 	cp build/e2e/scroll_client build/shelf/
 	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/e2e/settings.py tests/text_fake.py build/shelf/tests/
 	bash tests/e2e/shelf_runs.sh "$(NESTED_HYPRLAND)"
+
+# BENCH_BASE names another built checkout to alternate with, BENCH_ROWS an expression that selects rows.
+BENCH_ROUNDS ?= 15
+BENCH_CACHE ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)
+BENCH_TREES = $(if $(BENCH_BASE),base=$(BENCH_BASE)) new=.
+BENCH_DRAW_SRCS = tests/bench/bench.c tests/bench/pictures.c $(filter tests/scenes/content%.c tests/scenes/glyphs.c tests/scenes/draw_prim.c,$(SCENES_CORE_SRCS))
+
+.PHONY: bench-png
+bench-png: build/librotulus.a
+	@mkdir -p build/bench
+	@set -e; builds=; for tree in $(BENCH_TREES); do name=$${tree%%=*}; dir=$${tree#*=}; \
+	$(CC) -std=c11 -O2 -I$$dir/include -I$$dir/src -I$$dir/providers -Itests/scenes -Itests/bench $(ENGINE_CFLAGS) $(CLI_CFLAGS) \
+		tests/bench/$(@:bench-%=%).c $(BENCH_DRAW_SRCS) $$(printf "$$dir/%s " $(CLI_UNIT_SRCS)) $$dir/build/librotulus.a \
+		-o build/bench/$(@:bench-%=%)-$$name $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread; \
+	builds="$$builds $$name=build/bench/$(@:bench-%=%)-$$name"; done; \
+	XDG_CACHE_HOME=$(BENCH_CACHE) python3 tests/bench/compare.py --rounds $(BENCH_ROUNDS) --rows '$(BENCH_ROWS)' $$builds

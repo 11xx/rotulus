@@ -7,7 +7,10 @@
 extern "C" {
 #endif
 
-/* Row-streaming RGBA source so pages never have to sit in memory whole. Alpha is 0 where unseen. */
+/*
+ * Row-streaming RGBA source so pages never have to sit in memory whole. Alpha is 0 where unseen. A writer may call
+ * read from threads of its own, one call at a time.
+ */
 typedef struct rot_row_source {
     uint32_t width;
     uint32_t height;

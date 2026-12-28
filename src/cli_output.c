@@ -14,6 +14,7 @@
 
 enum {
     ROT_UNIQUE_NAME_MAX_TRIES = 10000,
+    CONVERT_PIXELS = 16,
 };
 
 rot_status rot_cli_choose_format(rot_image_format requested, const char *out_path, const rot_row_source *source,
@@ -206,6 +207,19 @@ void rot_cli_emit_strips_json(FILE *fp, const rot_cli_result *res) {
     fputs("\n}\n", fp);
 }
 
+typedef uint32_t pixel_block __attribute__((vector_size(CONVERT_PIXELS * 4)));
+
+static void convert_pixels(const uint8_t *src, uint8_t *dst, size_t bytes, bool bgr) {
+    pixel_block px = {0};
+    memcpy(&px, src, bytes);
+    if (bgr) {
+        pixel_block red_blue = px & 0x00FF00FFU;
+        px = (px & 0x0000FF00U) | (red_blue >> 16U) | (red_blue << 16U);
+    }
+    px |= 0xFF000000U;
+    memcpy(dst, &px, bytes);
+}
+
 static rot_status frame_source_read(void *ctx, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
     const rot_frame *frame = ctx;
     if (frame == NULL || frame->pixels == NULL || rgba == NULL || y > frame->height || rows > frame->height - y) {
@@ -214,21 +228,13 @@ static rot_status frame_source_read(void *ctx, uint32_t y, uint32_t rows, uint8_
     for (uint32_t r = 0U; r < rows; ++r) {
         const uint8_t *src = frame->pixels + (size_t)(y + r) * frame->stride;
         uint8_t *dst = rgba + (size_t)r * stride;
-        if (frame->bgr) {
-            for (uint32_t x = 0U; x < frame->width; ++x) {
-                dst[(size_t)x * 4U + 0U] = src[(size_t)x * 4U + 2U];
-                dst[(size_t)x * 4U + 1U] = src[(size_t)x * 4U + 1U];
-                dst[(size_t)x * 4U + 2U] = src[(size_t)x * 4U + 0U];
-                dst[(size_t)x * 4U + 3U] = 255U;
-            }
-        } else {
-            for (uint32_t x = 0U; x < frame->width; ++x) {
-                dst[(size_t)x * 4U + 0U] = src[(size_t)x * 4U + 0U];
-                dst[(size_t)x * 4U + 1U] = src[(size_t)x * 4U + 1U];
-                dst[(size_t)x * 4U + 2U] = src[(size_t)x * 4U + 2U];
-                dst[(size_t)x * 4U + 3U] = 255U;
-            }
+        size_t len = (size_t)frame->width * 4U;
+        for (; len >= sizeof(pixel_block); len -= sizeof(pixel_block)) {
+            convert_pixels(src, dst, sizeof(pixel_block), frame->bgr);
+            src += sizeof(pixel_block);
+            dst += sizeof(pixel_block);
         }
+        convert_pixels(src, dst, len, frame->bgr);
     }
     return ROT_OK;
 }

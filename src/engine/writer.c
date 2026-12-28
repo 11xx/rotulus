@@ -2,12 +2,12 @@
 #define _DEFAULT_SOURCE
 
 #include "engine/writer.h"
+#include "engine/png_encode.h"
 #include "engine/writer_internal.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,15 +15,12 @@
 #include <jxl/encode.h>
 #include <jxl/memory_manager.h>
 #include <jxl/thread_parallel_runner.h>
-#include <png.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 enum {
-    PNG_BAND_TARGET_BYTES = 1024 * 1024,
-    PNG_COMPRESSION_LEVEL = 3,
     JXL_BAND_TARGET_BYTES = 4 * 1024 * 1024,
     JXL_OUT_BYTES = 64 * 1024,
     JXL_MM_MMAP_THRESHOLD = 256 * 1024,
@@ -93,19 +90,6 @@ static const jxl_profile jxl_profiles[] = {
     },
 };
 
-typedef struct png_write_ctx {
-    const rot_row_source *source;
-    FILE *fp;
-    uint32_t y0;
-    uint32_t height;
-    bool composite_white;
-    rot_cancel_fn cancelled;
-    void *cancel_ctx;
-    uint8_t *rgba_band;
-    uint8_t *rgb_row;
-    rot_status status;
-} png_write_ctx;
-
 typedef struct jxl_out_ctx {
     FILE *fp;
     uint8_t *buf;
@@ -129,7 +113,7 @@ typedef struct jxl_chunk_ctx {
     pthread_mutex_t mu;
 } jxl_chunk_ctx;
 
-static rot_status io_status_from_errno(int err) {
+rot_status rot_writer_status_from_errno(int err) {
     if (err == ENOSPC || err == EDQUOT || err == EFBIG) {
         return ROT_ERR_NO_SPACE;
     }
@@ -154,32 +138,6 @@ static mode_t current_file_mode(void) {
         fclose(fp);
     }
     return (mode_t)(0666 & ~mask);
-}
-
-static void png_silent_error(png_structp png, png_const_charp msg) {
-    (void)msg;
-    png_longjmp(png, 1);
-}
-
-static void png_silent_warning(png_structp png, png_const_charp msg) {
-    (void)png;
-    (void)msg;
-}
-
-static void png_write_data_cb(png_structp png, png_bytep data, png_size_t len) {
-    png_write_ctx *ctx = png_get_io_ptr(png);
-    if (fwrite(data, 1U, len, ctx->fp) != len) {
-        ctx->status = io_status_from_errno(errno);
-        png_longjmp(png, 1);
-    }
-}
-
-static void png_flush_data_cb(png_structp png) {
-    png_write_ctx *ctx = png_get_io_ptr(png);
-    if (fflush(ctx->fp) != 0) {
-        ctx->status = io_status_from_errno(errno);
-        png_longjmp(png, 1);
-    }
 }
 
 static bool has_suffix_ci(const char *path, const char *suffix) {
@@ -271,7 +229,7 @@ static rot_status create_temp_file(const char *final_path, char **out_tmp_path, 
     if (fd < 0) {
         int err = errno;
         free(tmpl);
-        return io_status_from_errno(err);
+        return rot_writer_status_from_errno(err);
     }
     (void)fchmod(fd, current_file_mode());
     FILE *fp = fdopen(fd, "w+b");
@@ -280,7 +238,7 @@ static rot_status create_temp_file(const char *final_path, char **out_tmp_path, 
         close(fd);
         (void)unlink(tmpl);
         free(tmpl);
-        return io_status_from_errno(err);
+        return rot_writer_status_from_errno(err);
     }
     *out_tmp_path = tmpl;
     *out_fp = fp;
@@ -290,7 +248,7 @@ static rot_status create_temp_file(const char *final_path, char **out_tmp_path, 
 static rot_status commit_temp_file(FILE *fp, char *tmp_path, const char *final_path, rot_status st,
                                    rot_cancel_fn cancelled, void *cancel_ctx) {
     if (fclose(fp) != 0 && st == ROT_OK) {
-        st = io_status_from_errno(errno);
+        st = rot_writer_status_from_errno(errno);
     }
     if (st == ROT_OK && cancelled != NULL && cancelled(cancel_ctx)) {
         st = ROT_ERR_CANCELLED;
@@ -299,138 +257,23 @@ static rot_status commit_temp_file(FILE *fp, char *tmp_path, const char *final_p
         int err = errno;
         (void)unlink(tmp_path);
         free(tmp_path);
-        return (st != ROT_OK) ? st : io_status_from_errno(err);
+        return (st != ROT_OK) ? st : rot_writer_status_from_errno(err);
     }
     free(tmp_path);
     return ROT_OK;
 }
 
-static void pack_rgb_row(const uint8_t *rgba, uint8_t *rgb, uint32_t width, bool composite_white) {
-    if (!composite_white) {
-        for (uint32_t x = 0; x < width; ++x) {
-            rgb[(size_t)x * 3U + 0U] = rgba[(size_t)x * 4U + 0U];
-            rgb[(size_t)x * 3U + 1U] = rgba[(size_t)x * 4U + 1U];
-            rgb[(size_t)x * 3U + 2U] = rgba[(size_t)x * 4U + 2U];
-        }
-        return;
+void rot_writer_pack_rgb(const uint8_t *rgba, uint8_t *rgb, size_t pixels) {
+    /* The two spare bytes of every eight-byte store are overwritten by the next one. */
+    for (; pixels > 2U; pixels -= 2U, rgba += 8, rgb += 6) {
+        uint64_t v;
+        memcpy(&v, rgba, sizeof v);
+        v = (v & UINT64_C(0xFFFFFF)) | ((v >> 8U) & UINT64_C(0xFFFFFF000000));
+        memcpy(rgb, &v, sizeof v);
     }
-    for (uint32_t x = 0; x < width; ++x) {
-        uint8_t a = rgba[(size_t)x * 4U + 3U];
-        if (a == 255U) {
-            rgb[(size_t)x * 3U + 0U] = rgba[(size_t)x * 4U + 0U];
-            rgb[(size_t)x * 3U + 1U] = rgba[(size_t)x * 4U + 1U];
-            rgb[(size_t)x * 3U + 2U] = rgba[(size_t)x * 4U + 2U];
-        } else if (a == 0U) {
-            rgb[(size_t)x * 3U + 0U] = 255U;
-            rgb[(size_t)x * 3U + 1U] = 255U;
-            rgb[(size_t)x * 3U + 2U] = 255U;
-        } else {
-            uint32_t inv = 255U - (uint32_t)a;
-            rgb[(size_t)x * 3U + 0U] = (uint8_t)(((uint32_t)rgba[(size_t)x * 4U + 0U] * a + 255U * inv + 127U) / 255U);
-            rgb[(size_t)x * 3U + 1U] = (uint8_t)(((uint32_t)rgba[(size_t)x * 4U + 1U] * a + 255U * inv + 127U) / 255U);
-            rgb[(size_t)x * 3U + 2U] = (uint8_t)(((uint32_t)rgba[(size_t)x * 4U + 2U] * a + 255U * inv + 127U) / 255U);
-        }
+    for (; pixels > 0U; --pixels, rgba += 4, rgb += 3) {
+        memmove(rgb, rgba, 3U);
     }
-}
-
-static uint32_t pick_band_rows(uint32_t width, uint32_t max_rows) {
-    size_t row_bytes = (size_t)width * 4U;
-    uint32_t rows = (row_bytes >= PNG_BAND_TARGET_BYTES) ? 1U : (uint32_t)(PNG_BAND_TARGET_BYTES / row_bytes);
-    if (rows > 64U) {
-        rows = 64U;
-    }
-    if (rows > max_rows) {
-        rows = max_rows;
-    }
-    return (rows == 0U) ? 1U : rows;
-}
-
-static rot_status write_png_rows(png_structp png, png_infop info, png_write_ctx *ctx, uint32_t band_rows) {
-    const rot_row_source *src = ctx->source;
-    bool write_rgba = src->has_unseen && !ctx->composite_white;
-    size_t rgba_stride = (size_t)src->width * 4U;
-
-    if (setjmp(png_jmpbuf(png))) {
-        return (ctx->status != ROT_OK) ? ctx->status : ROT_ERR_IO;
-    }
-
-    png_set_write_fn(png, ctx, png_write_data_cb, png_flush_data_cb);
-    png_set_compression_level(png, PNG_COMPRESSION_LEVEL);
-    png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
-    png_set_IHDR(png, info, src->width, ctx->height, 8, write_rgba ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-
-    uint32_t done = 0;
-    while (done < ctx->height) {
-        if (ctx->cancelled != NULL && ctx->cancelled(ctx->cancel_ctx)) {
-            ctx->status = ROT_ERR_CANCELLED;
-            return ROT_ERR_CANCELLED;
-        }
-        uint32_t n = (ctx->height - done < band_rows) ? (ctx->height - done) : band_rows;
-        rot_status st = src->read(src->context, ctx->y0 + done, n, ctx->rgba_band, rgba_stride);
-        if (st != ROT_OK) {
-            ctx->status = st;
-            return st;
-        }
-        for (uint32_t i = 0; i < n; ++i) {
-            uint8_t *row_rgba = ctx->rgba_band + (size_t)i * rgba_stride;
-            if (write_rgba) {
-                png_write_row(png, row_rgba);
-            } else {
-                pack_rgb_row(row_rgba, ctx->rgb_row, src->width, ctx->composite_white && src->has_unseen);
-                png_write_row(png, ctx->rgb_row);
-            }
-        }
-        done += n;
-    }
-    png_write_end(png, NULL);
-    return ROT_OK;
-}
-
-static rot_status write_png_to_stream(FILE *fp, const rot_row_source *source, uint32_t y0, uint32_t height,
-                                      bool composite_white, rot_cancel_fn cancelled, void *cancel_ctx) {
-    uint32_t band_rows = pick_band_rows(source->width, height);
-    size_t rgba_stride = (size_t)source->width * 4U;
-    bool write_rgba = source->has_unseen && !composite_white;
-
-    png_write_ctx ctx = {
-        .source = source,
-        .fp = fp,
-        .y0 = y0,
-        .height = height,
-        .composite_white = composite_white,
-        .cancelled = cancelled,
-        .cancel_ctx = cancel_ctx,
-        .rgba_band = malloc((size_t)band_rows * rgba_stride),
-        .rgb_row = write_rgba ? NULL : malloc((size_t)source->width * 3U),
-        .status = ROT_OK,
-    };
-    if (ctx.rgba_band == NULL || (!write_rgba && ctx.rgb_row == NULL)) {
-        free(ctx.rgba_band);
-        free(ctx.rgb_row);
-        return ROT_ERR_NO_MEMORY;
-    }
-
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, png_silent_error, png_silent_warning);
-    if (png == NULL) {
-        free(ctx.rgba_band);
-        free(ctx.rgb_row);
-        return ROT_ERR_NO_MEMORY;
-    }
-    png_infop info = png_create_info_struct(png);
-    if (info == NULL) {
-        png_destroy_write_struct(&png, NULL);
-        free(ctx.rgba_band);
-        free(ctx.rgb_row);
-        return ROT_ERR_NO_MEMORY;
-    }
-
-    rot_status st = write_png_rows(png, info, &ctx, band_rows);
-    png_destroy_write_struct(&png, &info);
-    free(ctx.rgba_band);
-    free(ctx.rgb_row);
-    return st;
 }
 
 rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *source, uint32_t y0, uint32_t height,
@@ -446,6 +289,14 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
         return ROT_ERR_CANCELLED;
     }
 
+    rot_png_job job = {
+        .source = source,
+        .y0 = y0,
+        .height = height,
+        .composite_white = composite_white,
+        .cancelled = cancelled,
+        .cancel_ctx = cancel_ctx,
+    };
     if (strcmp(path, "-") == 0) {
         (void)fflush(stdout);
         int dup_fd = dup(STDOUT_FILENO);
@@ -457,9 +308,9 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
             close(dup_fd);
             return ROT_ERR_IO;
         }
-        rot_status st = write_png_to_stream(fp, source, y0, height, composite_white, cancelled, cancel_ctx);
+        rot_status st = rot_png_encode(fp, &job);
         if (fclose(fp) != 0 && st == ROT_OK) {
-            st = io_status_from_errno(errno);
+            st = rot_writer_status_from_errno(errno);
         }
         return st;
     }
@@ -470,7 +321,7 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
     if (st != ROT_OK) {
         return st;
     }
-    st = write_png_to_stream(fp, source, y0, height, composite_white, cancelled, cancel_ctx);
+    st = rot_png_encode(fp, &job);
     return commit_temp_file(fp, tmp_path, path, st, cancelled, cancel_ctx);
 }
 
@@ -571,7 +422,7 @@ static void jxl_out_release_buffer(void *opaque, size_t written) {
     if (written > 0U && !o->failed) {
         if (fwrite(o->buf, 1U, written, o->fp) != written) {
             o->failed = true;
-            o->status = io_status_from_errno(errno);
+            o->status = rot_writer_status_from_errno(errno);
         }
     }
 }
@@ -580,7 +431,7 @@ static void jxl_out_seek(void *opaque, uint64_t pos) {
     jxl_out_ctx *o = opaque;
     if (!o->failed && fseeko(o->fp, (off_t)pos, SEEK_SET) != 0) {
         o->failed = true;
-        o->status = io_status_from_errno(errno);
+        o->status = rot_writer_status_from_errno(errno);
     }
 }
 
@@ -658,7 +509,7 @@ static const void *jxl_chunk_get_color(void *opaque, size_t xpos, size_t ypos, s
             if (src->has_unseen) {
                 memcpy(d, s, xsize * 4U);
             } else {
-                pack_rgb_row(s, d, (uint32_t)xsize, false);
+                rot_writer_pack_rgb(s, d, xsize);
             }
         }
         done += take;
