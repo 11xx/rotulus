@@ -3,14 +3,22 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/pidfd.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "cli_opts.h"
+#include "cli_signals.h"
+
+/* wl-copy leaves a child behind and returns as soon as it owns the clipboard. */
+enum { HELPER_MS = 10000 };
 
 static pid_t start_helper(int input, rot_copy_mode mode, const char *path) {
     pid_t pid = fork();
@@ -37,10 +45,38 @@ static pid_t start_helper(int input, rot_copy_mode mode, const char *path) {
     return pid;
 }
 
+/* False if the helper hangs or the user cancels. The next picture waits for this one, so neither may block. */
+static bool helper_returns(pid_t pid) {
+    int fd = pidfd_open(pid, 0);
+    if (fd < 0) {
+        return true;
+    }
+    struct pollfd fds[2] = {{.fd = fd, .events = POLLIN}, {.fd = rot_sig_fd(), .events = POLLIN}};
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t end = now.tv_sec * 1000 + now.tv_nsec / 1000000 + HELPER_MS;
+    while (!rot_sig_cancel_requested()) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t left = end - (now.tv_sec * 1000 + now.tv_nsec / 1000000);
+        if (left <= 0 || (poll(fds, 2, (int)left) < 0 && errno != EINTR) || fds[0].revents) {
+            break;
+        }
+        if (fds[1].revents) {
+            rot_sig_drain();
+        }
+    }
+    close(fd);
+    return fds[0].revents != 0;
+}
+
 static bool run_helper(int input, rot_copy_mode mode, const char *path) {
     pid_t pid = start_helper(input, mode, path);
     if (pid < 0) {
         return false;
+    }
+    bool returned = helper_returns(pid);
+    if (!returned) {
+        kill(pid, SIGKILL);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -52,7 +88,9 @@ static bool run_helper(int input, rot_copy_mode mode, const char *path) {
         return true;
     }
     fprintf(stderr, "rotulus: nothing copied (%s)\n",
-            WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH" : "wl-copy failed");
+            !returned                                         ? "wl-copy did not finish"
+            : WIFEXITED(status) && WEXITSTATUS(status) == 127 ? "wl-copy not found in PATH"
+                                                              : "wl-copy failed");
     return false;
 }
 

@@ -160,6 +160,11 @@ def test(home):
         assert not run("text", source, "--provider", "hostile/bad", code=2).stdout
     for sig in (signal.SIGINT, signal.SIGTERM):
         cancel(home, source, sig)
+    works = clipboard.read_text()
+    clipboard.write_text('#!/bin/sh\necho $$ >"$HOME/pid"\nexec /usr/bin/sleep 120\n')
+    cancel(home, source, signal.SIGTERM, ["--copy"], {}, "猫\n고양이\n")
+    clipboard.write_text(works)
+    assert "changed while" in run("text", source, "--provider", "local/book", TEXT_SWAP="1", code=2).stderr
 
     sizes = [(0, "0 bytes"), (999, "999 bytes"), (1000, "1 kB"), (38962707, "39 MB"),
              (2100000000, "2 GB"), (2**63 - 1, "9223372037 GB")]
@@ -174,10 +179,10 @@ def test(home):
     (directory / "sizes.json").unlink()
 
 
-def cancel(home, source, sig):
+def cancel(home, source, sig, more=(), env=dict(TEXT_HANG="1"), text=""):
     pid_file = home / "pid"
     pid_file.unlink(missing_ok=True)
-    proc = subprocess.Popen([binary, "text", source, "--provider", "local/book"], env=os.environ | {"TEXT_HANG": "1"},
+    proc = subprocess.Popen([binary, "text", source, "--provider", "local/book", *more], env=os.environ | env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for _ in range(500):
@@ -188,7 +193,7 @@ def cancel(home, source, sig):
         pid = int(pid_file.read_text())
         proc.send_signal(sig)
         out, err = proc.communicate(timeout=3)
-        assert proc.returncode == 130 and not out and not err, (proc.returncode, out, err)
+        assert proc.returncode == 130 and out.decode() in ("", text) and (more or not err), (proc.returncode, out, err)
         for _ in range(100):
             stat = Path(f"/proc/{pid}/stat")
             try:

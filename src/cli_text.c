@@ -19,6 +19,7 @@ typedef struct picture {
     char path[PATH_MAX];
     char digest[65];
     char cache[PATH_MAX];
+    struct stat file;
     uint32_t width, height;
 } picture;
 
@@ -54,8 +55,7 @@ static bool open_picture(const rot_config *cfg, const rot_item *snip, const char
         return false;
     }
 
-    struct stat st;
-    if (stat(pic->path, &st) || !S_ISREG(st.st_mode)) {
+    if (stat(pic->path, &pic->file) || !S_ISREG(pic->file.st_mode)) {
         return false;
     }
     png_image png = {.version = PNG_IMAGE_VERSION};
@@ -91,6 +91,15 @@ static bool same_size(const picture *pic, json_t *result) {
     json_t *image = json_object_get(result, "image");
     return json_integer_value(json_object_get(image, "width")) == pic->width &&
            json_integer_value(json_object_get(image, "height")) == pic->height;
+}
+
+/* Providers open the picture by its name, so another program can put a new one in its place meanwhile. */
+static bool untouched(const picture *pic) {
+    struct stat now;
+    const struct stat *was = &pic->file;
+    return !stat(pic->path, &now) && now.st_dev == was->st_dev && now.st_ino == was->st_ino &&
+           now.st_size == was->st_size && now.st_mtim.tv_sec == was->st_mtim.tv_sec &&
+           now.st_mtim.tv_nsec == was->st_mtim.tv_nsec;
 }
 
 static json_t *cached(const char *path, const picture *pic, json_t *params, const char *id) {
@@ -158,8 +167,10 @@ static json_t *recognize(const picture *pic, provider_choice choice, json_t *lan
         result = rot_text_read(choice, params, NULL);
     }
     if (result && !kept) {
-        if (!same_size(pic, result)) {
-            fprintf(stderr, "rotulus: provider returned incorrect image dimensions\n");
+        bool changed = !untouched(pic);
+        if (changed || !same_size(pic, result)) {
+            fprintf(stderr, changed ? "rotulus: the picture changed while its text was read\n"
+                                    : "rotulus: provider returned incorrect image dimensions\n");
             json_decref(result);
             result = NULL;
         }

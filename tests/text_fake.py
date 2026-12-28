@@ -42,6 +42,10 @@ width, height = struct.unpack(">II", data[16:24])
 if os.getenv("TEXT_HANG"):
     (home / "pid").write_text(str(os.getpid()))
     time.sleep(120)
+if os.getenv("TEXT_SWAP"):
+    fresh = Path(image["path"]).with_name("fresh.png")
+    fresh.write_bytes(data)
+    fresh.replace(image["path"])
 if os.getenv("TEXT_BAD"):
     width += 1
 refusal = None

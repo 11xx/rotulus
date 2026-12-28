@@ -37,7 +37,6 @@ enum { READERS = 8, WAITING = 256 };
 typedef struct page {
     line *lines;
     int count;
-    size_t length;
     bool vertical, uncertain;
 
     job *first, **end;
@@ -47,7 +46,8 @@ typedef struct page {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     job *unread;
-    int waiting;
+    int waiting, certain;
+    size_t bytes;
     bool closed, failed;
 } page;
 
@@ -74,19 +74,28 @@ static bool load(json_t *offer) {
     return engine != NULL;
 }
 
-/* Call with the lock held and a line waiting. */
+static bool is_certain(const job *j) {
+    return *j->text && j->score >= 0.5;
+}
+
+/* Call with the lock held and a line waiting. Once the page has failed, the rest is only dropped. */
 static void read_line(page *p) {
     job *j = p->unread;
     p->unread = j->next;
     p->waiting--;
+    bool failed = p->failed;
     pthread_mutex_unlock(&p->lock);
-    j->text = pp_recognize(engine, j->pixels, j->box, &j->score);
+    if (!failed) {
+        j->text = pp_recognize(engine, j->pixels, j->box, &j->score);
+    }
     free(j->pixels.data);
     j->pixels.data = NULL;
     pthread_mutex_lock(&p->lock);
-    if (!j->text) {
-        p->failed = true;
+    if (j->text && is_certain(j)) {
+        p->certain++;
+        p->bytes += strlen(j->text) + 1;
     }
+    p->failed |= !j->text || p->certain > MAX_LINES || p->bytes > WIRE_REPLY / 2;
 }
 
 static void *reader(void *arg) {
@@ -147,6 +156,7 @@ static bool append(page *p, pp_pixels img, ocr_box b, int offset) {
 static bool collect(page *p, bool ok) {
     pthread_mutex_lock(&p->lock);
     p->closed = true;
+    p->failed |= !ok;
     pthread_cond_broadcast(&p->wake);
     while (p->unread) {
         read_line(p);
@@ -155,16 +165,12 @@ static bool collect(page *p, bool ok) {
     for (int i = 0; i < p->started; i++) {
         pthread_join(p->threads[i], NULL);
     }
-    ok = ok && !p->failed;
+    ok = !p->failed;
     for (job *j = p->first, *next; j; j = next) {
         next = j->next;
-        bool unsure = ok && (!*j->text || j->score < 0.5);
-        p->uncertain |= unsure;
-        if (ok && !unsure) {
-            p->length += strlen(j->text) + 1;
-            ok = p->count < MAX_LINES && p->length <= WIRE_REPLY / 2;
-        }
-        if (ok && !unsure) {
+        bool certain = ok && is_certain(j);
+        p->uncertain |= ok && !certain;
+        if (certain) {
             ocr_box b = j->box;
             b.top += j->offset;
             b.bottom += j->offset;
@@ -406,7 +412,7 @@ static void order(page *p) {
 
 static bool publish(page *p, json_t *result) {
     order(p);
-    char *text = calloc(p->length + 1, 1);
+    char *text = calloc(p->bytes + 1, 1);
     if (!text) {
         return false;
     }
