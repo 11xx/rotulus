@@ -42,7 +42,6 @@ typedef struct shm_buf {
 
 typedef struct output_slot {
     size_t output_idx;
-    uint64_t output_gen;
     rot_color_desc color;
     rot_slot_geom geom;
     rot_grab grab; /* What a buffer holds. */
@@ -100,6 +99,7 @@ struct rot_screen_stream {
     int64_t min_interval_ns;
     int64_t next_request_ns;
     uint64_t applied_topology_gen;
+    uint64_t applied_outputs_gen;
     bool delivered_first;
     bool conv_buf_needs_all_slots;
     bool read_prepared;
@@ -616,68 +616,109 @@ static rot_grab whole_output(const rot_wl_output *o) {
     };
 }
 
-static rot_status setup_slots(rot_screen_stream *stream, bool check_size_unchanged) {
+static rot_grab grab_around(const rot_slot_geom *geom, const rot_wl_output *o) {
+    return rot_stream_grab(geom, rot_wl_output_logical_w(o), rot_wl_output_logical_h(o), rot_wl_output_upright_w(o),
+                           rot_wl_output_upright_h(o));
+}
+
+/* Every output counts, as one that the region did not touch can move into it. */
+static uint64_t outputs_gen(const rot_wl_capture *cap) {
+    uint64_t sum = 0U;
+    for (size_t i = 0; i < cap->output_count; ++i) {
+        sum += cap->outputs[i].gen;
+    }
+    return sum;
+}
+
+typedef struct slot_plan {
+    double scale;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    size_t count;
     size_t indices[ROT_WL_MAX_OUTPUTS];
-    size_t count = 0U;
-    double scale = 1.0;
-    rot_status st = rot_wl_pick_outputs(stream->cap, stream->region, indices, ROT_WL_MAX_OUTPUTS, &count, &scale);
+    rot_slot_geom geoms[ROT_WL_MAX_OUTPUTS];
+} slot_plan;
+
+static rot_status plan_slots(const rot_screen_stream *stream, slot_plan *plan) {
+    rot_status st =
+        rot_wl_pick_outputs(stream->cap, stream->region, plan->indices, ROT_WL_MAX_OUTPUTS, &plan->count, &plan->scale);
     if (st != ROT_OK) {
-        return check_size_unchanged ? ROT_ERR_UNSUPPORTED : st;
+        return st;
     }
-    const rot_pixel_grid grid = output_grid(&stream->cap->outputs[indices[0]], scale);
-    uint32_t new_w = 0U;
-    uint32_t new_h = 0U;
-    if (!rot_stream_region_pixels(stream->region, &grid, &new_w, &new_h)) {
-        return check_size_unchanged ? ROT_ERR_UNSUPPORTED : ROT_ERR_OVERFLOW;
+    const rot_pixel_grid grid = output_grid(&stream->cap->outputs[plan->indices[0]], plan->scale);
+    if (!rot_stream_region_pixels(stream->region, &grid, &plan->dst_w, &plan->dst_h)) {
+        return ROT_ERR_OVERFLOW;
     }
-    if (check_size_unchanged && (new_w != stream->dst_w || new_h != stream->dst_h)) {
+    for (size_t i = 0; i < plan->count; ++i) {
+        const rot_wl_output *o = &stream->cap->outputs[plan->indices[i]];
+        if (!rot_stream_compute_slot_geom(stream->region, o->logical_x, o->logical_y, rot_wl_output_logical_w(o),
+                                          rot_wl_output_logical_h(o), rot_wl_output_upright_w(o),
+                                          rot_wl_output_upright_h(o), &grid, &plan->geoms[i])) {
+            return ROT_ERR_OVERFLOW;
+        }
+    }
+    return ROT_OK;
+}
+
+static bool plan_shows_the_same(const rot_screen_stream *stream, const slot_plan *plan) {
+    if (plan->count != stream->slot_count || plan->dst_w != stream->dst_w || plan->dst_h != stream->dst_h) {
+        return false;
+    }
+    for (size_t i = 0; i < plan->count; ++i) {
+        const output_slot *s = &stream->slots[i];
+        if (s->output_idx != plan->indices[i] || memcmp(&s->geom, &plan->geoms[i], sizeof s->geom) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Until the first frame the region goes with the layout. After it, the region must keep showing the same part of the
+ * same outputs: the next frame would not continue the last one, and a border around the region would be in it. */
+static rot_status setup_slots(rot_screen_stream *stream) {
+    slot_plan plan = {0};
+    rot_status st = plan_slots(stream, &plan);
+    if (stream->delivered_first && (st != ROT_OK || !plan_shows_the_same(stream, &plan))) {
         return ROT_ERR_UNSUPPORTED;
+    }
+    if (st != ROT_OK) {
+        return st;
     }
 
     destroy_all_slots(stream);
-    stream->scale = scale;
-    stream->dst_w = new_w;
-    stream->dst_h = new_h;
+    free_conv_buf(stream);
+    stream->scale = plan.scale;
+    stream->dst_w = plan.dst_w;
+    stream->dst_h = plan.dst_h;
     stream->applied_topology_gen = stream->cap->topology_gen;
-    stream->slot_count = count;
+    stream->applied_outputs_gen = outputs_gen(stream->cap);
+    stream->slot_count = plan.count;
 
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < plan.count; ++i) {
         output_slot *s = &stream->slots[i];
-        const rot_wl_output *o = &stream->cap->outputs[indices[i]];
-        s->output_idx = indices[i];
-        s->output_gen = o->gen;
+        const rot_wl_output *o = &stream->cap->outputs[plan.indices[i]];
+        s->output_idx = plan.indices[i];
         s->color = o->color;
-        int32_t lw = rot_wl_output_logical_w(o);
-        int32_t lh = rot_wl_output_logical_h(o);
-        uint32_t uw = rot_wl_output_upright_w(o);
-        uint32_t uh = rot_wl_output_upright_h(o);
-        if (!rot_stream_compute_slot_geom(stream->region, o->logical_x, o->logical_y, lw, lh, uw, uh, &grid,
-                                          &s->geom)) {
-            destroy_all_slots(stream);
-            return check_size_unchanged ? ROT_ERR_UNSUPPORTED : ROT_ERR_OVERFLOW;
+        s->geom = plan.geoms[i];
+        if (stream->backend == BACKEND_WLR) {
+            s->grab = grab_around(&s->geom, o);
+            continue;
         }
-        s->grab = stream->backend == BACKEND_EXT ? whole_output(o) : rot_stream_grab(&s->geom, lw, lh, uw, uh);
-        if (stream->backend == BACKEND_EXT) {
-            st = init_ext_slot(stream, s);
-            if (st != ROT_OK) {
-                destroy_all_slots(stream);
-                return st;
-            }
-        }
-    }
-    if (count > 1U) {
-        st = ensure_conv_buf(stream);
+        s->grab = whole_output(o);
+        st = init_ext_slot(stream, s);
         if (st != ROT_OK) {
             destroy_all_slots(stream);
             return st;
         }
-        memset(stream->conv_buf, 0, (size_t)stream->dst_h * stream->conv_stride);
-        stream->conv_buf_needs_all_slots = true;
-    } else {
-        free_conv_buf(stream);
-        stream->conv_buf_needs_all_slots = false;
     }
-    return ROT_OK;
+    stream->conv_buf_needs_all_slots = plan.count > 1U;
+    if (plan.count > 1U) {
+        st = ensure_conv_buf(stream);
+        if (st != ROT_OK) {
+            destroy_all_slots(stream);
+        }
+    }
+    return st;
 }
 
 static rot_status request_wlr_frame(const rot_screen_stream *stream, output_slot *s) {
@@ -890,14 +931,12 @@ static rot_status publish_frame(rot_screen_stream *stream, rot_frame *out) {
 }
 
 static bool stream_needs_rebuild(const rot_screen_stream *stream) {
-    if (stream->cap->topology_gen != stream->applied_topology_gen) {
+    if (stream->cap->topology_gen != stream->applied_topology_gen ||
+        outputs_gen(stream->cap) != stream->applied_outputs_gen) {
         return true;
     }
     for (size_t i = 0; i < stream->slot_count; ++i) {
         const output_slot *s = &stream->slots[i];
-        if (stream->cap->outputs[s->output_idx].gen != s->output_gen) {
-            return true;
-        }
         if (stream->backend == BACKEND_EXT) {
             if (s->ext_stopped || s->constraints_gen != s->applied_constraints_gen) {
                 return true;
@@ -943,7 +982,7 @@ static rot_status rebuild_stream(rot_screen_stream *stream, bool submit) {
     if (st != ROT_OK) {
         return st;
     }
-    st = setup_slots(stream, true);
+    st = setup_slots(stream);
     if (st != ROT_OK || !submit) {
         return st;
     }
@@ -968,8 +1007,7 @@ static rot_status start_wlr_fallback(rot_screen_stream *stream) {
             .output_idx = src->output_idx,
             .color = src->color,
             .geom = src->geom,
-            .grab = rot_stream_grab(&src->geom, rot_wl_output_logical_w(o), rot_wl_output_logical_h(o),
-                                    rot_wl_output_upright_w(o), rot_wl_output_upright_h(o)),
+            .grab = grab_around(&src->geom, o),
         };
         rot_status st = request_wlr_frame(stream, fb);
         if (st != ROT_OK) {
@@ -1139,10 +1177,10 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
         stream->min_interval_ns = (int64_t)llround(period_ns);
     }
 
-    rot_status st = setup_slots(stream, false);
+    rot_status st = setup_slots(stream);
     if (st == ROT_ERR_UNSUPPORTED && stream->backend == BACKEND_EXT && capture->wlr_mgr != NULL) {
         stream->backend = BACKEND_WLR;
-        st = setup_slots(stream, false);
+        st = setup_slots(stream);
     }
     if (st != ROT_OK) {
         rot_screen_stream_close(stream);

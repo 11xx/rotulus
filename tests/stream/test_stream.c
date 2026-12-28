@@ -583,6 +583,54 @@ static void test_mode_change(rot_wl_capture *cap, double scale) {
     rot_screen_stream_close(s);
 }
 
+/* A layout that changed since the connection last looked is found before the first frame. After it, the region stays
+ * where it was on its output or the stream ends. */
+static void test_layout_change(client_proc *cli) {
+    rot_wl_capture *cap = NULL;
+    rot_status st = rot_wl_open(&cap);
+    assert(st == ROT_OK);
+    const rot_rect reg = {.x = 80, .y = 60, .width = 240, .height = 160};
+    const rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
+    static const char *const layouts[] = {
+        "position='0x0', scale=2, transform=0",
+        "position='0x0', scale=1, transform=0",
+        "position='40x20', scale=1, transform=0",
+    };
+    for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; ++i) {
+        const uint32_t scale = i == 0 ? 2U : 1U;
+        const uint32_t moved = i == 2 ? 1U : 0U;
+        char cmd[256];
+        int n = snprintf(cmd, sizeof cmd, "hyprctl eval \"hl.monitor({output='', mode='1280x720@60', %s})\" >/dev/null",
+                         layouts[i]);
+        assert(n > 0 && (size_t)n < sizeof cmd);
+        run_shell_ok(cmd);
+        sleep_ms(250);
+        client_draw(cli, 205U);
+        sleep_ms(80);
+        rot_screen_stream *s = NULL;
+        st = rot_screen_stream_open(cap, &cfg, &s);
+        assert(st == ROT_OK);
+        rot_frame f = {0};
+        st = rot_screen_stream_next(s, 1500, &f);
+        assert(st == ROT_OK && f.width == reg.width * scale && f.height == reg.height * scale);
+        assert(frame_matches_pattern(&f, 205U, (80U - moved * 40U) * scale, (60U - moved * 20U) * scale));
+        rot_screen_stream_close(s);
+    }
+
+    rot_screen_stream *s = NULL;
+    st = rot_screen_stream_open(cap, &cfg, &s);
+    assert(st == ROT_OK);
+    rot_frame f = {0};
+    st = rot_screen_stream_next(s, 1500, &f);
+    assert(st == ROT_OK);
+    run_shell_ok("hyprctl eval \"hl.monitor({output='', mode='1280x720@60', position='100x20', scale=1})\" >/dev/null");
+    st = rot_screen_stream_next(s, 1500, &f);
+    assert(st == ROT_ERR_UNSUPPORTED);
+    rot_screen_stream_close(s);
+    rot_wl_close(cap);
+    printf("PASS layout_change: 3 changes found before the first frame, a move after it ends the stream\n");
+}
+
 static void test_rotated_output(client_proc *cli) {
     run_shell_ok("hyprctl eval \"hl.monitor({output='', mode='1280x720@60', position='0x0', scale=1, transform=1})\" "
                  ">/dev/null");
@@ -745,6 +793,24 @@ static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
     assert(st == ROT_ERR_MIXED_SCALE);
     rot_wl_close(mcap);
 
+    /* An output that moves into the empty part of a region ends the stream too. */
+    run_shell_ok("hyprctl eval \"hl.monitor({output='SPAN2', mode='1920x1080@60', position='1480x0', scale=1.5})\" "
+                 ">/dev/null");
+    sleep_ms(200);
+    st = rot_wl_open(&mcap);
+    assert(st == ROT_OK);
+    mcfg.region = (rot_rect){.x = 1200, .y = 100, .width = 200U, .height = 100U};
+    st = rot_screen_stream_open(mcap, &mcfg, &s);
+    assert(st == ROT_OK);
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && f.width == 300U);
+    run_shell_ok("hyprctl eval \"hl.monitor({output='SPAN2', mode='1920x1080@60', position='1280x0', scale=1.5})\" "
+                 ">/dev/null");
+    st = rot_screen_stream_next(s, 1500, &f);
+    assert(st == ROT_ERR_UNSUPPORTED);
+    rot_screen_stream_close(s);
+    rot_wl_close(mcap);
+
     run_shell_ok("hyprctl output remove SPAN2 >/dev/null");
     printf("PASS multi_monitor_spanning: 2-output 1.5x capture + 10fps pacing (%d frames/550ms) + mixed-scale check\n",
            got);
@@ -799,6 +865,7 @@ int main(int argc, char **argv) {
     test_wlr_fallback(&cli, scale);
     test_mode_change(cap, scale);
     if (fabs(scale - 1.0) < 0.01) {
+        test_layout_change(&cli);
         test_rotated_output(&cli);
         test_backends_agree(&cli);
         test_scale_1_5_and_multi_monitor(&cli);

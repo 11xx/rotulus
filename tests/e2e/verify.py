@@ -378,6 +378,13 @@ def main() -> int:
         assert nomarks["height"] == nomarks["parts"][0]["height"] + nomarks["parts"][1]["height"]
 
     # 6. Late error preservation (output scale change).
+    assert metrics["moved_rc"] == 4, f"expected exit 4 when the output moves, got {metrics['moved_rc']}"
+    moved = load_and_validate(run_dir / "moved.json", run_dir)
+    assert moved["error"]["code"] == "unsupported" and moved["height"] >= 240, moved
+    _, _, rgba = decode_png_rgba(run_dir / "moved.png")
+    border = sum(rgba[i : i + 4] == b"\xff\x00\xff\xff" for i in range(0, len(rgba), 4))
+    assert border == 0, f"{border} pixels of the border in the page"
+
     assert metrics["partial_rc"] == 4, f"expected exit 4 for late error, got {metrics['partial_rc']}"
     partial = load_and_validate(run_dir / "partial.json", run_dir)
     assert "error" in partial and partial["error"]["code"] == "unsupported", partial

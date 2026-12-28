@@ -43,7 +43,8 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
 void rot_screen_stream_close(rot_screen_stream *stream);
 /* Output scale resolved for the stream's region (1.0 when unknown). */
 double rot_screen_stream_scale(const rot_screen_stream *stream);
-/* Waits up to timeout_ms; ROT_OK lends a frame, ROT_ERR_EMPTY times out, ROT_ERR_CANCELLED on signal. */
+/* Waits up to timeout_ms; ROT_OK lends a frame, ROT_ERR_EMPTY times out, ROT_ERR_CANCELLED on signal.
+ * After the first frame, ROT_ERR_UNSUPPORTED says that the region now shows another part of the outputs. */
 rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot_frame *out);
 /* Integrates with caller poll(); every ROT_OK must pair with finish_poll or cancel_poll. */
 rot_status rot_screen_stream_prepare_poll(rot_screen_stream *stream, int *out_fd, short *out_events,

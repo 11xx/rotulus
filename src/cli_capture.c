@@ -429,7 +429,7 @@ static const char *capture_error_message(rot_status st, bool from_stream) {
     if (from_stream) {
         switch (st) {
         case ROT_ERR_UNSUPPORTED:
-            return "output mode or scale changed during capture";
+            return "output mode, position or scale changed during capture";
         case ROT_ERR_WAYLAND:
             return "Wayland display connection error during capture";
         case ROT_ERR_NO_MEMORY:

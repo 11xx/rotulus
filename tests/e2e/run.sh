@@ -261,6 +261,30 @@ sleep 0.15
 "$rotulus" finish
 wait "$cap_pid"
 
+# 5d. An output that moves ends the scroll before the border, which stays with the output, enters the region.
+scroll_to 0 0
+rm -f "$work/ready"
+"$rotulus" scroll --foreground --geometry "220,100 350x240" --ready-file "$work/ready" \
+    --overlay-color '#FF00FF' --overlay-width 12 --format png -o "$work/moved.png" \
+    --result-json "$work/moved.json" 2>"$work/moved.err" &
+cap_pid=$!
+wait_ready "$cap_pid" "$work/ready"
+sleep 0.15
+for y in 40 80; do
+    scroll_to 0 "$y"
+    sleep 0.04
+done
+hyprctl eval "hl.monitor({output='', mode='1280x720@60', position='60x0', scale=1})" >/dev/null
+for y in 120 160 200 240; do
+    scroll_to 0 "$y"
+    sleep 0.04
+done
+"$rotulus" finish 2>/dev/null || true
+moved_rc=0
+wait "$cap_pid" || moved_rc=$?
+hyprctl eval "hl.monitor({output='', mode='1280x720@60', position='0x0', scale=1})" >/dev/null
+sleep 0.25
+
 # 6. Late error preservation: output scale change mid-capture saves partial picture + JSON error + exit 4.
 scroll_to 0 0
 rm -f "$work/ready"
@@ -305,6 +329,7 @@ cat >"$work/metrics.json" <<EOF
   "vertical_hwm_kb": $vert_hwm,
   "sideways_hwm_kb": $side_hwm,
   "break_hwm_kb": $break_hwm,
+  "moved_rc": $moved_rc,
   "partial_rc": $partial_rc
 }
 EOF
