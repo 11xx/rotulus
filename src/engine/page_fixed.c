@@ -920,6 +920,7 @@ static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, in
         rot_box box = {x + (int32_t)x0, y + (int32_t)y0, x + (int32_t)x1, y + (int32_t)y1};
         return rot_canvas_distrust(part->canvas, box);
     }
+    page->unconfirmed_change = true;
     /* Shield clean background against unconfirmed 1-frame stationary occluders. */
     if (min_diff_q >= 16U) {
         if (!*io_shielded) {

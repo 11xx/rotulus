@@ -122,6 +122,7 @@ struct rot_page {
     uint64_t prev_hash_a;
     uint64_t prev_hash_b;
     rot_page_step last_step;
+    bool unconfirmed_change; /* the last frame, at rest, differs from the page */
 
     bool has_held;
     rot_canvas *held_canvas;

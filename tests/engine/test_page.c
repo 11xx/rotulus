@@ -1317,6 +1317,34 @@ static void test_fused_shield_and_late_fixed_promotion(void) {
     doc_free(&d);
 }
 
+/* A picture that replaces its placeholder on a resting page is confirmed by the next identical frame. */
+static void test_late_image_at_rest(void) {
+    synth_doc d = make_rich_doc(240, 240, 707, 12);
+    fill_rect(&d, 96, 96, 144, 144, 190, 190, 190);
+    rot_page *page = NULL;
+    assert(rot_page_open(NULL, &page) == ROT_OK);
+    rot_frame f = doc_view(&d, 0, 0, 240, 240);
+    rot_page_step s = {0};
+    assert(rot_page_add(page, &f, &s) == ROT_OK);
+    for (uint32_t y = 96; y < 144; ++y) {
+        for (uint32_t x = 96; x < 144; ++x) {
+            uint8_t v = (x + y) % 2U ? 32U : 220U;
+            fill_rect(&d, x, y, x + 1U, y + 1U, v, v, v);
+        }
+    }
+    assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED);
+    assert(rot_page_add(page, &f, &s) == ROT_OK && s.event == ROT_PAGE_SAME);
+    rot_page_stats stats = rot_page_statistics(page);
+    assert(stats.frames == 3U && stats.exact == 2U && stats.same == 1U);
+    rot_row_source src = {0};
+    assert(rot_page_finish(page, false, 1.0, &src) == ROT_OK);
+    uint8_t *buf = read_whole_source(&src);
+    assert(memcmp(buf, d.rgba, (size_t)240 * 240 * 4U) == 0);
+    free(buf);
+    rot_page_close(page);
+    doc_free(&d);
+}
+
 /* The last spill, which makes room for writing the picture, is counted too. */
 static void test_spill_of_finish_counts(void) {
     synth_doc d = make_rich_doc(256, 1600, 838, 8);
@@ -1357,6 +1385,7 @@ int main(void) {
     test_tiny_and_non_mult8_viewports();
     test_multiway_join();
     test_fused_shield_and_late_fixed_promotion();
+    test_late_image_at_rest();
     test_spill_of_finish_counts();
     printf("test_page: all tests passed\n");
     return 0;

@@ -934,6 +934,21 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     return ROT_OK;
 }
 
+/* A view that rests shows the page: what changed in place in the last frame is confirmed by seeing it again. */
+static rot_status confirm_resting_view(rot_page *page, const rot_frame *frame) {
+    rot_part_rec *part = &page->parts[page->last_step.part];
+    int32_t x = page->last_step.x;
+    int32_t y = page->last_step.y;
+    rot_view_quality q = rot_page_view_quality(page);
+    bool ref_valid = false;
+    rot_status st = rot_page_update_and_prepare_fixed(page, part, x, y, 0, 0, true, &ref_valid, &q.fixed);
+    if (st == ROT_OK) {
+        rot_page_invalidate_ref_cache(page);
+        st = rot_canvas_paint(part->canvas, frame, x, y, &q);
+    }
+    return st;
+}
+
 rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
     if (out == NULL) {
         return ROT_ERR_INVALID_ARG;
@@ -1042,6 +1057,14 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
         return st;
     }
     if (ha == page->prev_hash_a && hb == page->prev_hash_b && rot_plane_equal(&page->curr_plane, &page->prev_plane)) {
+        if (page->unconfirmed_change) {
+            st = confirm_resting_view(page, frame);
+            if (st != ROT_OK) {
+                return st;
+            }
+            page->unconfirmed_change = false;
+            refresh_stats(page);
+        }
         page->stats.frames++;
         if (page->state == ROT_STATE_LOST) {
             page->stats.lost++;
@@ -1061,6 +1084,7 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
         return ROT_OK;
     }
 
+    page->unconfirmed_change = false;
     const uint8_t *curr_mask = NULL;
     st = rot_page_ensure_view_mask(page, &curr_mask);
     if (st != ROT_OK) {
