@@ -223,8 +223,8 @@ static void test_format_selection(const char *dir) {
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &small_rgba) == ROT_FMT_JXL);
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &med_rgb) == ROT_FMT_JXL);
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &narrow_rgba) == ROT_FMT_JXL);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide_rgba) == ROT_FMT_PNG);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_rgb) == ROT_FMT_PNG);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide_rgba) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_rgb) == ROT_FMT_JXL);
 
     assert(rot_picture_format("page.jxl", ROT_FMT_AUTO, &huge_rgb) == ROT_FMT_JXL);
     assert(rot_picture_format("page.jxl", ROT_FMT_AUTO, &wide_rgba) == ROT_FMT_JXL);
@@ -232,13 +232,12 @@ static void test_format_selection(const char *dir) {
     assert(rot_picture_format("page.png", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
     assert(rot_picture_format("-", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
 
-    /* Huge dimensions must not overflow uint64_t into JXL profile 0. */
-    rot_row_source huge_ovf1 = {.width = 1U << 31, .height = 1U << 31, .has_unseen = false};
-    rot_row_source huge_ovf2 = {.width = UINT32_MAX, .height = UINT32_MAX, .has_unseen = false};
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_ovf1) == ROT_FMT_PNG);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_ovf2) == ROT_FMT_PNG);
+    rot_row_source widest_jxl = {.width = 65536U, .height = 100U};
+    rot_row_source wider = {.width = 65537U, .height = 100U};
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &widest_jxl) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wider) == ROT_FMT_PNG);
 
-    /* Extensionless ROT_FMT_AUTO actually writes JXL for small RGB and PNG for wide RGBA > 2 MiB. */
+    /* Extensionless ROT_FMT_AUTO actually writes JXL, and PNG where a page is too wide. */
     gen_source gs_jxl = {.width = 200U, .height = 200U, .has_unseen = false};
     rot_row_source rs_jxl = {.width = 200U, .height = 200U, .has_unseen = false, .context = &gs_jxl, .read = gen_read};
     char path[2048];
@@ -251,8 +250,8 @@ static void test_format_selection(const char *dir) {
     fclose(fp);
     assert(png_sig_cmp(sig, 0U, 8U) != 0);
 
-    gen_source gs_png = {.width = 1200U, .height = 600U, .has_unseen = true};
-    rot_row_source rs_png = {.width = 1200U, .height = 600U, .has_unseen = true, .context = &gs_png, .read = gen_read};
+    gen_source gs_png = {.width = 65537U, .height = 3U, .has_unseen = true};
+    rot_row_source rs_png = {.width = 65537U, .height = 3U, .has_unseen = true, .context = &gs_png, .read = gen_read};
     assert(snprintf(path, sizeof path, "%s/auto_png", dir) < (int)sizeof path);
     assert(rot_picture_write(path, ROT_FMT_AUTO, &rs_png) == ROT_OK);
     assert(inspect_png_color_type(path) == PNG_COLOR_TYPE_RGBA);

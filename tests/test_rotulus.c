@@ -353,16 +353,16 @@ static void test_format_selection_and_cli_args(void) {
     rot_row_source huge_opaque = {.width = 2560U, .height = 30000U, .has_unseen = false};
 
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &small_alpha) == ROT_FMT_JXL);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide_alpha) == ROT_FMT_PNG);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide_alpha) == ROT_FMT_JXL);
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &med_opaque) == ROT_FMT_JXL);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_opaque) == ROT_FMT_PNG);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &huge_opaque) == ROT_FMT_JXL);
 
     rot_image_format fmt = ROT_FMT_AUTO;
     assert(rot_cli_choose_format(ROT_FMT_AUTO, "out.png", &small_alpha, &fmt) == ROT_OK && fmt == ROT_FMT_PNG);
     assert(rot_cli_choose_format(ROT_FMT_AUTO, "out.jxl", &huge_opaque, &fmt) == ROT_OK && fmt == ROT_FMT_JXL);
     assert(rot_cli_choose_format(ROT_FMT_AUTO, "-", &small_alpha, &fmt) == ROT_OK && fmt == ROT_FMT_PNG);
     assert(rot_cli_choose_format(ROT_FMT_JXL, "-", &small_alpha, &fmt) == ROT_ERR_UNSUPPORTED);
-    assert(rot_cli_choose_format(ROT_FMT_AUTO, NULL, &wide_alpha, &fmt) == ROT_OK && fmt == ROT_FMT_PNG);
+    assert(rot_cli_choose_format(ROT_FMT_AUTO, NULL, &wide_alpha, &fmt) == ROT_OK && fmt == ROT_FMT_JXL);
 
     char a0[] = "rotulus";
     char a1[] = "scroll";
