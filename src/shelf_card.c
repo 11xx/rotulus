@@ -2,11 +2,25 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 static const float turn = 3.14159265f / 180;
 
+/* Plain comparisons: fminf and fmaxf are calls, which cost more than the pixel they are for. */
+static float least(float a, float b) {
+    return a < b ? a : b;
+}
+
+static float most(float a, float b) {
+    return a > b ? a : b;
+}
+
 static float cover(float distance) {
-    return fminf(1, fmaxf(0, .5f - distance));
+    return least(1, most(0, .5f - distance));
 }
 
 static void blend(uint8_t *q, uint32_t colour, float amount) {
@@ -30,6 +44,61 @@ static void sample(rot_image src, int32_t x, int32_t y, uint8_t *out) {
     }
 }
 
+#if defined(__SSE2__)
+static __m128i texels(const uint8_t *first, const uint8_t *second, __m128i left, __m128i right) {
+    __m128i a = _mm_loadl_epi64((const __m128i *)(const void *)first);
+    __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)second);
+    __m128i near = _mm_unpacklo_epi8(_mm_unpacklo_epi32(a, b), _mm_setzero_si128());
+    __m128i far = _mm_unpackhi_epi8(_mm_unpacklo_epi32(a, b), _mm_setzero_si128());
+    return _mm_add_epi16(_mm_mullo_epi16(near, left), _mm_mullo_epi16(far, right));
+}
+
+static __m128i weights(uint32_t first, uint32_t second) {
+    return _mm_unpacklo_epi64(_mm_set1_epi16((short)first), _mm_set1_epi16((short)second));
+}
+
+/* What sample() gives for X, Y and the pixel DX, DY further on. All their texels lie inside the picture. */
+static void sample_two(rot_image src, int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t *out) {
+    const __m128i one = _mm_set1_epi16(256);
+    const uint8_t *p = src.rgba + (size_t)(y >> 16) * src.stride + (size_t)(x >> 16) * 4;
+    __m128i wx = weights((uint32_t)x >> 8 & 255, (uint32_t)(x + dx) >> 8 & 255);
+    __m128i wy = weights((uint32_t)y >> 8 & 255, (uint32_t)(y + dy) >> 8 & 255);
+    const uint8_t *q = src.rgba + (size_t)((y + dy) >> 16) * src.stride + (size_t)((x + dx) >> 16) * 4;
+    __m128i near = texels(p, q, _mm_sub_epi16(one, wx), wx);
+    __m128i below = texels(p + src.stride, q + src.stride, _mm_sub_epi16(one, wx), wx);
+    __m128i above = _mm_sub_epi16(one, wy);
+    __m128i lo0 = _mm_mullo_epi16(near, above), hi0 = _mm_mulhi_epu16(near, above);
+    __m128i lo1 = _mm_mullo_epi16(below, wy), hi1 = _mm_mulhi_epu16(below, wy);
+    __m128i first = _mm_add_epi32(_mm_unpacklo_epi16(lo0, hi0), _mm_unpacklo_epi16(lo1, hi1));
+    __m128i second = _mm_add_epi32(_mm_unpackhi_epi16(lo0, hi0), _mm_unpackhi_epi16(lo1, hi1));
+    first = _mm_packs_epi32(_mm_srli_epi32(first, 16), _mm_srli_epi32(second, 16));
+    first = _mm_or_si128(_mm_packus_epi16(first, first), _mm_set1_epi32((int)0xff000000U));
+    _mm_storel_epi64((__m128i *)(void *)out, first);
+}
+#endif
+
+static bool within(int32_t at, uint32_t size) {
+    return at >= 0 && at < ((int32_t)size - 1) << 16;
+}
+
+/* COUNT opaque pixels from X, Y on. */
+static void sample_run(rot_image src, int32_t x, int32_t y, int32_t dx, int32_t dy, int count, uint8_t *out) {
+    int i = 0;
+#if defined(__SSE2__)
+    int32_t last = count - 1;
+    if (count > 1 && within(x, src.width) && within(x + last * dx, src.width) && within(y, src.height) &&
+        within(y + last * dy, src.height)) {
+        for (; i + 2 <= count; i += 2) {
+            sample_two(src, x + i * dx, y + i * dy, dx, dy, out + 4 * i);
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        sample(src, x + i * dx, y + i * dy, out + 4 * i);
+        out[4 * i + 3] = 255;
+    }
+}
+
 typedef struct frame {
     float hx, hy, scale, step;
     int32_t cx, cy; /* the middle of the source */
@@ -39,10 +108,13 @@ typedef struct frame {
 static void outline(uint8_t *q, float u, float v, const frame *f, const rot_card *card, rot_image src) {
     float r = card->radius * f->scale, ax = fabsf(u) - f->hx + r, ay = fabsf(v) - f->hy + r;
     bool corner = ax > 0 && ay > 0;
-    float length = corner ? sqrtf(ax * ax + ay * ay) : 1, d = corner ? length - r : fmaxf(ax, ay) - r;
+    float length = corner ? sqrtf(ax * ax + ay * ay) : 1, d = corner ? length - r : most(ax, ay) - r;
+    if (d >= (card->ring ? 4 * f->scale + .5f : .5f)) {
+        return;
+    }
     float whole = cover(d), alpha = whole;
     if (whole > 0) {
-        float rim = card->bend > 0 ? fminf(1, fmaxf(0, 1 + d / (card->bend * f->scale))) : 0;
+        float rim = card->bend > 0 ? least(1, most(0, 1 + d / (card->bend * f->scale))) : 0;
         /* Less than half the rim's width: more would fold the picture back on itself. */
         float shift = rim * rim * .45f * card->bend * f->scale;
         float nx = corner ? ax / length : ax > ay, ny = corner ? ay / length : ax <= ay;
@@ -56,7 +128,7 @@ static void outline(uint8_t *q, float u, float v, const frame *f, const rot_card
     if (card->ring) {
         float ring = cover(d - 4 * f->scale) * (1 - cover(d - f->scale));
         blend(q, card->ring, ring > whole ? 1 : ring);
-        alpha = fmaxf(alpha, ring);
+        alpha = most(alpha, ring);
     }
     q[3] = (uint8_t)(255 * alpha + .5f);
 }
@@ -77,12 +149,13 @@ static void paint(uint8_t *pixels, int w, int h, float hx, float hy, float scale
         float u = cosine * px + sine * py, v = cosine * py - sine * px;
         int32_t sx = f.cx + (int32_t)(u * f.step), sy = f.cy + (int32_t)(v * f.step);
         uint8_t *q = pixels + 4 * (y * w);
-        for (int x = 0; x < w; x++, q += 4, u += cosine, v -= sine, sx += du, sy += dv) {
-            if (fabsf(u) < hx - keep && fabsf(v) < hy - keep) {
-                sample(src, sx, sy, q);
-                q[3] = 255;
-            } else {
-                outline(q, u, v, &f, &card, src);
+        for (int x = 0; x < w; x++, u += cosine, v -= sine) {
+            int from = x;
+            for (; x < w && fabsf(u) < hx - keep && fabsf(v) < hy - keep; x++, u += cosine, v -= sine) {
+            }
+            sample_run(src, sx + from * du, sy + from * dv, du, dv, x - from, q + 4 * from);
+            if (x < w) {
+                outline(q + 4 * x, u, v, &f, &card, src);
             }
         }
     }
