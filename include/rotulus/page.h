@@ -71,7 +71,8 @@ typedef struct rot_page_stats {
 
 rot_status rot_page_open(const rot_page_config *cfg, rot_page **out);
 void rot_page_close(rot_page *page);
-/* All frames of a page have the same size. */
+/* All frames of a page have the same size. After any other failure than ROT_ERR_INVALID_ARG the page takes no more
+ * frames and returns the same failure again. It can still be finished with what it has. */
 rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out);
 rot_page_stats rot_page_statistics(const rot_page *page);
 void rot_page_live_info(const rot_page *page, rot_page_live *out);

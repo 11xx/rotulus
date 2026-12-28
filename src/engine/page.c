@@ -882,10 +882,10 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
         return st;
     }
 
-    /* The frame is in the page from here on, so nothing below may refuse it. */
+    /* The frame is in the page from here on. If the latest header or footer does not follow it, the page says so. */
     absorb_parts(page, part, joins, join_count);
     if (same_part && hit->exact) {
-        (void)rot_page_refresh_frontier_fixed(page, part, frame, hit->x, hit->y, dx, dy, ref_valid);
+        st = rot_page_refresh_frontier_fixed(page, part, frame, hit->x, hit->y, dx, dy, ref_valid);
     }
 
     page->active_part = hit->part;
@@ -909,8 +909,10 @@ static rot_status place_on_part(rot_page *page, const rot_frame *frame, const ro
     };
     commit_prev_frame(page, ha, hb, step, true);
     refresh_stats(page);
-    *out = step;
-    return ROT_OK;
+    if (st == ROT_OK) {
+        *out = step;
+    }
+    return st;
 }
 
 static rot_status join_and_place(rot_page *page, const rot_frame *frame, const rot_match_result *res, uint64_t ha,
@@ -1036,21 +1038,9 @@ void rot_page_close(rot_page *page) {
     free(page);
 }
 
-rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out) {
-    if (page == NULL || frame == NULL || out == NULL || page->finished) {
-        return ROT_ERR_INVALID_ARG;
-    }
-    if (frame->pixels == NULL || frame->width == 0U || frame->height == 0U) {
-        return ROT_ERR_INVALID_ARG;
-    }
-    if (frame->stride < (size_t)frame->width * 4U) {
-        return ROT_ERR_INVALID_ARG;
-    }
+static rot_status add_frame(rot_page *page, const rot_frame *frame, rot_page_step *out) {
     if (page->state == ROT_STATE_EMPTY) {
         return handle_first_frame(page, frame, out);
-    }
-    if (frame->width != page->width || frame->height != page->height) {
-        return ROT_ERR_INVALID_ARG;
     }
 
     page->curr_periods_valid = false;
@@ -1114,6 +1104,26 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
         page->motion_target_prepared = false;
     }
     return st;
+}
+
+rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *out) {
+    if (page == NULL || frame == NULL || out == NULL || page->finished) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (frame->pixels == NULL || frame->width == 0U || frame->height == 0U) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (frame->stride < (size_t)frame->width * 4U) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    if (page->state != ROT_STATE_EMPTY && (frame->width != page->width || frame->height != page->height)) {
+        return ROT_ERR_INVALID_ARG;
+    }
+    /* A failure can come between two changes that belong together, so the page ends with what it has. */
+    if (page->failed == ROT_OK) {
+        page->failed = add_frame(page, frame, out);
+    }
+    return page->failed;
 }
 
 rot_page_stats rot_page_statistics(const rot_page *page) {

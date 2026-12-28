@@ -1397,10 +1397,8 @@ static void test_refused_join_leaves_parts(void) {
         pwrites_until_full = 0;
         assert(st == ROT_OK || st == ROT_ERR_NO_SPACE);
         fits = st == ROT_OK;
-        if (!fits && nth % 2U == 0U) {
-            /* With room again the same frame joins them. */
-            st = rot_page_add(page, &bridge, &s);
-            assert(st == ROT_OK);
+        if (!fits) {
+            assert(rot_page_add(page, &bridge, &s) == ROT_ERR_NO_SPACE);
         }
         rot_page_live_info(page, &live);
         rot_row_source src = {0};
