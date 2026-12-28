@@ -32,7 +32,7 @@ PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cfla
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
 # The siblings are linked statically, so a newer archive needs a new link.
-USH_ARCHIVES := $(foreach dir,$(sort $(PREFIX) $(DEPS_PREFIX)),$(wildcard $(dir)/lib/libush_*.a $(dir)/lib/libumber*.a $(dir)/lib/libgishur*.a))
+USH_ARCHIVES := $(foreach dir,$(sort $(patsubst -L%,%,$(filter -L%,$(PKG_USH_LIBS)))),$(wildcard $(dir)/libush_*.a $(dir)/libumber*.a $(dir)/libgishur*.a))
 
 WL_PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
 ifeq ($(WL_PROTO_DIR),)
@@ -532,6 +532,7 @@ build/bench/capture/probe.so: tests/bench/capture_probe.c | build/bench/capture
 .PHONY: bench-capture
 bench-capture: build/bench/capture/run build/bench/capture/probe.so build/shelf/rotulus build/e2e/scroll_client
 	cp build/shelf/rotulus build/bench/capture/bin/new
+	rm -f build/bench/capture/bin/base
 	$(if $(BENCH_BASE),cp $(BENCH_BASE)/build/shelf/rotulus build/bench/capture/bin/base)
 	cp build/e2e/scroll_client build/bench/capture/
 	cp tests/bench/capture.py tests/e2e/snip.py tests/e2e/verify.py build/bench/capture/tests/
