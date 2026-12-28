@@ -1419,18 +1419,141 @@ static rot_status ensure_motion_target_prepared(rot_page *page, const uint8_t *c
     return ROT_OK;
 }
 
-static int best_hist_shift(const uint32_t hist[511], double mean, uint32_t tol, int max_shift) {
+enum {
+    DIFF_REACH = 7, /* the largest shift of brightness that is tried and the tolerance around it */
+    DIFF_BINS = 2 * DIFF_REACH + 1,
+    DIFF_FAR = DIFF_BINS, /* the bin of a usable pixel that differs by more */
+    DIFF_MASKED,
+    DIFF_CHUNK = 224, /* pixels, few enough for a count to fit one byte */
+    DIFF_CHECK_ROWS = 4,
+};
+
+/* One row of two placed planes; the masks may be NULL. */
+typedef struct diff_row {
+    const uint8_t *a;
+    const uint8_t *b;
+    const uint8_t *a_mask;
+    const uint8_t *b_mask;
+} diff_row;
+
+typedef struct diff_counts {
+    uint64_t usable;
+    int64_t sum;
+    uint64_t near[DIFF_BINS]; /* usable pixels by difference, from -DIFF_REACH up */
+} diff_counts;
+
+/* Pixels weighed against one shift of brightness: how many, how many within the tolerance, and how far off in sum. */
+typedef struct diff_score {
+    uint64_t usable;
+    uint64_t close;
+    uint64_t sum_abs;
+} diff_score;
+
+ROT_AVX2_CLONES
+static void count_diff_row(const diff_row *row, uint32_t len, diff_counts *counts) {
+    static const uint8_t none[DIFF_CHUNK] = {0};
+    /* The mask has a loop of its own, or the compiler branches on it and vectorizes nothing. */
+    uint8_t keep[DIFF_CHUNK];
+    uint8_t bins[DIFF_CHUNK];
+    for (uint32_t x = 0U; x < len; x += DIFF_CHUNK) {
+        const uint32_t n = len - x < DIFF_CHUNK ? len - x : DIFF_CHUNK;
+        const uint8_t *restrict a = row->a + x;
+        const uint8_t *restrict b = row->b + x;
+        const uint8_t *restrict ma = row->a_mask != NULL ? row->a_mask + x : none;
+        const uint8_t *restrict mb = row->b_mask != NULL ? row->b_mask + x : none;
+        uint32_t sum_a = 0U;
+        uint32_t sum_b = 0U;
+        for (uint32_t i = 0U; i < n; ++i) {
+            keep[i] = (uint8_t)(ma[i] | mb[i]) == 0U ? UINT8_MAX : 0U;
+        }
+        for (uint32_t i = 0U; i < n; ++i) {
+            uint8_t va = a[i] & keep[i];
+            uint8_t vb = b[i] & keep[i];
+            uint8_t gap = va > vb ? (uint8_t)(va - vb) : (uint8_t)(vb - va);
+            uint8_t near = (uint8_t)(vb - va + DIFF_REACH);
+            uint8_t bin = gap <= DIFF_REACH ? near : (uint8_t)DIFF_FAR;
+            bins[i] = (uint8_t)((bin & keep[i]) | (DIFF_MASKED & (uint8_t)~keep[i]));
+            sum_a += va;
+            sum_b += vb;
+        }
+        counts->sum += (int64_t)sum_b - (int64_t)sum_a;
+        uint8_t masked = 0U;
+        for (uint32_t i = 0U; i < n; ++i) {
+            masked = (uint8_t)(masked + (bins[i] == DIFF_MASKED));
+        }
+        counts->usable += n - masked;
+        for (uint32_t k = 0U; k < DIFF_BINS; ++k) {
+            uint8_t count = 0U;
+            for (uint32_t i = 0U; i < n; ++i) {
+                count = (uint8_t)(count + (bins[i] == k));
+            }
+            counts->near[k] += count;
+        }
+    }
+}
+
+/* Every usable pixel counts for total. Those on an edge of the first plane count for strong or soft as well, and where
+ * edges is set each pixel has a neighbour to its left and above. */
+ROT_AVX2_CLONES
+static void weigh_diff_row(const diff_row *row, uint32_t from, uint32_t len, uint32_t stride, int shift, uint32_t tol,
+                           bool edges, diff_score *total, diff_score *strong, diff_score *soft) {
+    static const uint8_t none[DIFF_CHUNK] = {0};
+    for (uint32_t x = from; x < len; x += DIFF_CHUNK) {
+        const uint32_t n = len - x < DIFF_CHUNK ? len - x : DIFF_CHUNK;
+        const uint8_t *restrict a = row->a + x;
+        const uint8_t *restrict b = row->b + x;
+        const uint8_t *restrict left = edges ? a - 1 : a;
+        const uint8_t *restrict up = edges ? a - stride : a;
+        const uint8_t *restrict ma = row->a_mask != NULL ? row->a_mask + x : none;
+        const uint8_t *restrict mb = row->b_mask != NULL ? row->b_mask + x : none;
+        uint32_t sum = 0U;
+        uint32_t strong_sum = 0U;
+        uint32_t soft_sum = 0U;
+        uint16_t strong_n = 0U;
+        uint16_t strong_close = 0U;
+        uint16_t soft_n = 0U;
+        uint16_t soft_close = 0U;
+        for (uint32_t i = 0U; i < n; ++i) {
+            uint16_t keep = (ma[i] | mb[i]) == 0U ? UINT16_MAX : 0U;
+            int16_t diff = (int16_t)(b[i] - a[i] - shift);
+            uint16_t far = (uint16_t)((diff < 0 ? -diff : diff) & keep);
+            int16_t gx = (int16_t)(a[i] - left[i]);
+            int16_t gy = (int16_t)(a[i] - up[i]);
+            uint16_t ax = (uint16_t)(gx < 0 ? -gx : gx);
+            uint16_t ay = (uint16_t)(gy < 0 ? -gy : gy);
+            uint16_t step = ax > ay ? ax : ay;
+            uint16_t is_strong = step >= 16U ? keep : 0U;
+            uint16_t is_soft = step >= 6U ? (uint16_t)(keep & ~is_strong) : 0U;
+            uint16_t is_close = far <= tol ? 1U : 0U;
+            sum += far;
+            strong_sum += far & is_strong;
+            soft_sum += far & is_soft;
+            strong_n = (uint16_t)(strong_n + (is_strong & 1U));
+            soft_n = (uint16_t)(soft_n + (is_soft & 1U));
+            strong_close = (uint16_t)(strong_close + (is_close & is_strong));
+            soft_close = (uint16_t)(soft_close + (is_close & is_soft));
+        }
+        total->sum_abs += sum;
+        *strong = (diff_score){strong->usable + strong_n, strong->close + strong_close, strong->sum_abs + strong_sum};
+        *soft = (diff_score){soft->usable + soft_n, soft->close + soft_close, soft->sum_abs + soft_sum};
+    }
+}
+
+static uint64_t count_close(const diff_counts *counts, int shift, uint32_t tol) {
+    uint64_t close = 0U;
+    for (int d = shift - (int)tol; d <= shift + (int)tol; ++d) {
+        close += counts->near[d + DIFF_REACH];
+    }
+    return close;
+}
+
+/* The shift of brightness that brings most pixels within the tolerance, the nearest to mean of equals. */
+static int best_diff_shift(const diff_counts *counts, double mean, uint32_t tol, int max_shift, uint64_t *out_close) {
     int best_s = 0;
     uint64_t best_close = 0U;
     double best_dist = 1e30;
     for (int s = -max_shift; s <= max_shift; ++s) {
-        uint64_t close = 0U;
-        for (int k = -(int)tol; k <= (int)tol; ++k) {
-            int idx = 255 + s + k;
-            if (idx >= 0 && idx < 511) {
-                close += hist[idx];
-            }
-        }
+        uint64_t close = count_close(counts, s, tol);
         double dist = fabs((double)s - mean);
         if (close > best_close || (close == best_close && dist < best_dist)) {
             best_close = close;
@@ -1438,124 +1561,115 @@ static int best_hist_shift(const uint32_t hist[511], double mean, uint32_t tol, 
             best_dist = dist;
         }
     }
+    *out_close = best_close;
     return best_s;
 }
 
-static bool score_diff_hist(const uint32_t hist[511], uint64_t usable, int shift, uint32_t tol, uint32_t min_pct,
-                            double *out_l1) {
-    if (usable == 0U) {
+static bool diff_score_passes(const diff_score *score, double *out_l1) {
+    if (score->usable == 0U || score->close * 100U < score->usable * 95U) {
         return false;
     }
-    uint64_t close = 0U;
-    uint64_t sum_abs = 0U;
-    for (int i = 0; i < 511; ++i) {
-        uint32_t c = hist[i];
-        if (c == 0U) {
-            continue;
-        }
-        int d = (i - 255) - shift;
-        int ad = d < 0 ? -d : d;
-        if ((uint32_t)ad <= tol) {
-            close += c;
-        }
-        sum_abs += (uint64_t)ad * (uint64_t)c;
-    }
-    if (close * 100U < usable * min_pct) {
-        return false;
-    }
-    if (out_l1 != NULL) {
-        *out_l1 = (double)sum_abs / (double)usable;
-    }
+    *out_l1 = (double)score->sum_abs / (double)score->usable;
     return true;
+}
+
+/* Where b laid over a at (ox, oy) covers it: the first pixel in b and the size. */
+typedef struct diff_overlap {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t width;
+    uint32_t height;
+} diff_overlap;
+
+static bool find_diff_overlap(const rot_plane *plane, int32_t ox, int32_t oy, diff_overlap *out) {
+    int64_t x0 = ox < 0 ? -(int64_t)ox : 0;
+    int64_t y0 = oy < 0 ? -(int64_t)oy : 0;
+    int64_t width = (int64_t)plane->width - (ox < 0 ? -(int64_t)ox : ox);
+    int64_t height = (int64_t)plane->height - (oy < 0 ? -(int64_t)oy : oy);
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    *out = (diff_overlap){(uint32_t)x0, (uint32_t)y0, (uint32_t)width, (uint32_t)height};
+    return true;
+}
+
+static diff_row diff_row_at(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
+                            const diff_overlap *over, int32_t ox, int32_t oy, uint32_t r) {
+    size_t boff = (size_t)(over->y0 + r) * b->width + over->x0;
+    size_t aoff = (size_t)((int64_t)over->y0 + r + oy) * a->width + (size_t)((int64_t)over->x0 + ox);
+    return (diff_row){
+        .a = a->luma + aoff,
+        .b = b->luma + boff,
+        .a_mask = a_mask != NULL ? a_mask + aoff : NULL,
+        .b_mask = b_mask != NULL ? b_mask + boff : NULL,
+    };
+}
+
+/* Finds the shift of brightness that brings at least min_pct of the pixels of every y_step-th row within tol. */
+static bool find_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
+                               const diff_overlap *over, int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step,
+                               uint32_t min_pct, int *out_shift, uint64_t *out_usable) {
+    const int max_shift = y_step > 1U ? 5 : 4;
+    const uint32_t rows = (over->height + y_step - 1U) / y_step;
+    diff_counts counts = {0};
+    uint64_t close = 0U;
+    for (uint32_t r = 0U; r < rows; ++r) {
+        diff_row row = diff_row_at(a, a_mask, b, b_mask, over, ox, oy, r * y_step);
+        count_diff_row(&row, over->width, &counts);
+        if (r % DIFF_CHECK_ROWS == DIFF_CHECK_ROWS - 1U) {
+            /* Too many pixels are already off, even if every one to come were close. */
+            (void)best_diff_shift(&counts, 0.0, tol, max_shift, &close);
+            uint64_t most = counts.usable + (uint64_t)(rows - 1U - r) * over->width;
+            if ((counts.usable - close) * 100U > most * (100U - min_pct)) {
+                return false;
+            }
+        }
+    }
+    uint64_t min_ov = min_overlap_pixels(a->width, a->height, 16U);
+    if (y_step > 1U) {
+        min_ov = (min_ov + y_step - 1U) / y_step;
+    }
+    if (counts.usable < min_ov || counts.usable == 0U) {
+        return false;
+    }
+    double mean = (double)counts.sum / (double)counts.usable;
+    if (mean < -(double)max_shift - 0.5 || mean > (double)max_shift + 0.5) {
+        return false;
+    }
+    *out_shift = best_diff_shift(&counts, mean, tol, max_shift, &close);
+    *out_usable = counts.usable;
+    return close * 100U >= counts.usable * min_pct;
 }
 
 static bool eval_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
                                int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step, double *out_edge_l1,
                                double *out_total_l1) {
-    uint32_t w = a->width;
-    uint32_t h = a->height;
-    uint32_t y0 = oy < 0 ? (uint32_t)(-oy) : 0U;
-    uint32_t y1 = oy > 0 ? (h > (uint32_t)oy ? h - (uint32_t)oy : 0U) : h;
-    uint32_t x0 = ox < 0 ? (uint32_t)(-ox) : 0U;
-    uint32_t x1 = ox > 0 ? (w > (uint32_t)ox ? w - (uint32_t)ox : 0U) : w;
-    if (x0 >= x1 || y0 >= y1) {
+    diff_overlap over = {0};
+    int shift = 0;
+    diff_score total = {0};
+    if (!find_diff_overlap(a, ox, oy, &over) || !find_flicker_shift(a, a_mask, b, b_mask, &over, ox, oy, tol, y_step,
+                                                                    y_step > 1U ? 80U : 95U, &shift, &total.usable)) {
         return false;
     }
-
-    uint32_t diff_hist[511] = {0};
-    uint32_t strong_hist[511] = {0};
-    uint32_t soft_hist[511] = {0};
-    uint64_t usable = 0U;
-    int64_t sum_diff = 0;
-    uint64_t strong_usable = 0U;
-    uint64_t soft_usable = 0U;
-
-    for (uint32_t y = y0; y < y1; y += y_step) {
-        uint32_t ay = (uint32_t)((int32_t)y + oy);
-        size_t aoff = (size_t)ay * w;
-        size_t boff = (size_t)y * w;
-        const uint8_t *ra = a->luma + aoff;
-        const uint8_t *rb = b->luma + boff;
-        const uint8_t *ma = a_mask != NULL ? a_mask + aoff : NULL;
-        const uint8_t *mb = b_mask != NULL ? b_mask + boff : NULL;
-        for (uint32_t x = x0; x < x1; ++x) {
-            uint32_t ax = (uint32_t)((int32_t)x + ox);
-            if ((ma != NULL && ma[ax] != 0U) || (mb != NULL && mb[x] != 0U)) {
-                continue;
-            }
-            uint32_t va = ra[ax];
-            uint32_t vb = rb[x];
-            int diff = (int)vb - (int)va;
-            int bin = diff + 255;
-            usable++;
-            sum_diff += diff;
-            diff_hist[bin]++;
-            if (y_step == 1U && ax > 0U && ay > 0U) {
-                uint32_t gx = va > ra[ax - 1U] ? va - ra[ax - 1U] : ra[ax - 1U] - va;
-                uint32_t up = a->luma[aoff - w + ax];
-                uint32_t gy = va > up ? va - up : up - va;
-                if (gx >= 16U || gy >= 16U) {
-                    strong_usable++;
-                    strong_hist[bin]++;
-                } else if (gx >= 6U || gy >= 6U) {
-                    soft_usable++;
-                    soft_hist[bin]++;
-                }
-            }
-        }
-    }
-
-    uint64_t min_ov = min_overlap_pixels(w, h, 16U);
     if (y_step > 1U) {
-        min_ov = (min_ov + y_step - 1U) / y_step;
+        return true;
     }
-    if (usable < min_ov) {
-        return false;
+    diff_score strong = {0};
+    diff_score soft = {0};
+    for (uint32_t r = 0U; r < over.height; ++r) {
+        diff_row row = diff_row_at(a, a_mask, b, b_mask, &over, ox, oy, r);
+        const bool has_up = (int64_t)over.y0 + r + oy > 0;
+        const bool has_left = (int64_t)over.x0 + ox > 0;
+        const uint32_t plain = !has_up ? over.width : has_left ? 0U : 1U;
+        weigh_diff_row(&row, 0U, plain, a->width, shift, tol, false, &total, &strong, &soft);
+        weigh_diff_row(&row, plain, over.width, a->width, shift, tol, true, &total, &strong, &soft);
     }
-    double mean = (double)sum_diff / (double)usable;
-    int max_shift = y_step > 1U ? 5 : 4;
-    if (mean < -(double)max_shift - 0.5 || mean > (double)max_shift + 0.5) {
-        return false;
-    }
-    int shift = best_hist_shift(diff_hist, mean, tol, max_shift);
-    if (y_step > 1U) {
-        return score_diff_hist(diff_hist, usable, shift, tol, 80U, NULL);
-    }
-    if (!score_diff_hist(diff_hist, usable, shift, tol, 95U, out_total_l1)) {
-        return false;
-    }
+    *out_total_l1 = (double)total.sum_abs / (double)total.usable;
     /* Never bypass the edge guard; fall back to >= 6 gradient pixels when strong edges are sparse. */
-    if (strong_usable >= 32U) {
-        return score_diff_hist(strong_hist, strong_usable, shift, tol, 95U, out_edge_l1);
+    if (strong.usable < 32U) {
+        strong = (diff_score){strong.usable + soft.usable, strong.close + soft.close, strong.sum_abs + soft.sum_abs};
     }
-    uint64_t edge_usable = strong_usable + soft_usable;
-    if (edge_usable == 0U) {
-        return false;
-    }
-    for (int i = 0; i < 511; ++i) {
-        strong_hist[i] += soft_hist[i];
-    }
-    return score_diff_hist(strong_hist, edge_usable, shift, tol, 95U, out_edge_l1);
+    return diff_score_passes(&strong, out_edge_l1);
 }
 
 static bool try_upgrade_integer_or_flicker(rot_page *page, rot_canvas *canvas, int32_t ix, int32_t iy, bool near_int,
