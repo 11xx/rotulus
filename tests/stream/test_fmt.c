@@ -282,6 +282,106 @@ static void test_hdr_tone_mapping(void) {
     assert(px[0] == sdr_white && px[1] == sdr_white && px[2] == sdr_white && px[3] == 255);
 }
 
+static float reference_linear(float e, rot_color_tf tf) {
+    if (tf == ROT_COLOR_TF_SRGB) {
+        return e <= 0.04045f ? e / 12.92f : powf((e + 0.055f) / 1.055f, 2.4f);
+    }
+    if (tf == ROT_COLOR_TF_PQ) {
+        float ep = powf(e, 1.0f / (2523.0f / 32.0f));
+        float num = ep - 3424.0f / 4096.0f;
+        float den = 2413.0f / 128.0f - 2392.0f / 128.0f * ep;
+        return (e <= 0.0f || num <= 0.0f) ? 0.0f : 10000.0f * powf(num / den, 1.0f / (2610.0f / 16384.0f)) / 203.0f;
+    }
+    if (tf == ROT_COLOR_TF_HLG) {
+        return e <= 0.5f ? (e * e) / 3.0f : (expf((e - 0.55991073f) / 0.17883277f) + 0.28466892f) / 12.0f;
+    }
+    return e;
+}
+
+/* The tone curve written out, for signals from 0 up to but not including 1. */
+static void reference_pixel(const float signal[3], rot_color_desc color, uint8_t dst[4]) {
+    float v[3];
+    for (size_t k = 0; k < 3U; ++k) {
+        v[k] = reference_linear(signal[k], color.tf);
+    }
+    bool wide = color.primaries == ROT_COLOR_PRIM_BT2020;
+    if (color.tf == ROT_COLOR_TF_HLG) {
+        float ys = wide ? (0.2627f * v[0] + 0.6780f * v[1] + 0.0593f * v[2])
+                        : (0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]);
+        float gain = ys > 0.0f ? powf(ys, 0.2f) * (1000.0f / 203.0f) : 0.0f;
+        for (size_t k = 0; k < 3U; ++k) {
+            v[k] *= gain;
+        }
+    }
+    if (wide) {
+        float r = 1.6604910f * v[0] - 0.5876411f * v[1] - 0.0728499f * v[2];
+        float g = -0.1245505f * v[0] + 1.1328999f * v[1] - 0.0083494f * v[2];
+        float b = -0.0181508f * v[0] - 0.1005789f * v[1] + 1.1187297f * v[2];
+        v[0] = r > 0.0f ? r : 0.0f;
+        v[1] = g > 0.0f ? g : 0.0f;
+        v[2] = b > 0.0f ? b : 0.0f;
+    }
+    float peak = fmaxf(v[0], fmaxf(v[1], v[2]));
+    if (peak > 0.8f) {
+        float excess = peak - 0.8f;
+        float scale = (0.8f + 0.2f * (excess / (excess + 0.2f))) / peak;
+        for (size_t k = 0; k < 3U; ++k) {
+            v[k] *= scale;
+        }
+    }
+    for (size_t k = 0; k < 3U; ++k) {
+        float c = v[k];
+        float e = c >= 1.0f ? 1.0f : c <= 0.0031308f ? 12.92f * c : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+        dst[k] = e >= 1.0f ? 255U : (uint8_t)(e * 255.0f + 0.5f);
+    }
+    dst[3] = 255U;
+}
+
+/* Tables and whole chunks give the byte that the written-out curve gives, for every curve and length of row. */
+static void test_rows_match_the_curves(void) {
+    enum { COUNT = 200, ROUNDS = 60 };
+    uint32_t seed = 7U;
+    for (uint32_t round = 0; round < ROUNDS; ++round) {
+        rot_color_desc color = {.tf = (rot_color_tf)(round % ROT_COLOR_TF_COUNT),
+                                .primaries = (rot_color_primaries)(round / ROT_COLOR_TF_COUNT % ROT_COLOR_PRIM_COUNT)};
+        uint32_t raw[COUNT];
+        uint8_t expected[COUNT * 4];
+        uint8_t got[COUNT * 4];
+        for (uint32_t i = 0; i < COUNT; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            /* The second half repeats the first, so that some chunks equal the one before. */
+            raw[i] = i >= COUNT / 2 ? raw[i % 8U] : (round % 3U == 0U ? (seed >> 12U) & 0x3FFU : seed >> 2U);
+            uint32_t ch[3] = {(raw[i] >> 20U) & 0x3FFU, (raw[i] >> 10U) & 0x3FFU, raw[i] & 0x3FFU};
+            float signal[3];
+            for (size_t k = 0; k < 3U; ++k) {
+                signal[k] = (float)ch[k] * (1.0f / 1023.0f);
+                expected[i * 4U + k] = (uint8_t)((ch[k] * 255U + 511U) / 1023U);
+            }
+            expected[i * 4U + 3U] = 255U;
+            if (!rot_color_desc_is_sdr(color) && ch[0] < 1023U && ch[1] < 1023U && ch[2] < 1023U) {
+                reference_pixel(signal, color, expected + (size_t)i * 4U);
+            } else if (!rot_color_desc_is_sdr(color)) {
+                raw[i] = 0U;
+                reference_pixel((float[3]){0.0f, 0.0f, 0.0f}, color, expected + (size_t)i * 4U);
+            }
+        }
+        uint32_t count = COUNT - round;
+        rot_shm_convert_row((const uint8_t *)raw, count, WL_SHM_FORMAT_XRGB2101010, color, got);
+        assert(memcmp(got, expected, (size_t)count * 4U) == 0);
+
+        /* The same row backwards, with a stranger between any two of its pixels. */
+        uint32_t apart[COUNT * 2];
+        memset(apart, 0x55, sizeof apart);
+        for (uint32_t i = 0; i < count; ++i) {
+            apart[(size_t)(count - 1U - i) * 2U] = raw[i];
+        }
+        const uint8_t *last = (const uint8_t *)(apart + (size_t)(count - 1U) * 2U);
+        memset(got, 0, sizeof got);
+        rot_shm_convert_line(last, -8, count, WL_SHM_FORMAT_XRGB2101010, color, got);
+        assert(memcmp(got, expected, (size_t)count * 4U) == 0);
+    }
+}
+
 static void test_overlay_clip_spanning(void) {
     rot_rect region = {.x = 1100, .y = 100, .width = 400U, .height = 200U};
     rot_overlay_rect strips[ROT_OVERLAY_STRIP_COUNT];
@@ -312,6 +412,7 @@ int main(void) {
     test_sdr_8_and_10bit_formats();
     test_16bit_int_and_fp16();
     test_hdr_tone_mapping();
+    test_rows_match_the_curves();
     test_overlay_clip_spanning();
     puts("PASS test_fmt");
     return 0;

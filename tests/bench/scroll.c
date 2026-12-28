@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "screen_stream_fmt.h"
+
+#include <wayland-client-protocol.h>
+
 #include "rotulus/page.h"
 #include "rotulus/writer.h"
 
@@ -156,6 +160,46 @@ static uint64_t run(void *context) {
     return bytes;
 }
 
+/* One frame from a screen whose pixels the page cannot take as they are. */
+typedef struct screen_case {
+    const char *name;
+    bench_content content;
+    uint32_t wl_format;
+    rot_color_desc color;
+    uint8_t *source;
+    uint8_t *rgba;
+} screen_case;
+
+enum {
+    SCREEN_WIDTH = 1920,
+    SCREEN_HEIGHT = 1080,
+    SCREEN_FRAMES = 4,
+};
+
+static void prepare_screen(void *context) {
+    screen_case *sc = context;
+    size_t count = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT;
+    sc->source = bench_picture(sc->content, SCREEN_WIDTH, SCREEN_HEIGHT);
+    sc->rgba = malloc(count * 4U);
+    if (sc->rgba == NULL) {
+        fail("preparing a screen");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *p = sc->source + i * 4U;
+        uint32_t ten = ((uint32_t)p[2] << 22U) | ((uint32_t)p[1] << 12U) | ((uint32_t)p[0] << 2U);
+        memcpy(sc->source + i * 4U, &ten, sizeof ten);
+    }
+}
+
+static uint64_t run_screen(void *context) {
+    const screen_case *sc = context;
+    for (uint32_t y = 0; y < SCREEN_FRAMES * SCREEN_HEIGHT; ++y) {
+        size_t row = (size_t)(y % SCREEN_HEIGHT) * SCREEN_WIDTH * 4U;
+        rot_shm_convert_row(sc->source + row, SCREEN_WIDTH, sc->wl_format, sc->color, sc->rgba + row);
+    }
+    return (uint64_t)SCREEN_WIDTH * SCREEN_HEIGHT * 4U;
+}
+
 int main(void) {
     /* 48 and 18 pixels a frame are one scrolling speed at 60 and 165 Hz. */
     static scroll_case cases[] = {
@@ -179,9 +223,14 @@ int main(void) {
         {"read 1200x9000", BENCH_TEXT, 1200U, 1000U, 21U, 0U, 400U, .goal = GOAL_READ},
         {"read 1200x40000", BENCH_TEXT, 1200U, 1000U, 99U, 0U, 400U, .goal = GOAL_READ},
     };
-    enum { ROWS = sizeof cases / sizeof *cases };
+    static screen_case screens[] = {
+        {"10-bit text", BENCH_TEXT, WL_SHM_FORMAT_XRGB2101010, {ROT_COLOR_TF_SRGB, ROT_COLOR_PRIM_BT709}, NULL, NULL},
+        {"HDR text", BENCH_TEXT, WL_SHM_FORMAT_XRGB2101010, {ROT_COLOR_TF_PQ, ROT_COLOR_PRIM_BT2020}, NULL, NULL},
+        {"HDR photo", BENCH_PHOTO, WL_SHM_FORMAT_XRGB2101010, {ROT_COLOR_TF_PQ, ROT_COLOR_PRIM_BT2020}, NULL, NULL},
+    };
+    enum { CASES = sizeof cases / sizeof *cases, SCREENS = sizeof screens / sizeof *screens, ROWS = CASES + SCREENS };
     bench_row rows[ROWS];
-    for (size_t i = 0; i < ROWS; ++i) {
+    for (size_t i = 0; i < CASES; ++i) {
         rows[i] = (bench_row){
             .name = cases[i].name,
             .prepare = prepare,
@@ -190,8 +239,17 @@ int main(void) {
             .units = (cases[i].goal == GOAL_FRAMES) ? cases[i].frames : 0U,
         };
     }
+    for (size_t i = 0; i < SCREENS; ++i) {
+        rows[CASES + i] = (bench_row){
+            .name = screens[i].name,
+            .prepare = prepare_screen,
+            .run = run_screen,
+            .context = &screens[i],
+            .units = SCREEN_FRAMES,
+        };
+    }
     int status = bench_serve(rows, ROWS);
-    for (size_t i = 0; i < ROWS; ++i) {
+    for (size_t i = 0; i < CASES; ++i) {
         if (cases[i].path[0] != '\0') {
             unlink(cases[i].path);
         }

@@ -65,8 +65,10 @@ uint32_t rot_shm_format_bpp(uint32_t wl_format);
 
 float rot_fp16_to_float(uint16_t bits);
 void rot_hdr_rgb_to_srgb8(float r, float g, float b, rot_color_desc color, uint8_t dst[4]);
-void rot_shm_convert_pixel(const uint8_t *src, uint32_t wl_format, rot_color_desc color, uint8_t dst[4]);
 void rot_shm_convert_row(const uint8_t *src, uint32_t count, uint32_t wl_format, rot_color_desc color, uint8_t *dst);
+/* The same for pixels that lie step bytes apart, which may be negative. */
+void rot_shm_convert_line(const uint8_t *src, ptrdiff_t step, uint32_t count, uint32_t wl_format, rot_color_desc color,
+                          uint8_t *dst);
 
 bool rot_transform_swaps_axes(int32_t transform);
 void rot_transform_inverse_pixel(uint32_t ux, uint32_t uy, uint32_t bw, uint32_t bh, int32_t transform, uint32_t *sx,

@@ -241,6 +241,9 @@ build/obj/%.o: %.c $(PROTO_HDRS) $(ENGINE_HDRS) $(CLI_HDRS) $(PUBLIC_HDRS)
 build/lib:
 	mkdir -p build/lib
 
+# Nothing reads the floating-point exception flags, and without them the tone curves run eight pixels at a time.
+build/obj/src/screen_stream_fmt.o: CFLAGS_LIB += -fno-trapping-math
+
 build/lib/rotulus_base.o: $(LIB_BASE_OBJS) Makefile | build/lib
 	printf '%s\n' $(BASE_PUBLIC_SYMS) > build/lib/base.syms
 	$(LD) -r $(LIB_BASE_OBJS) -o $@.raw
@@ -491,7 +494,7 @@ bench-png bench-scroll: build/librotulus.a
 	@mkdir -p build/bench
 	@set -e; builds=; for tree in $(BENCH_TREES); do name=$${tree%%=*}; dir=$${tree#*=}; \
 	$(CC) -std=c11 -O2 -I$$dir/include -I$$dir/src -I$$dir/providers -Itests/scenes -Itests/bench $(ENGINE_CFLAGS) $(CLI_CFLAGS) \
-		tests/bench/$(@:bench-%=%).c $(BENCH_DRAW_SRCS) $$(printf "$$dir/%s " $(CLI_UNIT_SRCS)) $$dir/build/librotulus.a \
+		tests/bench/$(@:bench-%=%).c $(BENCH_DRAW_SRCS) $$(printf "$$dir/%s " $(CLI_UNIT_SRCS)) $$dir/build/obj/src/screen_stream_fmt.o $$dir/build/librotulus.a \
 		-o build/bench/$(@:bench-%=%)-$$name $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread; \
 	builds="$$builds $$name=build/bench/$(@:bench-%=%)-$$name"; done; \
 	XDG_CACHE_HOME=$(BENCH_CACHE) python3 tests/bench/compare.py --rounds $(BENCH_ROUNDS) --rows '$(BENCH_ROWS)' $$builds

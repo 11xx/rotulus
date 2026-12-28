@@ -765,55 +765,49 @@ static bool slot_damage_touches_region(const rot_screen_stream *stream, const ou
     return false;
 }
 
+static const uint8_t *slot_pixel(const output_slot *s, uint32_t ux, uint32_t uy, uint32_t bpp) {
+    const shm_buf *b = &s->buf;
+    uint32_t bx = 0U;
+    uint32_t by = 0U;
+    rot_transform_inverse_pixel(ux, uy, b->width, b->height, s->last_transform, &bx, &by);
+    uint32_t raw_y = s->last_y_invert ? (b->height - 1U - by) : by;
+    return b->data + (size_t)raw_y * b->stride + (size_t)bx * bpp;
+}
+
 static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s, bool use_wlr_origin) {
     const shm_buf *b = &s->buf;
     bool swap = rot_transform_swaps_axes(s->last_transform);
-    uint32_t upright_w = swap ? b->height : b->width;
-    uint32_t upright_h = swap ? b->width : b->height;
+    int64_t upright_w = swap ? b->height : b->width;
+    int64_t upright_h = swap ? b->width : b->height;
     int64_t sx0 = use_wlr_origin ? 0 : (int64_t)s->geom.src_x0;
     int64_t sy0 = use_wlr_origin ? 0 : (int64_t)s->geom.src_y0;
+    int64_t dx0 = s->geom.dst_x0;
     uint32_t bpp = rot_shm_format_bpp(b->wl_format);
     if (bpp == 0U) {
+        return;
+    }
+    int64_t c0 = 0;
+    c0 = -sx0 > c0 ? -sx0 : c0;
+    c0 = -dx0 > c0 ? -dx0 : c0;
+    int64_t c1 = s->geom.slice_w;
+    c1 = upright_w - sx0 < c1 ? upright_w - sx0 : c1;
+    c1 = (int64_t)stream->dst_w - dx0 < c1 ? (int64_t)stream->dst_w - dx0 : c1;
+    if (c0 >= c1) {
         return;
     }
 
     for (uint32_t r = 0; r < s->geom.slice_h; ++r) {
         int64_t uy = sy0 + (int64_t)r;
         int64_t dy = (int64_t)s->geom.dst_y0 + (int64_t)r;
-        if (uy < 0 || dy < 0 || (uint64_t)uy >= (uint64_t)upright_h || (uint64_t)dy >= (uint64_t)stream->dst_h) {
+        if (uy < 0 || dy < 0 || uy >= upright_h || dy >= (int64_t)stream->dst_h) {
             continue;
         }
-        uint8_t *dst_row = stream->conv_buf + (size_t)dy * stream->conv_stride;
-        if (s->last_transform == WL_OUTPUT_TRANSFORM_NORMAL && !s->last_y_invert && sx0 >= 0 && s->geom.dst_x0 >= 0) {
-            uint64_t avail_s = ((uint64_t)sx0 < (uint64_t)upright_w) ? ((uint64_t)upright_w - (uint64_t)sx0) : 0U;
-            uint64_t avail_d = ((uint64_t)s->geom.dst_x0 < (uint64_t)stream->dst_w)
-                                   ? ((uint64_t)stream->dst_w - (uint64_t)s->geom.dst_x0)
-                                   : 0U;
-            uint64_t cw = (uint64_t)s->geom.slice_w;
-            if (cw > avail_s) {
-                cw = avail_s;
-            }
-            if (cw > avail_d) {
-                cw = avail_d;
-            }
-            const uint8_t *src_row = b->data + (size_t)uy * b->stride + (size_t)sx0 * bpp;
-            uint8_t *dp = dst_row + (size_t)s->geom.dst_x0 * 4U;
-            rot_shm_convert_row(src_row, (uint32_t)cw, b->wl_format, s->color, dp);
-            continue;
-        }
-        for (uint32_t c = 0; c < s->geom.slice_w; ++c) {
-            int64_t ux = sx0 + (int64_t)c;
-            int64_t dx = (int64_t)s->geom.dst_x0 + (int64_t)c;
-            if (ux < 0 || dx < 0 || (uint64_t)ux >= (uint64_t)upright_w || (uint64_t)dx >= (uint64_t)stream->dst_w) {
-                continue;
-            }
-            uint32_t bx = 0U;
-            uint32_t by = 0U;
-            rot_transform_inverse_pixel((uint32_t)ux, (uint32_t)uy, b->width, b->height, s->last_transform, &bx, &by);
-            uint32_t raw_y = s->last_y_invert ? (b->height - 1U - by) : by;
-            const uint8_t *sp = b->data + (size_t)raw_y * b->stride + (size_t)bx * bpp;
-            rot_shm_convert_pixel(sp, b->wl_format, s->color, dst_row + (size_t)dx * 4U);
-        }
+        /* Along an upright row the buffer is walked in steps of one size, whatever the transform. */
+        const uint8_t *first = slot_pixel(s, (uint32_t)(sx0 + c0), (uint32_t)uy, bpp);
+        ptrdiff_t step =
+            c1 - c0 > 1 ? slot_pixel(s, (uint32_t)(sx0 + c0) + 1U, (uint32_t)uy, bpp) - first : (ptrdiff_t)bpp;
+        uint8_t *dst = stream->conv_buf + (size_t)dy * stream->conv_stride + (size_t)(dx0 + c0) * 4U;
+        rot_shm_convert_line(first, step, (uint32_t)(c1 - c0), b->wl_format, s->color, dst);
     }
 }
 

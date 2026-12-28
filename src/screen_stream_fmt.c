@@ -4,11 +4,40 @@
 #include <math.h>
 #include <string.h>
 
+#include <pthread.h>
+
 #include <wayland-client-protocol.h>
+
+#if defined(__x86_64__) && defined(__GLIBC__)
+#define ROT_AVX2_CLONES __attribute__((target_clones("avx2", "default")))
+#else
+#define ROT_AVX2_CLONES
+#endif
 
 enum {
     HDR_CHUNK_PIXELS = 64,
+    TEN_BIT_LEVELS = 1024,
+    ENCODE_FIRST = 0x39000000, /* bits of 2^-13, below which a linear value encodes to 0 */
+    ENCODE_LAST = 0x3F800000, /* bits of 1.0, from which on it encodes to 255 */
+    ENCODE_SHIFT = 16,
+    ENCODE_STEPS = ((ENCODE_LAST - ENCODE_FIRST) >> ENCODE_SHIFT) + 1,
 };
+
+typedef struct hdr_chunk {
+    float r[HDR_CHUNK_PIXELS];
+    float g[HDR_CHUNK_PIXELS];
+    float b[HDR_CHUNK_PIXELS];
+} hdr_chunk;
+
+/* A step covers the floats that share all but their low ENCODE_SHIFT bits. The byte for them rises at most once: encoded
+ * holds the first byte, and above its eight bits the low bits from which on the byte is one higher. */
+typedef struct tone_tables {
+    float linear[ROT_COLOR_TF_COUNT][TEN_BIT_LEVELS];
+    int32_t encoded[ENCODE_STEPS];
+} tone_tables;
+
+static tone_tables tone;
+static pthread_once_t tone_once = PTHREAD_ONCE_INIT;
 
 static bool round_scaled_i64(int64_t coord, double scale, int64_t *out) {
     if (!isfinite(scale) || scale <= 0.0) {
@@ -36,12 +65,15 @@ static int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
     return v;
 }
 
-static uint8_t round_u10_to_u8(uint32_t c) {
-    return (uint8_t)((c * 255U + 511U) / 1023U);
+/* The nearest byte to c / 1023 and c / 65535 of full scale. */
+static inline uint32_t round_u10_to_u8(uint32_t c) {
+    uint32_t v = c * 255U + 511U;
+    return (v + (v >> 10U) + 1U) >> 10U;
 }
 
-static uint8_t round_u16_to_u8(uint16_t c) {
-    return (uint8_t)(((uint32_t)c * 255U + 32767U) / 65535U);
+static inline uint32_t round_u16_to_u8(uint32_t c) {
+    uint32_t v = c * 255U + 32767U;
+    return (v + (v >> 16U) + 1U) >> 16U;
 }
 
 static float sanitize_fp16_channel(float v) {
@@ -253,91 +285,151 @@ float rot_fp16_to_float(uint16_t bits) {
     return out;
 }
 
-void rot_hdr_rgb_to_srgb8(float r, float g, float b, rot_color_desc color, uint8_t dst[4]) {
-    r = sanitize_fp16_channel(r);
-    g = sanitize_fp16_channel(g);
-    b = sanitize_fp16_channel(b);
-
-    switch (color.tf) {
+/* HLG stays scene light here, because its display light depends on all three channels. */
+static float to_linear(float v, rot_color_tf tf) {
+    v = sanitize_fp16_channel(v);
+    switch (tf) {
     case ROT_COLOR_TF_SRGB:
-        r = srgb_eotf(r);
-        g = srgb_eotf(g);
-        b = srgb_eotf(b);
-        break;
+        return srgb_eotf(v);
+    case ROT_COLOR_TF_PQ:
+        return pq_eotf_rel(v);
+    case ROT_COLOR_TF_HLG:
+        return hlg_inv_oetf(v);
     case ROT_COLOR_TF_LINEAR:
         break;
-    case ROT_COLOR_TF_PQ:
-        r = pq_eotf_rel(r);
-        g = pq_eotf_rel(g);
-        b = pq_eotf_rel(b);
-        break;
-    case ROT_COLOR_TF_HLG: {
-        r = hlg_inv_oetf(r);
-        g = hlg_inv_oetf(g);
-        b = hlg_inv_oetf(b);
-        float ys = (color.primaries == ROT_COLOR_PRIM_BT2020) ? (0.2627f * r + 0.6780f * g + 0.0593f * b)
-                                                              : (0.2126f * r + 0.7152f * g + 0.0722f * b);
-        /* ITU-R BT.2100 OOTF (gamma=1.2) on a 1000-nit reference display, relative to 203-nit SDR white. */
-        float gain = (ys > 0.0f) ? (powf(ys, 0.2f) * (1000.0f / 203.0f)) : 0.0f;
-        r *= gain;
-        g *= gain;
-        b *= gain;
-        break;
     }
-    }
+    return v;
+}
 
-    if (color.primaries == ROT_COLOR_PRIM_BT2020) {
+static int32_t encode_bits(int32_t bits) {
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof v);
+    return (int32_t)float_unit_to_u8(srgb_oetf(v));
+}
+
+static void build_tone_tables(void) {
+    for (int tf = 0; tf < ROT_COLOR_TF_COUNT; ++tf) {
+        for (uint32_t c = 0; c < TEN_BIT_LEVELS; ++c) {
+            tone.linear[tf][c] = to_linear((float)c * (1.0f / 1023.0f), (rot_color_tf)tf);
+        }
+    }
+    for (int32_t i = 0; i < ENCODE_STEPS; ++i) {
+        const int32_t start = ENCODE_FIRST + (i << ENCODE_SHIFT);
+        const int32_t byte = encode_bits(start);
+        int32_t low = start;
+        int32_t high = start + (1 << ENCODE_SHIFT);
+        while (high - low > 1) {
+            int32_t mid = low + (high - low) / 2;
+            if (encode_bits(mid) > byte) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        tone.encoded[i] = ((high - start) << 8) | byte;
+    }
+}
+
+static inline uint32_t encode_srgb8(float v) {
+    int32_t bits = 0;
+    memcpy(&bits, &v, sizeof bits);
+    bits = bits < ENCODE_FIRST ? ENCODE_FIRST : bits;
+    bits = bits > ENCODE_LAST ? ENCODE_LAST : bits;
+    int32_t entry = tone.encoded[(bits - ENCODE_FIRST) >> ENCODE_SHIFT];
+    return (uint32_t)((entry & 0xFF) + ((bits & 0xFFFF) >= (entry >> 8) ? 1 : 0));
+}
+
+/* ITU-R BT.2100 OOTF (gamma=1.2) on a 1000-nit reference display, relative to 203-nit SDR white. */
+static void hlg_to_display(hdr_chunk *px, uint32_t n, rot_color_primaries primaries) {
+    bool wide = primaries == ROT_COLOR_PRIM_BT2020;
+    float last = -1.0f;
+    float gain = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        float ys = wide ? (0.2627f * px->r[i] + 0.6780f * px->g[i] + 0.0593f * px->b[i])
+                        : (0.2126f * px->r[i] + 0.7152f * px->g[i] + 0.0722f * px->b[i]);
+        if (ys != last) {
+            gain = (ys > 0.0f) ? (powf(ys, 0.2f) * (1000.0f / 203.0f)) : 0.0f;
+            last = ys;
+        }
+        px->r[i] *= gain;
+        px->g[i] *= gain;
+        px->b[i] *= gain;
+    }
+}
+
+ROT_AVX2_CLONES
+static void bt2020_to_bt709(hdr_chunk *restrict px, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        float r = px->r[i];
+        float g = px->g[i];
+        float b = px->b[i];
         float lr = 1.6604910f * r - 0.5876411f * g - 0.0728499f * b;
         float lg = -0.1245505f * r + 1.1328999f * g - 0.0083494f * b;
         float lb = -0.0181508f * r - 0.1005789f * g + 1.1187297f * b;
-        r = lr > 0.0f ? lr : 0.0f;
-        g = lg > 0.0f ? lg : 0.0f;
-        b = lb > 0.0f ? lb : 0.0f;
+        px->r[i] = lr > 0.0f ? lr : 0.0f;
+        px->g[i] = lg > 0.0f ? lg : 0.0f;
+        px->b[i] = lb > 0.0f ? lb : 0.0f;
     }
-
-    /* C1 shoulder rolloff: identity up to 0.8 linear, soft hyperbolic compression above into [0.8, 1.0). */
-    float peak = r > g ? r : g;
-    if (b > peak) {
-        peak = b;
-    }
-    static const float knee = 0.8f;
-    static const float headroom = 0.2f;
-    if (peak > knee) {
-        float excess = peak - knee;
-        float mapped = knee + headroom * (excess / (excess + headroom));
-        float scale = mapped / peak;
-        r *= scale;
-        g *= scale;
-        b *= scale;
-    }
-
-    dst[0] = float_unit_to_u8(srgb_oetf(r));
-    dst[1] = float_unit_to_u8(srgb_oetf(g));
-    dst[2] = float_unit_to_u8(srgb_oetf(b));
-    dst[3] = 255U;
 }
 
-static void convert_row_sdr_10(const uint8_t *src, uint32_t count, uint32_t wl_format, uint8_t *dst) {
-    if (wl_format == WL_SHM_FORMAT_XRGB2101010 || wl_format == WL_SHM_FORMAT_ARGB2101010) {
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t v = 0U;
-            memcpy(&v, src + (size_t)i * 4U, sizeof v);
-            uint8_t *d = dst + (size_t)i * 4U;
-            d[0] = round_u10_to_u8((v >> 20U) & 0x3FFU);
-            d[1] = round_u10_to_u8((v >> 10U) & 0x3FFU);
-            d[2] = round_u10_to_u8(v & 0x3FFU);
-            d[3] = 255U;
-        }
-        return;
+/* C1 shoulder rolloff: identity up to 0.8 linear, soft hyperbolic compression above into [0.8, 1.0). Both arms of each
+ * choice are computed first, because the compiler does not vectorize a division under a condition. */
+ROT_AVX2_CLONES
+static void encode_chunk(const hdr_chunk *restrict px, uint32_t n, uint8_t *restrict dst) {
+    static const float knee = 0.8f;
+    static const float headroom = 0.2f;
+    uint32_t out[HDR_CHUNK_PIXELS];
+    for (uint32_t i = 0; i < n; ++i) {
+        float peak = px->r[i] > px->g[i] ? px->r[i] : px->g[i];
+        peak = px->b[i] > peak ? px->b[i] : peak;
+        float bright = peak > knee ? peak : knee;
+        float excess = bright - knee;
+        float mapped = knee + headroom * (excess / (excess + headroom));
+        float rolled = mapped / bright;
+        float scale = peak > knee ? rolled : 1.0f;
+        out[i] = encode_srgb8(px->r[i] * scale) | (encode_srgb8(px->g[i] * scale) << 8U) |
+                 (encode_srgb8(px->b[i] * scale) << 16U) | 0xFF000000U;
     }
+    memcpy(dst, out, (size_t)n * sizeof *out);
+}
+
+/* px holds linear light, or scene light for HLG. */
+static void tone_map_chunk(hdr_chunk *px, uint32_t n, rot_color_desc color, uint8_t *dst) {
+    if (color.tf == ROT_COLOR_TF_HLG) {
+        hlg_to_display(px, n, color.primaries);
+    }
+    if (color.primaries == ROT_COLOR_PRIM_BT2020) {
+        bt2020_to_bt709(px, n);
+    }
+    encode_chunk(px, n, dst);
+}
+
+void rot_hdr_rgb_to_srgb8(float r, float g, float b, rot_color_desc color, uint8_t dst[4]) {
+    pthread_once(&tone_once, build_tone_tables);
+    hdr_chunk px = {{to_linear(r, color.tf)}, {to_linear(g, color.tf)}, {to_linear(b, color.tf)}};
+    tone_map_chunk(&px, 1U, color, dst);
+}
+
+/* Whether red is in the low bits of a 10-bit pixel. */
+static bool format_is_red_first(uint32_t wl_format) {
+    return wl_format == WL_SHM_FORMAT_XBGR2101010 || wl_format == WL_SHM_FORMAT_ABGR2101010;
+}
+
+static bool format_is_10bit(uint32_t wl_format) {
+    return format_is_red_first(wl_format) || wl_format == WL_SHM_FORMAT_XRGB2101010 ||
+           wl_format == WL_SHM_FORMAT_ARGB2101010;
+}
+
+ROT_AVX2_CLONES
+static void convert_row_sdr_10(const uint8_t *restrict src, uint32_t count, bool red_first, uint8_t *restrict dst) {
+    const uint32_t red = red_first ? 0U : 20U;
+    const uint32_t blue = 20U - red;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t v = 0U;
         memcpy(&v, src + (size_t)i * 4U, sizeof v);
-        uint8_t *d = dst + (size_t)i * 4U;
-        d[0] = round_u10_to_u8(v & 0x3FFU);
-        d[1] = round_u10_to_u8((v >> 10U) & 0x3FFU);
-        d[2] = round_u10_to_u8((v >> 20U) & 0x3FFU);
-        d[3] = 255U;
+        v = round_u10_to_u8((v >> red) & 0x3FFU) | (round_u10_to_u8((v >> 10U) & 0x3FFU) << 8U) |
+            (round_u10_to_u8((v >> blue) & 0x3FFU) << 16U) | 0xFF000000U;
+        memcpy(dst + (size_t)i * 4U, &v, sizeof v);
     }
 }
 
@@ -411,7 +503,7 @@ static void convert_row_sdr_8_10(const uint8_t *src, uint32_t count, uint32_t wl
     case WL_SHM_FORMAT_ARGB2101010:
     case WL_SHM_FORMAT_XBGR2101010:
     case WL_SHM_FORMAT_ABGR2101010:
-        convert_row_sdr_10(src, count, wl_format, dst);
+        convert_row_sdr_10(src, count, format_is_red_first(wl_format), dst);
         return;
     default:
         for (uint32_t i = 0; i < count; ++i) {
@@ -425,139 +517,124 @@ static void convert_row_sdr_8_10(const uint8_t *src, uint32_t count, uint32_t wl
     }
 }
 
-static void convert_row_sdr_16(const uint8_t *src, uint32_t count, uint32_t wl_format, uint8_t *dst) {
-    if (wl_format == WL_SHM_FORMAT_XBGR16161616 || wl_format == WL_SHM_FORMAT_ABGR16161616) {
-        for (uint32_t i = 0; i < count; ++i) {
-            uint16_t ch[4] = {0};
-            memcpy(ch, src + (size_t)i * 8U, sizeof ch);
-            uint8_t *d = dst + (size_t)i * 4U;
-            d[0] = round_u16_to_u8(ch[0]);
-            d[1] = round_u16_to_u8(ch[1]);
-            d[2] = round_u16_to_u8(ch[2]);
-            d[3] = 255U;
-        }
-        return;
-    }
+ROT_AVX2_CLONES
+static void convert_row_unorm16(const uint8_t *restrict src, uint32_t count, uint8_t *restrict dst) {
     for (uint32_t i = 0; i < count; ++i) {
+        uint64_t v = 0U;
+        memcpy(&v, src + (size_t)i * 8U, sizeof v);
+        uint32_t low = (uint32_t)v;
+        uint32_t blue = (uint32_t)(v >> 32U) & 0xFFFFU;
+        uint32_t px = round_u16_to_u8(low & 0xFFFFU) | (round_u16_to_u8(low >> 16U) << 8U) |
+                      (round_u16_to_u8(blue) << 16U) | 0xFF000000U;
+        memcpy(dst + (size_t)i * 4U, &px, sizeof px);
+    }
+}
+
+/* What sanitize_fp16_channel makes of rot_fp16_to_float, without branches. */
+static inline float fp16_light(uint32_t bits) {
+    uint32_t size = bits & 0x7FFFU;
+    uint32_t normal_bits = (size << 13U) + (112U << 23U);
+    float normal = 0.0f;
+    memcpy(&normal, &normal_bits, sizeof normal);
+    float subnormal = (float)(int32_t)size * (1.0f / 16777216.0f);
+    float v = size < 0x400U ? subnormal : normal;
+    v = size == 0x7C00U ? 10000.0f : v;
+    return (size > 0x7C00U || bits > 0x7FFFU) ? 0.0f : v;
+}
+
+ROT_AVX2_CLONES
+static void unpack_fp16(const uint8_t *restrict src, uint32_t n, hdr_chunk *restrict px) {
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t v = 0U;
+        memcpy(&v, src + (size_t)i * 8U, sizeof v);
+        px->r[i] = fp16_light((uint32_t)v & 0xFFFFU);
+        px->g[i] = fp16_light((uint32_t)(v >> 16U) & 0xFFFFU);
+        px->b[i] = fp16_light((uint32_t)(v >> 32U) & 0xFFFFU);
+    }
+}
+
+static void unpack_unorm16(const uint8_t *src, uint32_t n, hdr_chunk *px) {
+    for (uint32_t i = 0; i < n; ++i) {
         uint16_t ch[4] = {0};
         memcpy(ch, src + (size_t)i * 8U, sizeof ch);
-        uint8_t *d = dst + (size_t)i * 4U;
-        d[0] = float_unit_to_u8(rot_fp16_to_float(ch[0]));
-        d[1] = float_unit_to_u8(rot_fp16_to_float(ch[1]));
-        d[2] = float_unit_to_u8(rot_fp16_to_float(ch[2]));
-        d[3] = 255U;
+        px->r[i] = (float)ch[0] * (1.0f / 65535.0f);
+        px->g[i] = (float)ch[1] * (1.0f / 65535.0f);
+        px->b[i] = (float)ch[2] * (1.0f / 65535.0f);
     }
 }
 
-static void unpack_chunk_float_wide(const uint8_t *src, uint32_t n, uint32_t wl_format, float rgb[][3]) {
-    switch (wl_format) {
-    case WL_SHM_FORMAT_XRGB2101010:
-    case WL_SHM_FORMAT_ARGB2101010:
-        for (uint32_t i = 0; i < n; ++i) {
-            uint32_t v = 0U;
-            memcpy(&v, src + (size_t)i * 4U, sizeof v);
-            rgb[i][0] = (float)((v >> 20U) & 0x3FFU) * (1.0f / 1023.0f);
-            rgb[i][1] = (float)((v >> 10U) & 0x3FFU) * (1.0f / 1023.0f);
-            rgb[i][2] = (float)(v & 0x3FFU) * (1.0f / 1023.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_XBGR2101010:
-    case WL_SHM_FORMAT_ABGR2101010:
-        for (uint32_t i = 0; i < n; ++i) {
-            uint32_t v = 0U;
-            memcpy(&v, src + (size_t)i * 4U, sizeof v);
-            rgb[i][0] = (float)(v & 0x3FFU) * (1.0f / 1023.0f);
-            rgb[i][1] = (float)((v >> 10U) & 0x3FFU) * (1.0f / 1023.0f);
-            rgb[i][2] = (float)((v >> 20U) & 0x3FFU) * (1.0f / 1023.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_XBGR16161616:
-    case WL_SHM_FORMAT_ABGR16161616:
-        for (uint32_t i = 0; i < n; ++i) {
-            uint16_t ch[4] = {0};
-            memcpy(ch, src + (size_t)i * 8U, sizeof ch);
-            rgb[i][0] = (float)ch[0] * (1.0f / 65535.0f);
-            rgb[i][1] = (float)ch[1] * (1.0f / 65535.0f);
-            rgb[i][2] = (float)ch[2] * (1.0f / 65535.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_XBGR16161616F:
-    case WL_SHM_FORMAT_ABGR16161616F:
-        for (uint32_t i = 0; i < n; ++i) {
-            uint16_t ch[4] = {0};
-            memcpy(ch, src + (size_t)i * 8U, sizeof ch);
-            rgb[i][0] = rot_fp16_to_float(ch[0]);
-            rgb[i][1] = rot_fp16_to_float(ch[1]);
-            rgb[i][2] = rot_fp16_to_float(ch[2]);
-        }
-        return;
-    default:
-        for (uint32_t i = 0; i < n; ++i) {
-            rgb[i][0] = 0.0f;
-            rgb[i][1] = 0.0f;
-            rgb[i][2] = 0.0f;
-        }
-        return;
+static void unpack_8bit(const uint8_t *src, uint32_t n, uint32_t wl_format, hdr_chunk *px) {
+    uint8_t rgba[HDR_CHUNK_PIXELS * 4];
+    convert_row_sdr_8_10(src, n, wl_format, rgba);
+    for (uint32_t i = 0; i < n; ++i) {
+        px->r[i] = (float)rgba[i * 4U] * (1.0f / 255.0f);
+        px->g[i] = (float)rgba[i * 4U + 1U] * (1.0f / 255.0f);
+        px->b[i] = (float)rgba[i * 4U + 2U] * (1.0f / 255.0f);
     }
 }
 
-static void unpack_chunk_float(const uint8_t *src, uint32_t n, uint32_t wl_format, float rgb[][3]) {
-    switch (wl_format) {
-    case WL_SHM_FORMAT_XRGB8888:
-    case WL_SHM_FORMAT_ARGB8888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 4U;
-            rgb[i][0] = (float)p[2] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[1] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[0] * (1.0f / 255.0f);
+ROT_AVX2_CLONES
+static void unpack_linear_10(const uint8_t *restrict src, uint32_t n, bool red_first, const float *restrict linear,
+                             hdr_chunk *restrict px) {
+    const uint32_t red = red_first ? 0U : 20U;
+    const uint32_t blue = 20U - red;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t v = 0U;
+        memcpy(&v, src + (size_t)i * 4U, sizeof v);
+        px->r[i] = linear[(v >> red) & 0x3FFU];
+        px->g[i] = linear[(v >> 10U) & 0x3FFU];
+        px->b[i] = linear[(v >> blue) & 0x3FFU];
+    }
+}
+
+/* Neighbours are often equal, and the curves are slow. */
+static void channel_to_linear(float *v, uint32_t n, rot_color_tf tf) {
+    float last = 0.0f;
+    float linear = to_linear(last, tf);
+    for (uint32_t i = 0; tf != ROT_COLOR_TF_LINEAR && i < n; ++i) {
+        if (v[i] != last) {
+            last = v[i];
+            linear = to_linear(last, tf);
         }
+        v[i] = linear;
+    }
+}
+
+static void unpack_linear(const uint8_t *src, uint32_t n, uint32_t wl_format, rot_color_tf tf, hdr_chunk *px) {
+    if (format_is_10bit(wl_format)) {
+        unpack_linear_10(src, n, format_is_red_first(wl_format), tone.linear[tf], px);
         return;
-    case WL_SHM_FORMAT_XBGR8888:
-    case WL_SHM_FORMAT_ABGR8888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 4U;
-            rgb[i][0] = (float)p[0] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[1] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[2] * (1.0f / 255.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_RGBX8888:
-    case WL_SHM_FORMAT_RGBA8888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 4U;
-            rgb[i][0] = (float)p[3] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[2] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[1] * (1.0f / 255.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_BGRX8888:
-    case WL_SHM_FORMAT_BGRA8888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 4U;
-            rgb[i][0] = (float)p[1] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[2] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[3] * (1.0f / 255.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_RGB888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 3U;
-            rgb[i][0] = (float)p[2] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[1] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[0] * (1.0f / 255.0f);
-        }
-        return;
-    case WL_SHM_FORMAT_BGR888:
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t *p = src + (size_t)i * 3U;
-            rgb[i][0] = (float)p[0] * (1.0f / 255.0f);
-            rgb[i][1] = (float)p[1] * (1.0f / 255.0f);
-            rgb[i][2] = (float)p[2] * (1.0f / 255.0f);
-        }
-        return;
-    default:
-        unpack_chunk_float_wide(src, n, wl_format, rgb);
-        return;
+    }
+    if (wl_format == WL_SHM_FORMAT_XBGR16161616 || wl_format == WL_SHM_FORMAT_ABGR16161616) {
+        unpack_unorm16(src, n, px);
+    } else if (rot_shm_format_is_16bit(wl_format)) {
+        unpack_fp16(src, n, px);
+    } else {
+        unpack_8bit(src, n, wl_format, px);
+    }
+    channel_to_linear(px->r, n, tf);
+    channel_to_linear(px->g, n, tf);
+    channel_to_linear(px->b, n, tf);
+}
+
+ROT_AVX2_CLONES
+static void pack_unit_chunk(const hdr_chunk *restrict px, uint32_t n, uint8_t *restrict dst) {
+    for (uint32_t i = 0; i < n; ++i) {
+        float r = px->r[i] < 1.0f ? px->r[i] : 1.0f;
+        float g = px->g[i] < 1.0f ? px->g[i] : 1.0f;
+        float b = px->b[i] < 1.0f ? px->b[i] : 1.0f;
+        uint32_t v = (uint32_t)(int32_t)(r * 255.0f + 0.5f) | ((uint32_t)(int32_t)(g * 255.0f + 0.5f) << 8U) |
+                     ((uint32_t)(int32_t)(b * 255.0f + 0.5f) << 16U) | 0xFF000000U;
+        memcpy(dst + (size_t)i * 4U, &v, sizeof v);
+    }
+}
+
+static void convert_row_fp16(const uint8_t *src, uint32_t count, uint8_t *dst) {
+    hdr_chunk px;
+    for (uint32_t off = 0; off < count; off += (uint32_t)HDR_CHUNK_PIXELS) {
+        uint32_t n = count - off < (uint32_t)HDR_CHUNK_PIXELS ? count - off : (uint32_t)HDR_CHUNK_PIXELS;
+        unpack_fp16(src + (size_t)off * 8U, n, &px);
+        pack_unit_chunk(&px, n, dst + (size_t)off * 4U);
     }
 }
 
@@ -566,29 +643,52 @@ void rot_shm_convert_row(const uint8_t *src, uint32_t count, uint32_t wl_format,
         return;
     }
     if (rot_color_desc_is_sdr(color)) {
-        if (rot_shm_format_is_16bit(wl_format)) {
-            convert_row_sdr_16(src, count, wl_format, dst);
+        if (wl_format == WL_SHM_FORMAT_XBGR16161616 || wl_format == WL_SHM_FORMAT_ABGR16161616) {
+            convert_row_unorm16(src, count, dst);
+        } else if (rot_shm_format_is_16bit(wl_format)) {
+            convert_row_fp16(src, count, dst);
         } else {
             convert_row_sdr_8_10(src, count, wl_format, dst);
         }
         return;
     }
+    pthread_once(&tone_once, build_tone_tables);
     uint32_t bpp = rot_shm_format_bpp(wl_format);
-    float rgb[HDR_CHUNK_PIXELS][3];
+    const size_t chunk_bytes = (size_t)HDR_CHUNK_PIXELS * bpp;
+    hdr_chunk px;
     for (uint32_t off = 0; off < count; off += (uint32_t)HDR_CHUNK_PIXELS) {
-        uint32_t n = count - off;
-        if (n > (uint32_t)HDR_CHUNK_PIXELS) {
-            n = (uint32_t)HDR_CHUNK_PIXELS;
+        uint32_t n = count - off < (uint32_t)HDR_CHUNK_PIXELS ? count - off : (uint32_t)HDR_CHUNK_PIXELS;
+        const uint8_t *from = src + (size_t)off * bpp;
+        uint8_t *to = dst + (size_t)off * 4U;
+        if (off > 0U && memcmp(from, from - chunk_bytes, (size_t)n * bpp) == 0) {
+            memcpy(to, to - (size_t)HDR_CHUNK_PIXELS * 4U, (size_t)n * 4U);
+            continue;
         }
-        unpack_chunk_float(src + (size_t)off * bpp, n, wl_format, rgb);
-        for (uint32_t i = 0; i < n; ++i) {
-            rot_hdr_rgb_to_srgb8(rgb[i][0], rgb[i][1], rgb[i][2], color, dst + (size_t)(off + i) * 4U);
-        }
+        unpack_linear(from, n, wl_format, color.tf, &px);
+        tone_map_chunk(&px, n, color, to);
     }
 }
 
-void rot_shm_convert_pixel(const uint8_t *src, uint32_t wl_format, rot_color_desc color, uint8_t dst[4]) {
-    rot_shm_convert_row(src, 1U, wl_format, color, dst);
+void rot_shm_convert_line(const uint8_t *src, ptrdiff_t step, uint32_t count, uint32_t wl_format, rot_color_desc color,
+                          uint8_t *dst) {
+    const uint32_t bpp = rot_shm_format_bpp(wl_format);
+    if (step == (ptrdiff_t)bpp) {
+        rot_shm_convert_row(src, count, wl_format, color, dst);
+        return;
+    }
+    uint8_t line[HDR_CHUNK_PIXELS * 8];
+    for (uint32_t off = 0; off < count; off += (uint32_t)HDR_CHUNK_PIXELS) {
+        uint32_t n = count - off < (uint32_t)HDR_CHUNK_PIXELS ? count - off : (uint32_t)HDR_CHUNK_PIXELS;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint8_t *from = src + (ptrdiff_t)(off + i) * step;
+            if (bpp == 4U) {
+                memcpy(line + (size_t)i * 4U, from, 4U);
+            } else {
+                memcpy(line + (size_t)i * bpp, from, bpp);
+            }
+        }
+        rot_shm_convert_row(line, n, wl_format, color, dst + (size_t)off * 4U);
+    }
 }
 
 bool rot_transform_swaps_axes(int32_t transform) {
