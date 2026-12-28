@@ -14,7 +14,7 @@ enum {
     STEP = 48,
     FRAMES = 12,
     HEADER_ROWS = 56,
-    PAGE_HEIGHT = VIEW_HEIGHT + STEP * FRAMES,
+    PAGE_HEIGHT = VIEW_HEIGHT + STEP * FRAMES + 1,
 };
 
 static uint32_t mix(uint32_t v) {
@@ -37,8 +37,14 @@ static uint32_t *draw_page(void) {
     return page;
 }
 
+typedef enum view_kind {
+    VIEW_PLAIN = 0,
+    VIEW_HEADER, /* the first rows stay in place */
+    VIEW_BETWEEN, /* every other frame lies between two rows of pixels */
+} view_kind;
+
 /* The mean instructions for one pixel of one frame after the first few. */
-static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step, bool header) {
+static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step, view_kind kind) {
     const rot_page_config cfg = {0};
     rot_page *page = NULL;
     uint32_t *view = malloc((size_t)VIEW_WIDTH * VIEW_HEIGHT * sizeof *view);
@@ -47,8 +53,13 @@ static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step
     enum { WARM = 4 };
     for (uint32_t i = 0; i < FRAMES; ++i) {
         memcpy(view, page_pixels + (size_t)i * step * VIEW_WIDTH, (size_t)VIEW_WIDTH * VIEW_HEIGHT * sizeof *view);
-        if (header) {
+        if (kind == VIEW_HEADER) {
             memcpy(view, page_pixels, (size_t)VIEW_WIDTH * HEADER_ROWS * sizeof *view);
+        }
+        for (size_t k = 0; kind == VIEW_BETWEEN && i % 2U == 1U && k < (size_t)VIEW_WIDTH * VIEW_HEIGHT; ++k) {
+            const uint32_t *from = page_pixels + (size_t)i * step * VIEW_WIDTH + k;
+            uint32_t below = from[VIEW_WIDTH];
+            view[k] = ((from[0] >> 1U) & 0x7F7F7F7FU) + ((below >> 1U) & 0x7F7F7F7FU);
         }
         rot_frame frame = {
             .width = VIEW_WIDTH,
@@ -61,7 +72,8 @@ static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step
         work_start(counter);
         rot_status st = rot_page_add(page, &frame, &got);
         double count = work_stop(counter);
-        assert(st == ROT_OK && got.y == (int32_t)(i * step));
+        assert(st == ROT_OK && got.event != ROT_PAGE_LOST && got.y >= (int32_t)(i * step));
+        assert(got.y <= (int32_t)(i * step) + (kind == VIEW_BETWEEN ? 1 : 0));
         work += i >= WARM ? count : 0.0;
     }
     rot_page_close(page);
@@ -95,17 +107,19 @@ static double png_work(int counter, uint32_t *page_pixels) {
 int main(void) {
     int counter = work_counter_open();
     uint32_t *page = draw_page();
-    double still = frame_work(counter, page, 0U, false);
-    double moving = frame_work(counter, page, STEP, false);
-    double header = frame_work(counter, page, STEP, true);
+    double still = frame_work(counter, page, 0U, VIEW_PLAIN);
+    double moving = frame_work(counter, page, STEP, VIEW_PLAIN);
+    double header = frame_work(counter, page, STEP, VIEW_HEADER);
+    double between = frame_work(counter, page, STEP, VIEW_BETWEEN);
     double png = png_work(counter, page);
-    printf("instructions a pixel: still %.2f, moving %.2f, with a header %.2f, PNG %.2f%s\n", still, moving, header,
-           png, counter < 0 ? " (not counted here)" : "");
+    printf("instructions a pixel: still %.2f, moving %.2f, with a header %.2f, between rows %.2f, PNG %.2f%s\n", still,
+           moving, header, between, png, counter < 0 ? " (not counted here)" : "");
     fflush(stdout);
-    /* Each limit is about half as much again as it takes. */
+    /* Each limit is a fifth to a half above what it takes. */
     assert(still <= 5.5);
     assert(moving <= 50.0);
     assert(header <= 170.0);
+    assert(between <= 230.0);
     assert(png <= 40.0);
     free(page);
     if (counter >= 0) {
