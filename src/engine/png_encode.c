@@ -464,8 +464,8 @@ static void run_workers(png_shared *s, uint8_t *memory, size_t worker_bytes, uin
 rot_status rot_png_encode(FILE *fp, const rot_png_job *job) {
     uint32_t channels = (job->source->has_unseen && !job->composite_white) ? 4U : 3U;
     size_t row_bytes = (size_t)job->source->width * channels;
-    if (job->source->width > MAX_WIDTH) {
-        return ROT_ERR_IO;
+    if (job->source->width > MAX_WIDTH || job->height > INT32_MAX) {
+        return ROT_ERR_OVERFLOW;
     }
     size_t piece_rows = PIECE_BYTES / (row_bytes + 1U);
     piece_rows = (piece_rows == 0U) ? 1U : (piece_rows > job->height) ? job->height : piece_rows;

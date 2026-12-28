@@ -21,8 +21,7 @@ enum {
     PICTURE_IO_CHUNK_BYTES = 64 * 1024,
     PICTURE_IO_MAX_BYTES = 4 * 1024 * 1024,
     PICTURE_BAND_TARGET_BYTES = 2 * 1024 * 1024,
-    PICTURE_MAX_WIDTH = 65536,
-    PICTURE_MAX_HEIGHT = 4000000,
+    PICTURE_MAX_SIDE = 4000000,
 };
 
 static const uint64_t picture_max_spill_bytes = UINT64_C(4) * 1024U * 1024U * 1024U;
@@ -192,7 +191,7 @@ static rot_status picture_alloc_storage(rot_picture *pic, uint32_t width, uint32
     if (width == 0U || height == 0U) {
         return ROT_ERR_IO;
     }
-    if (width > PICTURE_MAX_WIDTH || height > PICTURE_MAX_HEIGHT) {
+    if (width > PICTURE_MAX_SIDE || height > PICTURE_MAX_SIDE) {
         return ROT_ERR_OVERFLOW;
     }
     size_t row_stride = (size_t)width * 4U;
@@ -296,7 +295,7 @@ static rot_status decode_png_body(png_structp png, png_infop info, FILE *fp, png
     }
 
     png_init_io(png, fp);
-    png_set_user_limits(png, PICTURE_MAX_WIDTH, PICTURE_MAX_HEIGHT);
+    png_set_user_limits(png, PICTURE_MAX_SIDE, PICTURE_MAX_SIDE);
     png_read_info(png, info);
 
     uint32_t w = png_get_image_width(png, info);

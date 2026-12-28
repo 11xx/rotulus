@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <jxl/decode.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -284,6 +285,37 @@ static void test_wide_page(const char *path) {
     (void)check_picture(path, PATTERN_ICONS, 0U, WIDE, 257U, true);
 }
 
+static rot_status read_blank(void *context, uint32_t y, uint32_t rows, uint8_t *rgba, size_t stride) {
+    (void)context;
+    (void)y;
+    memset(rgba, 255, rows * stride);
+    return ROT_OK;
+}
+
+/* Low groups would be so many here that libjxl refused the file. */
+static void test_many_groups(const char *path) {
+#if !SANITIZED
+    rot_row_source source = {.width = 20481U, .height = 51201U, .read = read_blank};
+    assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
+    struct stat st = {0};
+    assert(stat(path, &st) == 0);
+    uint8_t *file = malloc((size_t)st.st_size);
+    FILE *fp = fopen(path, "rb");
+    assert(file != NULL && fp != NULL && fread(file, 1U, (size_t)st.st_size, fp) == (size_t)st.st_size);
+    fclose(fp);
+    JxlDecoder *dec = JxlDecoderCreate(NULL);
+    assert(dec != NULL && JxlDecoderSubscribeEvents(dec, JXL_DEC_FRAME) == JXL_DEC_SUCCESS);
+    assert(JxlDecoderSetInput(dec, file, (size_t)st.st_size) == JXL_DEC_SUCCESS);
+    assert(JxlDecoderProcessInput(dec) == JXL_DEC_FRAME);
+    JxlDecoderDestroy(dec);
+    free(file);
+    unlink(path);
+#endif
+    rot_row_source too_large = {.width = 65536U, .height = UINT32_MAX, .read = read_blank};
+    assert(rot_picture_write(path, ROT_FMT_JXL, &too_large) == ROT_ERR_OVERFLOW);
+    assert(rot_picture_write(path, ROT_FMT_PNG, &too_large) == ROT_ERR_OVERFLOW);
+}
+
 typedef enum failure {
     FAIL_READ = 0,
     FAIL_CANCEL,
@@ -405,6 +437,7 @@ int main(void) {
     test_level(path);
     test_large_file(path);
     test_wide_page(path);
+    test_many_groups(path);
     test_failures(dir, path);
     assert(rmdir(dir) == 0);
     return 0;

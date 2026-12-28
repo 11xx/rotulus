@@ -27,6 +27,8 @@ enum {
     HEADER_BYTES = 128,
     LEVEL5_MAX_DIM = 262144,
     LEVEL5_MAX_PIXELS = 268435456,
+    MAX_DIM = 1 << 30,
+    MAX_SECTIONS = 65536, /* libjxl opens no file with more */
     SHARED_BYTES = 3,
     EMPTY_SECTION_FILL = 8,
 };
@@ -74,6 +76,19 @@ static const rot_jxl_u32 section_field = {.offset = {0U, 1024U, 17408U, 4211712U
 
 static uint32_t divide_up(uint32_t v, uint32_t by) {
     return v / by + ((v % by != 0U) ? 1U : 0U);
+}
+
+static uint64_t group_count(uint32_t width, uint32_t height, uint32_t dim) {
+    return (uint64_t)divide_up(width, dim) * divide_up(height, dim);
+}
+
+/* True if the groups and what comes before them make a table that readers accept. */
+static bool table_fits(uint32_t width, uint32_t height, uint32_t dim) {
+    return group_count(width, height, dim) + group_count(width, height, dim * 8U) + 2U <= MAX_SECTIONS;
+}
+
+bool rot_jxl_fits(uint32_t width, uint32_t height) {
+    return width <= MAX_DIM && height <= MAX_DIM && table_fits(width, height, MAX_GROUP_DIM);
 }
 
 static bool is_single(const jxl_shared *s) {
@@ -373,7 +388,7 @@ static void *run_worker(void *arg) {
     rot_jxl_coder *coder = rot_jxl_coder_open();
     rot_jxl_bits code = {0};
     uint32_t at = 0;
-    uint8_t *own = (s->spill_fd < 0) ? NULL : malloc(SPILLED_GROUP_DIM * SPILLED_GROUP_DIM * 4U);
+    uint8_t *own = (s->spill_fd < 0) ? NULL : malloc((size_t)s->group_dim * s->group_dim * 4U);
     bool ok = coder != NULL && (s->spill_fd < 0 || own != NULL);
     if (!ok) {
         fail(s, ROT_ERR_NO_MEMORY);
@@ -436,8 +451,12 @@ static rot_status alloc_shared(jxl_shared *s) {
     while (s->group_dim > MIN_GROUP_DIM && (uint64_t)rows_in(s, 0U) * s->width * 4U > BAND_BUDGET) {
         s->group_dim /= 2U;
     }
-    const bool spilled = (uint64_t)rows_in(s, 0U) * s->width * 4U > BAND_BUDGET;
+    const bool spilled =
+        (uint64_t)rows_in(s, 0U) * s->width * 4U > BAND_BUDGET || !table_fits(s->width, s->height, s->group_dim);
     s->group_dim = spilled ? SPILLED_GROUP_DIM : s->group_dim;
+    while (!table_fits(s->width, s->height, s->group_dim)) {
+        s->group_dim *= 2U;
+    }
     s->columns = divide_up(s->width, s->group_dim);
     s->rows = divide_up(s->height, s->group_dim);
     s->dc_groups = divide_up(s->columns, 8U) * divide_up(s->rows, 8U);
@@ -462,6 +481,9 @@ static rot_status alloc_shared(jxl_shared *s) {
 }
 
 rot_status rot_jxl_encode(FILE *fp, const rot_jxl_job *job) {
+    if (!rot_jxl_fits(job->source->width, job->source->height)) {
+        return ROT_ERR_OVERFLOW;
+    }
     jxl_shared s = {
         .job = job,
         .fp = fp,

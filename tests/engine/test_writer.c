@@ -232,12 +232,12 @@ static void test_format_selection(const char *dir) {
     assert(rot_picture_format("page.png", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
     assert(rot_picture_format("-", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
 
-    rot_row_source widest_jxl = {.width = 65536U, .height = 100U};
-    rot_row_source wider = {.width = 65537U, .height = 100U};
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &widest_jxl) == ROT_FMT_JXL);
-    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wider) == ROT_FMT_PNG);
+    rot_row_source wide = {.width = 4000000U, .height = 100U};
+    rot_row_source too_large = {.width = 65536U, .height = 4000000U};
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &too_large) == ROT_FMT_PNG);
 
-    /* Extensionless ROT_FMT_AUTO actually writes JXL, and PNG where a page is too wide. */
+    /* Extensionless ROT_FMT_AUTO actually writes JXL, which opens again at any width. */
     gen_source gs_jxl = {.width = 200U, .height = 200U, .has_unseen = false};
     rot_row_source rs_jxl = {.width = 200U, .height = 200U, .has_unseen = false, .context = &gs_jxl, .read = gen_read};
     char path[2048];
@@ -250,11 +250,18 @@ static void test_format_selection(const char *dir) {
     fclose(fp);
     assert(png_sig_cmp(sig, 0U, 8U) != 0);
 
-    gen_source gs_png = {.width = 65537U, .height = 3U, .has_unseen = true};
-    rot_row_source rs_png = {.width = 65537U, .height = 3U, .has_unseen = true, .context = &gs_png, .read = gen_read};
-    assert(snprintf(path, sizeof path, "%s/auto_png", dir) < (int)sizeof path);
-    assert(rot_picture_write(path, ROT_FMT_AUTO, &rs_png) == ROT_OK);
-    assert(inspect_png_color_type(path) == PNG_COLOR_TYPE_RGBA);
+    static const uint32_t widths[] = {65537U, 300000U, 1000000U};
+    static const rot_image_format formats[] = {ROT_FMT_AUTO, ROT_FMT_PNG};
+    for (size_t i = 0; i < 6U; ++i) {
+        const uint32_t w = widths[i / 2U];
+        uint8_t *px = make_pattern(w, 3U, true);
+        mem_source ms = {.width = w, .height = 3U, .rgba = px};
+        rot_row_source rs = {.width = w, .height = 3U, .has_unseen = true, .context = &ms, .read = mem_read};
+        assert(snprintf(path, sizeof path, "%s/wide", dir) < (int)sizeof path);
+        assert(rot_picture_write(path, formats[i % 2U], &rs) == ROT_OK);
+        assert_picture_matches(path, w, 3U, px, true);
+        free(px);
+    }
 }
 
 static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h) {
@@ -945,8 +952,8 @@ static void test_jxl_large_box_and_limits(const char *dir) {
     (void)unlink(box_path);
     free(px);
 
-    /* Huge JXL header (>65536 width) must be rejected cleanly with ROT_ERR_OVERFLOW. */
-    uint32_t huge_w = 70000U;
+    /* Huge JXL header (>4000000 width) must be rejected cleanly with ROT_ERR_OVERFLOW. */
+    uint32_t huge_w = 4000001U;
     char huge_jxl[2048];
     assert(snprintf(huge_jxl, sizeof huge_jxl, "%s/huge_hdr.jxl", dir) < (int)sizeof huge_jxl);
     JxlEncoder *enc = JxlEncoderCreate(NULL);

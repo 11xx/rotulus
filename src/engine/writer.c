@@ -20,7 +20,6 @@
 enum {
     JXL_MM_MMAP_THRESHOLD = 256 * 1024,
     JXL_MM_HDR_BYTES = 64,
-    AUTO_JXL_MAX_WIDTH = 65536, /* what rot_picture_open reads */
 };
 
 typedef struct jxl_alloc_hdr {
@@ -89,7 +88,7 @@ rot_image_format rot_picture_format(const char *path, rot_image_format format, c
     if (source == NULL || source->width == 0U || source->height == 0U) {
         return ROT_FMT_PNG;
     }
-    return (source->width <= AUTO_JXL_MAX_WIDTH) ? ROT_FMT_JXL : ROT_FMT_PNG;
+    return rot_jxl_fits(source->width, source->height) ? ROT_FMT_JXL : ROT_FMT_PNG;
 }
 
 static rot_status resolve_format(const char *path, rot_image_format requested, const rot_row_source *source,
