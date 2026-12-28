@@ -1172,6 +1172,42 @@ static void test_named_pipes_never_block(void) {
     rmdir(tmp_dir);
 }
 
+/* Runs a shell command with $R as the program and private folders below dir. */
+static int run_shell(const char *dir, const char *command) {
+    char line[2048];
+    int n = snprintf(line, sizeof line,
+                     "unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE ROTULUS_CONFIG; R=$(realpath '%s'); cd '%s' && "
+                     "export XDG_RUNTIME_DIR=$PWD XDG_CACHE_HOME=$PWD XDG_CONFIG_HOME=$PWD; %s",
+                     rotulus_bin_path(), dir, command);
+    assert(n > 0 && (size_t)n < sizeof line);
+    int status = system(line);
+    assert(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void test_failed_standard_output(void) {
+    char tmp_dir[] = "/tmp/rotulus-full-XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+    char rot_dir[512];
+    snprintf(rot_dir, sizeof rot_dir, "%s/rotulus", tmp_dir);
+    fake_session_child child = spawn_fake_session_child(rot_dir, true, "capturing", NULL);
+    const char *printing[] = {"status", "--version", "--help", "doctor", "config get capture.fps"};
+    for (size_t i = 0U; i < sizeof printing / sizeof *printing; ++i) {
+        char command[256], err[512], err_path[512];
+        snprintf(command, sizeof command, "\"$R\" %s >/dev/full 2>err", printing[i]);
+        assert(run_shell(tmp_dir, command) == 2);
+        snprintf(err_path, sizeof err_path, "%s/err", tmp_dir);
+        read_text_file(err_path, err, sizeof err);
+        assert(strcmp(err, "rotulus: failed writing standard output\n") == 0);
+    }
+    /* A command with nothing to print does not need its output. */
+    assert(run_shell(tmp_dir, "\"$R\" finish >&-") == 0);
+    assert(reap_fake_session_child(&child) == SIGUSR1);
+    assert(run_shell(tmp_dir, "\"$R\" finish >/dev/full 2>err; test $? = 2 && rm err") == 0);
+    cleanup_session_dir(rot_dir);
+    assert(rmdir(tmp_dir) == 0);
+}
+
 static void test_session_cli_commands(void) {
     assert(access(rotulus_bin_path(), X_OK) == 0);
 
@@ -1278,6 +1314,7 @@ int main(void) {
     test_session_esrch_cleanup();
     test_session_pid_needs_its_record();
     test_named_pipes_never_block();
+    test_failed_standard_output();
     test_session_cli_commands();
     puts("test_rotulus: OK");
     return 0;

@@ -73,7 +73,7 @@ static int run(rot_cli_opts *opts, const rot_config *cfg) {
     return 2;
 }
 
-int main(int argc, char **argv) {
+static int run_command(int argc, char **argv) {
     rot_cli_opts opts = {0};
     int parse_rc = rot_cli_parse_args(argc, argv, &opts);
     if (opts.version) {
@@ -134,5 +134,14 @@ int main(int argc, char **argv) {
     int rc = run(&opts, &cfg);
     fflush(stdout);
     rot_store_sweep(&cfg);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    int rc = run_command(argc, argv);
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "rotulus: failed writing standard output\n");
+        return 2;
+    }
     return rc;
 }

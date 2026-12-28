@@ -507,8 +507,7 @@ int rot_cli_commit_capture(const rot_cli_opts *opts, const rot_config *cfg, cons
     bool stdout_ok = emit_commit_stdout(opts, res, out_path);
     rot_strips_free(strips);
     if (!stdout_ok) {
-        fprintf(stderr, "rotulus: failed writing standard output\n");
-        return 2;
+        return 2; /* main says why */
     }
     return (res->error_status != ROT_OK) ? 4 : 0;
 }

@@ -121,7 +121,7 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
     } else {
         return false;
     }
-    return fflush(stdout) == 0 && !ferror(stdout);
+    return true;
 }
 
 static void emit_value(FILE *fp, const setting *field, const char *value) {
