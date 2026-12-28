@@ -41,7 +41,7 @@ def sample(lang, mono, dark, size, tall):
 
 def reference(variant):
     def model(prefix):
-        path, = ROOT.glob(prefix + "*")
+        path, = (path for path in ROOT.glob(prefix + "*") if not path.suffix)
         return str(path)
     return RapidOCR(params={
         "Global.use_cls": False, "Global.log_level": "error",

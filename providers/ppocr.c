@@ -5,9 +5,11 @@
 #include "wire.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <png.h>
 
@@ -20,11 +22,33 @@ typedef struct line {
     double score;
 } line;
 
+typedef struct job {
+    struct job *next;
+    pp_pixels pixels;
+    ocr_box box;
+    int offset;
+    char *text;
+    double score;
+} job;
+
+enum { READERS = 8, WAITING = 256 };
+
+/* Lines are read by several threads while the page is still being searched, and collected in page order. */
 typedef struct page {
     line *lines;
     int count;
     size_t length;
     bool vertical, uncertain;
+
+    job *first, **end;
+    pthread_t threads[READERS];
+    int started, readers;
+
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    job *unread;
+    int waiting;
+    bool closed, failed;
 } page;
 
 void ocr_close(void) {
@@ -50,30 +74,107 @@ static bool load(json_t *offer) {
     return engine != NULL;
 }
 
+/* Call with the lock held and a line waiting. */
+static void read_line(page *p) {
+    job *j = p->unread;
+    p->unread = j->next;
+    p->waiting--;
+    pthread_mutex_unlock(&p->lock);
+    j->text = pp_recognize(engine, j->pixels, j->box, &j->score);
+    free(j->pixels.data);
+    j->pixels.data = NULL;
+    pthread_mutex_lock(&p->lock);
+    if (!j->text) {
+        p->failed = true;
+    }
+}
+
+static void *reader(void *arg) {
+    page *p = arg;
+    pthread_mutex_lock(&p->lock);
+    while (p->unread || !p->closed) {
+        if (p->unread) {
+            read_line(p);
+        } else {
+            pthread_cond_wait(&p->wake, &p->lock);
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    return NULL;
+}
+
 static bool append(page *p, pp_pixels img, ocr_box b, int offset) {
     if ((b.bottom - b.top) * 2 >= (b.right - b.left) * 3) {
         p->vertical = true;
         return true;
     }
-    double confidence = 0;
-    char *text = pp_recognize(engine, img, b, &confidence);
-    if (!text) {
+    size_t pitch = (size_t)(b.right - b.left) * 3, rows = (size_t)(b.bottom - b.top);
+    job *j = calloc(1, sizeof *j);
+    unsigned char *pixels = malloc(pitch * rows);
+    if (!j || !pixels) {
+        free(j);
+        free(pixels);
         return false;
     }
-    if (!*text || confidence < 0.5) {
-        free(text);
-        p->uncertain = true;
-        return true;
+    for (size_t y = 0; y < rows; y++) {
+        size_t from = ((size_t)b.top + y) * (size_t)img.width + (size_t)b.left;
+        memcpy(pixels + y * pitch, img.data + from * 3, pitch);
     }
-    p->length += strlen(text) + 1;
-    if (p->count >= MAX_LINES || p->length > WIRE_REPLY / 2) {
-        free(text);
-        return false;
+    *j =
+        (job){.box = b,
+              .offset = offset,
+              .pixels = {
+                  .data = pixels, .width = b.right - b.left, .height = b.bottom - b.top, .left = b.left, .top = b.top}};
+    pthread_mutex_lock(&p->lock);
+    *p->end = j;
+    p->end = &j->next;
+    if (!p->unread) {
+        p->unread = j;
     }
-    b.top += offset;
-    b.bottom += offset;
-    p->lines[p->count++] = (line){.box = b, .text = text, .score = confidence};
-    return true;
+    p->waiting++;
+    if (p->started < p->readers && !pthread_create(&p->threads[p->started], NULL, reader, p)) {
+        p->started++;
+    }
+    pthread_cond_signal(&p->wake);
+    while (p->waiting > WAITING) {
+        read_line(p);
+    }
+    bool ok = !p->failed;
+    pthread_mutex_unlock(&p->lock);
+    return ok;
+}
+
+static bool collect(page *p, bool ok) {
+    pthread_mutex_lock(&p->lock);
+    p->closed = true;
+    pthread_cond_broadcast(&p->wake);
+    while (p->unread) {
+        read_line(p);
+    }
+    pthread_mutex_unlock(&p->lock);
+    for (int i = 0; i < p->started; i++) {
+        pthread_join(p->threads[i], NULL);
+    }
+    ok = ok && !p->failed;
+    for (job *j = p->first, *next; j; j = next) {
+        next = j->next;
+        bool unsure = ok && (!*j->text || j->score < 0.5);
+        p->uncertain |= unsure;
+        if (ok && !unsure) {
+            p->length += strlen(j->text) + 1;
+            ok = p->count < MAX_LINES && p->length <= WIRE_REPLY / 2;
+        }
+        if (ok && !unsure) {
+            ocr_box b = j->box;
+            b.top += j->offset;
+            b.bottom += j->offset;
+            p->lines[p->count++] = (line){.box = b, .text = j->text, .score = j->score};
+        } else {
+            free(j->text);
+        }
+        free(j);
+    }
+    return ok;
 }
 
 typedef struct bitmap {
@@ -340,8 +441,13 @@ const char *ocr_read(ocr_input in, json_t *result) {
         return "not-enabled";
     }
     ocr_progress(in, "recognizing");
-    page p = {.lines = calloc(MAX_LINES, sizeof(line))};
-    bool ok = p.lines && read_png(in, &p) && publish(&p, result);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    page p = {.lines = calloc(MAX_LINES, sizeof(line)),
+              .readers = cpus >= 2 * READERS ? READERS : (int)(cpus / 2),
+              .lock = PTHREAD_MUTEX_INITIALIZER,
+              .wake = PTHREAD_COND_INITIALIZER};
+    p.end = &p.first;
+    bool ok = collect(&p, p.lines && read_png(in, &p)) && publish(&p, result);
     for (int i = 0; i < p.count; i++) {
         free(p.lines[i].text);
     }

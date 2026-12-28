@@ -2,7 +2,10 @@
 #include "inference.h"
 
 #include <dlfcn.h>
+#include <malloc.h>
 #include <math.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,11 +95,42 @@ void pp_close(pp_engine *e) {
     free(e);
 }
 
+typedef struct loading {
+    pp_engine *engine;
+    const char *model;
+    int threads;
+    OrtSession *made;
+} loading;
+
+static void *create(void *arg) {
+    loading *s = arg;
+    pp_engine *e = s->engine;
+    const OrtApi *a = e->api;
+    OrtSessionOptions *options = NULL;
+    bool ok = success(e, a->CreateSessionOptions(&options)) &&
+              success(e, a->SetIntraOpNumThreads(options, s->threads)) &&
+              success(e, a->SetInterOpNumThreads(options, 1)) && success(e, a->DisableCpuMemArena(options)) &&
+              /* Idle threads sleep, because waiting in a loop takes the cores that lines are read on. */
+              success(e, a->AddSessionConfigEntry(options, "session.intra_op.allow_spinning", "0")) &&
+              success(e, a->CreateSession(e->env, s->model, options, &s->made));
+    if (options) {
+        a->ReleaseSessionOptions(options);
+    }
+    if (!ok) {
+        s->made = NULL;
+    }
+    return NULL;
+}
+
 pp_engine *pp_open(const pp_files *files) {
     pp_engine *e = calloc(1, sizeof *e);
     if (!e) {
         return NULL;
     }
+    /* Each run frees and asks for the same large buffers, and fresh pages would have to be cleared again. */
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 256 << 20);
+    mallopt(M_TOP_PAD, 16 << 20);
     e->lib = dlopen(files->runtime, RTLD_LOCAL | RTLD_NOW);
     void *sym = e->lib ? dlsym(e->lib, "OrtGetApiBase") : NULL;
     const OrtApiBase *(*base)(void) = NULL;
@@ -104,16 +138,23 @@ pp_engine *pp_open(const pp_files *files) {
     const OrtApi *a = base ? base()->GetApi(ORT_API_VERSION) : NULL;
     e->api = a;
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    int threads = cpus >= 16 ? 4 : cpus >= 8 ? 2 : 1;
-    OrtSessionOptions *options = NULL;
     bool ok = a && success(e, a->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ppocr", &e->env)) &&
-              success(e, a->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &e->memory)) &&
-              success(e, a->CreateSessionOptions(&options)) && success(e, a->SetIntraOpNumThreads(options, threads)) &&
-              success(e, a->SetInterOpNumThreads(options, 1)) && success(e, a->DisableCpuMemArena(options)) &&
-              success(e, a->CreateSession(e->env, files->detection, options, &e->det)) &&
-              success(e, a->CreateSession(e->env, files->recognition, options, &e->rec)) && dictionary(e);
-    if (options) {
-        a->ReleaseSessionOptions(options);
+              success(e, a->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &e->memory));
+    if (ok) {
+        loading det = {.engine = e, .model = files->detection, .threads = cpus >= 16 ? 4 : cpus >= 8 ? 2 : 1};
+        /* A line of text is too little work to divide, so lines run beside each other instead. */
+        loading rec = {.engine = e, .model = files->recognition, .threads = 1};
+        pthread_t thread;
+        bool beside = !pthread_create(&thread, NULL, create, &det);
+        create(&rec);
+        if (beside) {
+            pthread_join(thread, NULL);
+        } else {
+            create(&det);
+        }
+        e->det = det.made;
+        e->rec = rec.made;
+        ok = e->det && e->rec && dictionary(e);
     }
     if (!ok) {
         pp_close(e);
@@ -158,31 +199,66 @@ static double coord(int pos, int src, int dst) {
     return v < 0 ? 0 : v > src - 1 ? src - 1 : v;
 }
 
+typedef struct sampler {
+    int *left;
+    double *frac;
+    double *rows[2];
+    int held[2];
+} sampler;
+
+/* One source row at the output width, planar, kept because neighboring output rows share it. */
+static const double *sample(sampler *s, pp_pixels pixels, ocr_box b, int w, int y) {
+    int slot = y & 1;
+    double *out = s->rows[slot];
+    if (s->held[slot] == y) {
+        return out;
+    }
+    s->held[slot] = y;
+    const unsigned char *row = pixels.data + ((ptrdiff_t)(y - pixels.top) * pixels.width + (b.left - pixels.left)) * 3;
+    for (int x = 0; x < w; x++) {
+        const unsigned char *p = row + s->left[x] * 3;
+        int step = s->left[x] + 1 < b.right - b.left ? 3 : 0;
+        double f = s->frac[x];
+        for (int k = 0; k < 3; k++) {
+            out[k * w + x] = p[k] * (1 - f) + p[k + step] * f;
+        }
+    }
+    return out;
+}
+
 static float *resize(pp_pixels pixels, ocr_box b, int w, int h, int stride) {
-    size_t plane = (size_t)stride * (size_t)h;
+    size_t plane = (size_t)stride * (size_t)h, columns = (size_t)w;
     float *input = calloc(plane * 3, sizeof *input);
-    if (!input) {
+    double *work = malloc(columns * 7 * sizeof *work);
+    int *left = malloc(columns * sizeof *left);
+    if (!input || !work || !left) {
+        free(input);
+        free(work);
+        free(left);
         return NULL;
     }
-    int pitch = pixels.width * 3;
+    sampler s = {.left = left, .frac = work, .rows = {work + columns, work + columns * 4}, .held = {-1, -1}};
+    for (int x = 0; x < w; x++) {
+        double sx = coord(x, b.right - b.left, w) + b.left;
+        left[x] = (int)sx - b.left;
+        s.frac[x] = sx - (int)sx;
+    }
     for (int y = 0; y < h; y++) {
         double sy = coord(y, b.bottom - b.top, h) + b.top;
         int top = (int)sy;
-        double fy = sy - top;
-        for (int x = 0; x < w; x++) {
-            double sx = coord(x, b.right - b.left, w) + b.left;
-            int left = (int)sx;
-            double fx = sx - left;
-            const unsigned char *row = pixels.data + top * pitch + left * 3;
-            const unsigned char *lower = top + 1 < b.bottom ? row + pitch : row;
-            int step = left + 1 < b.right ? 3 : 0;
-            for (int k = 0; k < 3; k++) {
-                double v = (row[k] * (1 - fx) + row[k + step] * fx) * (1 - fy) +
-                           (lower[k] * (1 - fx) + lower[k + step] * fx) * fy;
-                input[(size_t)k * plane + (size_t)(y * stride + x)] = (float)round(v) / 127.5f - 1.0f;
+        double f = sy - top;
+        const double *upper = sample(&s, pixels, b, w, top);
+        const double *lower = top + 1 < b.bottom ? sample(&s, pixels, b, w, top + 1) : upper;
+        for (size_t k = 0; k < 3; k++) {
+            float *out = input + k * plane + (size_t)y * (size_t)stride;
+            for (size_t x = 0; x < columns; x++) {
+                double v = upper[k * columns + x] * (1 - f) + lower[k * columns + x] * f;
+                out[x] = (float)(int)(v + 0.5) / 127.5f - 1.0f;
             }
         }
     }
+    free(work);
+    free(left);
     return input;
 }
 
@@ -238,6 +314,38 @@ float *pp_detect(pp_engine *e, pp_pixels pixels, int w, int h) {
     return map;
 }
 
+/* The first of the largest values. Fixed lanes let the compiler use vector registers. */
+static size_t largest(const float *v, size_t n) {
+    enum { LANES = 16, BLOCK = 256 };
+    size_t best = 0, at = 0;
+    for (; at + BLOCK <= n; at += BLOCK) {
+        float lane[LANES];
+        memcpy(lane, v + at, sizeof lane);
+        for (size_t i = LANES; i < BLOCK; i += LANES) {
+            for (size_t j = 0; j < LANES; j++) {
+                float x = v[at + i + j];
+                lane[j] = x > lane[j] ? x : lane[j];
+            }
+        }
+        float top = lane[0];
+        for (size_t j = 1; j < LANES; j++) {
+            top = lane[j] > top ? lane[j] : top;
+        }
+        if (top > v[best]) {
+            best = at;
+            while (v[best] != top) {
+                best++;
+            }
+        }
+    }
+    for (; at < n; at++) {
+        if (v[at] > v[best]) {
+            best = at;
+        }
+    }
+    return best;
+}
+
 static bool decode(pp_engine *e, tensor out, char **text, size_t *len, double *sum, int *count) {
     if (out.shape[2] != (int64_t)e->count) {
         return false;
@@ -245,12 +353,7 @@ static bool decode(pp_engine *e, tensor out, char **text, size_t *len, double *s
     size_t previous = 0;
     for (int64_t t = 0; t < out.shape[1]; t++) {
         const float *prob = out.data + t * out.shape[2];
-        size_t best = 0;
-        for (size_t i = 1; i < e->count; i++) {
-            if (prob[i] > prob[best]) {
-                best = i;
-            }
-        }
+        size_t best = largest(prob, e->count);
         if (best && best != previous) {
             const char *glyph = e->glyphs[best];
             size_t n = strlen(glyph);
@@ -276,7 +379,7 @@ static int cut(pp_pixels img, ocr_box b, int limit) {
     for (int x = limit; x > limit - (limit - b.left) / 4; x--) {
         double energy = 0;
         for (int y = b.top + 1; y < b.bottom; y++) {
-            const unsigned char *p = img.data + (y * img.width + x) * 3;
+            const unsigned char *p = img.data + ((y - img.top) * img.width + x - img.left) * 3;
             energy += abs(p[1] - p[1 - img.width * 3]);
         }
         if (energy == 0) {
