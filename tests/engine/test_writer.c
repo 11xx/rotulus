@@ -1158,6 +1158,16 @@ static void test_permissions_and_enospc(const char *dir) {
         assert(stat(p_jxl, &sb_jxl) == 0 && (sb_jxl.st_mode & 0777) == 0644);
         (void)unlink(p_png);
         (void)unlink(p_jxl);
+
+        /* A private mask holds with a single descriptor left, too. */
+        umask(0077);
+        int next = dup(STDERR_FILENO);
+        assert(next >= 0 && close(next) == 0);
+        struct rlimit few = {.rlim_cur = (rlim_t)next + 1U, .rlim_max = (rlim_t)next + 1U};
+        assert(setrlimit(RLIMIT_NOFILE, &few) == 0);
+        assert(rot_picture_write(p_png, ROT_FMT_PNG, &rs) == ROT_OK);
+        assert(stat(p_png, &sb_png) == 0 && (sb_png.st_mode & 0777) == 0600);
+        (void)unlink(p_png);
         free(px);
         _exit(0);
     }

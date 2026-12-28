@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,24 +36,24 @@ rot_status rot_writer_status_from_errno(int err) {
     return ROT_ERR_IO;
 }
 
-static mode_t current_file_mode(void) {
-    mode_t mask = 0022;
-    FILE *fp = fopen("/proc/self/status", "r");
-    if (fp != NULL) {
-        char line[128];
-        while (fgets(line, sizeof line, fp) != NULL) {
-            if (strncmp(line, "Umask:", 6U) == 0) {
-                char *end = NULL;
-                unsigned long val = strtoul(line + 6, &end, 8);
-                if (end != line + 6 && val <= 0777UL) {
-                    mask = (mode_t)val;
-                }
-                break;
-            }
+/* mkostemp with the mode of an ordinary file. The umask is left to the kernel, because it cannot be read reliably. */
+static int create_unique_file(char *path) {
+    static const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    char *tail = path + strlen(path) - 6;
+    for (int tries = 0; tries < 100; ++tries) {
+        uint8_t noise[6];
+        if (getrandom(noise, sizeof noise, 0) != (ssize_t)sizeof noise) {
+            return -1;
         }
-        fclose(fp);
+        for (size_t i = 0; i < sizeof noise; ++i) {
+            tail[i] = letters[noise[i] % (sizeof letters - 1U)];
+        }
+        int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0 || errno != EEXIST) {
+            return fd;
+        }
     }
-    return (mode_t)(0666 & ~mask);
+    return -1;
 }
 
 static bool has_suffix_ci(const char *path, const char *suffix) {
@@ -126,13 +127,12 @@ static rot_status create_temp_file(const char *final_path, char **out_tmp_path, 
     memcpy(tmpl, dir, dir_len);
     memcpy(tmpl + dir_len, stem, stem_len + 1U);
 
-    int fd = mkostemp(tmpl, O_CLOEXEC);
+    int fd = create_unique_file(tmpl);
     if (fd < 0) {
         int err = errno;
         free(tmpl);
         return rot_writer_status_from_errno(err);
     }
-    (void)fchmod(fd, current_file_mode());
     FILE *fp = fdopen(fd, "w+b");
     if (fp == NULL) {
         int err = errno;
