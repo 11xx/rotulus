@@ -44,6 +44,14 @@ def check_picture():
         if sum(r > 215 and g > 215 and b > 200 for r, g, b in area(*box)) < 80:
             raise SystemExit(f"Missing label in pile capture: {label}")
 
+    # The button below the article is as warm as a stripe, with a dark label.
+    button = list(area(290, 545, 84, 26))
+    if (
+        sum(r > 180 and 10 * r > 13 * g and b < 60 for r, g, b in button) < 6000
+        or sum(max(p) < 60 for p in button) < 400
+    ):
+        raise SystemExit("Missing Scroll button in pile capture")
+
     # The stripes of the other pictures stay closed. Nothing behind them is as warm.
     def warm(box):
         return sum(r > 100 and 10 * r > 13 * g and g > 2 * b for r, g, b in area(*box))

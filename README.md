@@ -57,7 +57,7 @@ rotulus shot -o detail.png   # write just this file
 rotulus scroll               # go straight to scrolling, run again to finish
 ```
 
-Your picture joins a pile in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
+Your screenshot joins a pile in the bottom right corner. Drag the pile into a message, or hover over it and drag out one picture.
 
 <p align="center"><img src="docs/images/pile.webp" width="900" alt="Three pictures above the pile, each with a stripe in one of its own colours. The stripe of the middle one is open and holds Scroll, Copy picture, Save and Remove. Another Scroll button stands below the article."></p>
 
@@ -71,7 +71,7 @@ On Hyprland, bind one key with `hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus"))
 
 By default, pictures stay in the pile for up to 24 hours. Above 500 MB, the oldest go first. Closing the pile keeps the pictures. Run `rotulus shelf` to reopen it or `rotulus recent save last` to keep the newest picture in `~/Pictures/Screenshots`.
 
-Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside the temporary PNG. For file output alone, use `rotulus shot -o detail.png` or `rotulus shot --format jxl` for an automatically named file. To save a scroll as a lossless PNG or JPEG XL file, pass `-o page.png` or `-o page.jxl` when you start, or set `output.directory`.
+Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside the temporary PNG. For file output alone, use `rotulus shot -o detail.png` or `rotulus shot --format jxl` for an automatically named file. A scroll that you started with `rotulus scroll` waits among the temporary pictures without opening the pile or touching the clipboard: `rotulus shelf` shows it. To save a scroll as a lossless PNG or JPEG XL file, pass `-o page.png` or `-o page.jxl` when you start, or set `output.directory`.
 
 `rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. If PP-OCR needs a model, run `rotulus text --enable` to download it. You can also click **Enable text** in the pile after checking the size and licence.
 
