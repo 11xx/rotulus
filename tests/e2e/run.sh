@@ -135,7 +135,15 @@ test ! -e "$work/unready.png"
 "$rotulus" scroll --duration 0.3 --geometry "$region" --ready-file "$work/ready" -o "$work/marked.png" >/dev/null
 test ! -e "$work/ready"
 
-echo "e2e: refused outputs and ready files"
+# Only the record fails: the strips stay, on disk and in the list.
+status=0
+"$rotulus" shot --geometry "$region" -o "$work/kept.png" --strips-dir "$work/kept-strips" \
+    --result-json "$work/dangling/result.json" --json >"$work/kept.json" 2>/dev/null || status=$?
+test "$status" = 4
+grep -q 'strip-0001.png' "$work/kept.json"
+test -f "$work/kept-strips/strips.json"
+test -f "$work/kept-strips/strip-0001.png"
+echo "e2e: refused outputs, ready files and strips that outlive their record"
 
 # 3. Vertical scroll + idle CPU + peak memory + strips + overlay (auto format -> JXL).
 scroll_to 0 0
