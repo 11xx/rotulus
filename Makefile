@@ -152,6 +152,7 @@ build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=call
 build/engine/test_page: TEST_LDFLAGS = -Wl,--wrap=pwrite
 # Files of another writer, and another reader.
 build/engine/test_writer build/engine/test_jxl: TEST_LDFLAGS = $(shell pkg-config --cflags --libs libjxl)
+build/engine/test_writer: TEST_LDFLAGS += -Wl,--wrap=lstat
 
 build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
 	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)

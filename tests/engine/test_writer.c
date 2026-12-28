@@ -562,6 +562,19 @@ static void test_external_png_variants_and_spill(const char *dir) {
     free(exp);
 }
 
+/* A strip that cannot be looked at, as when a disk fails. */
+static char g_hidden_path[2100];
+
+extern int __real_lstat(const char *path, struct stat *sb);
+int __wrap_lstat(const char *path, struct stat *sb);
+int __wrap_lstat(const char *path, struct stat *sb) {
+    if (g_hidden_path[0] != '\0' && strcmp(path, g_hidden_path) == 0) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_lstat(path, sb);
+}
+
 static bool g_cancel_flag = false;
 static uint32_t g_cancel_calls = 0;
 
@@ -741,6 +754,14 @@ static void test_strips_keep_earlier_set(const char *dir) {
     assert_file_text(sdir, "set.json", "new");
     assert_picture_matches(path[0], 64U, strips[0].y_end, px, false);
     rot_strips_free(strips);
+
+    /* One that cannot be told from a missing strip would end the count, and those behind it would stay. */
+    const size_t entries = count_dir_entries(sdir);
+    memcpy(g_hidden_path, path[1], sizeof g_hidden_path);
+    cfg.max_height = 256U;
+    assert(rot_strips_write(&rs, &cfg, &strips, &count) == ROT_ERR_IO && count_dir_entries(sdir) == entries);
+    g_hidden_path[0] = '\0';
+    cfg.max_height = 64U;
 
     /* A shorter set leaves no strip of the longer one, and waits while another writer replaces its own. */
     int fd = open(sdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

@@ -243,8 +243,11 @@ static bool write_jxl_bytes(void *context, const uint8_t *data, size_t size) {
     return stream->status == ROT_OK;
 }
 
-static rot_status write_with_titellus(FILE *fp, const rot_row_source *source, rot_cancel_fn cancelled,
-                                      void *cancel_ctx) {
+static rot_status write_jxl(FILE *fp, const rot_row_source *source, rot_cancel_fn cancelled, void *cancel_ctx) {
+    const rot_jxl_job long_page = {.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx};
+    if ((uint64_t)source->width * source->height > TITELLUS_MAX_PIXELS) {
+        return rot_jxl_encode(fp, &long_page);
+    }
     jxl_stream stream = {.source = source, .fp = fp};
     const titellus_rows rows = {
         .read = read_jxl_rows,
@@ -262,8 +265,8 @@ static rot_status write_with_titellus(FILE *fp, const rot_row_source *source, ro
         return ROT_ERR_CANCELLED;
     case TITELLUS_NO_MEMORY:
         return ROT_ERR_NO_MEMORY;
-    case TITELLUS_TOO_LARGE:
-        return ROT_ERR_OVERFLOW;
+    case TITELLUS_TOO_LARGE: /* millions of rows of a few pixels: refused before one is read */
+        return rot_jxl_encode(fp, &long_page);
     default:
         return (stream.status != ROT_OK) ? stream.status : ROT_ERR_IO;
     }
@@ -280,11 +283,7 @@ static rot_status write_jxl_atomic(const char *path, const rot_row_source *sourc
     if (st != ROT_OK) {
         return st;
     }
-    if ((uint64_t)source->width * source->height <= TITELLUS_MAX_PIXELS) {
-        st = write_with_titellus(fp, source, cancelled, cancel_ctx);
-    } else {
-        st = rot_jxl_encode(fp, &(rot_jxl_job){.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx});
-    }
+    st = write_jxl(fp, source, cancelled, cancel_ctx);
     return commit_temp_file(fp, tmp_path, path, st, cancelled, cancel_ctx);
 }
 

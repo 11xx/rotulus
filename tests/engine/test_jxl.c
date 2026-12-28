@@ -318,6 +318,9 @@ static void test_many_groups(const char *path) {
     free(file);
     unlink(path);
 #endif
+    /* titellus has no groups large enough for this one, few as its pixels are. */
+    rot_row_source thread = {.width = 1U, .height = 15000000U, .read = read_blank};
+    assert(rot_picture_write(path, ROT_FMT_JXL, &thread) == ROT_OK && unlink(path) == 0);
     rot_row_source too_large = {.width = 65536U, .height = UINT32_MAX, .read = read_blank};
     assert(rot_picture_write(path, ROT_FMT_JXL, &too_large) == ROT_ERR_OVERFLOW);
     assert(rot_picture_write(path, ROT_FMT_PNG, &too_large) == ROT_ERR_OVERFLOW);
