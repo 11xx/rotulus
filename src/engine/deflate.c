@@ -1,8 +1,9 @@
 #include "engine/deflate.h"
 
 #include <assert.h>
-#include <stdlib.h>
 #include <string.h>
+
+#include "engine/prefix_code.h"
 
 enum {
     HASH_BITS = 15,
@@ -30,11 +31,6 @@ enum {
     ADLER_RUN = 21 * ADLER_BLOCK, /* the most blocks whose sums fit 32 bits */
 };
 
-typedef struct huffman_code {
-    uint16_t bits;
-    uint16_t len;
-} huffman_code;
-
 /* Literals copied from the input, then one match; a length of 0 ends the block. */
 typedef struct lz_step {
     uint32_t literals;
@@ -54,10 +50,10 @@ struct rot_deflate {
     lz_step steps[BLOCK_STEPS];
     uint32_t litlen_freq[LITLEN_SYMBOLS];
     uint32_t dist_freq[DIST_SYMBOLS];
-    huffman_code litlen[LITLEN_SYMBOLS];
-    huffman_code dist[DIST_SYMBOLS];
+    rot_prefix_code litlen[LITLEN_SYMBOLS];
+    rot_prefix_code dist[DIST_SYMBOLS];
     /* By match length: its code, the value of its extra bits and its symbol. */
-    huffman_code length_code[MAX_MATCH + 1];
+    rot_prefix_code length_code[MAX_MATCH + 1];
     uint8_t length_extra_value[MAX_MATCH + 1];
     uint8_t length_symbol[MAX_MATCH + 1];
     uint8_t dist_symbol[512];
@@ -140,95 +136,23 @@ static void align_to_byte(bit_writer *w) {
     flush_bits(w);
 }
 
-static int by_frequency(const void *a, const void *b) {
-    uint64_t left = *(const uint64_t *)a;
-    uint64_t right = *(const uint64_t *)b;
-    return (left > right) - (left < right);
-}
-
-/* Code lengths by merging the two lightest nodes, then shortened to max_bits by moving leaves until Kraft holds. */
-static void assign_lengths(const uint32_t *freq, uint32_t symbols, uint32_t max_bits, huffman_code *codes) {
-    uint64_t leaves[LITLEN_SYMBOLS]; /* frequency above, symbol below */
-    uint32_t used = 0;
-    for (uint32_t s = 0; s < symbols; ++s) {
-        codes[s] = (huffman_code){0};
-        if (freq[s] != 0U) {
-            leaves[used++] = ((uint64_t)freq[s] << 16U) | s;
-        }
-    }
-    /* Every tree carries at least two codes, which all decoders accept. */
-    for (uint32_t s = 0; used < 2U; ++s) {
-        if (freq[s] == 0U) {
-            leaves[used++] = s;
-        }
-    }
-    qsort(leaves, used, sizeof *leaves, by_frequency);
-
+/* Every tree carries at least two codes, which all decoders accept. */
+static void assign_lengths(const uint32_t *freq, uint32_t symbols, uint32_t max_bits, rot_prefix_code *codes) {
+    uint64_t leaves[LITLEN_SYMBOLS];
     uint64_t weight[LITLEN_SYMBOLS];
     uint16_t parent[2 * LITLEN_SYMBOLS];
-    uint32_t leaf = 0;
-    uint32_t node = 0;
-    for (uint32_t made = 0; made + 1U < used; ++made) {
-        weight[made] = 0;
-        for (int side = 0; side < 2; ++side) {
-            bool take_leaf = leaf < used && (node >= made || (leaves[leaf] >> 16U) <= weight[node]);
-            weight[made] += take_leaf ? leaves[leaf] >> 16U : weight[node];
-            parent[take_leaf ? leaf : used + node] = (uint16_t)(used + made);
-            if (take_leaf) {
-                leaf += 1U;
-            } else {
-                node += 1U;
-            }
-        }
-    }
-
-    uint32_t count[MAX_DIST_BITS + 1] = {0};
     uint16_t depth[2 * LITLEN_SYMBOLS];
-    depth[2U * used - 2U] = 0;
-    for (uint32_t n = 2U * used - 2U; n-- > 0U;) {
-        depth[n] = (uint16_t)(depth[parent[n]] + 1U);
-        if (n < used) {
-            count[(depth[n] < max_bits) ? depth[n] : max_bits] += 1U;
-        }
-    }
-    uint32_t total = 0;
-    for (uint32_t bits = 1; bits <= max_bits; ++bits) {
-        total += count[bits] << (max_bits - bits);
-    }
-    for (; total > 1U << max_bits; --total) {
-        uint32_t bits = max_bits - 1U;
-        while (count[bits] == 0U) {
-            bits -= 1U;
-        }
-        count[bits] -= 1U;
-        count[bits + 1U] += 2U;
-        count[max_bits] -= 1U;
-    }
-    uint32_t next = 0;
-    for (uint32_t bits = max_bits; bits > 0U; --bits) {
-        for (uint32_t i = 0; i < count[bits]; ++i) {
-            codes[leaves[next++] & 0xFFFFU].len = (uint16_t)bits;
-        }
-    }
-}
-
-static void assign_codes(huffman_code *codes, uint32_t symbols) {
-    uint32_t count[MAX_DIST_BITS + 1] = {0};
+    const rot_prefix_scratch scratch = {.leaves = leaves, .weight = weight, .parent = parent, .depth = depth};
+    rot_prefix_assign_lengths(freq, symbols, max_bits, codes, scratch);
+    uint32_t used = 0;
     for (uint32_t s = 0; s < symbols; ++s) {
-        count[codes[s].len] += 1U;
+        used += (freq[s] != 0U) ? 1U : 0U;
     }
-    count[0] = 0;
-    uint32_t next[MAX_DIST_BITS + 1] = {0};
-    for (uint32_t bits = 1; bits <= MAX_DIST_BITS; ++bits) {
-        next[bits] = (next[bits - 1U] + count[bits - 1U]) << 1U;
-    }
-    for (uint32_t s = 0; s < symbols; ++s) {
-        uint32_t code = next[codes[s].len]++;
-        uint32_t reversed = 0;
-        for (uint32_t i = 0; i < codes[s].len; ++i) {
-            reversed = (reversed << 1U) | ((code >> i) & 1U);
+    for (uint32_t s = 0, spare = (used < 2U) ? 2U - used : 0U; used < 2U && s < symbols; ++s) {
+        if (freq[s] != 0U || spare > 0U) {
+            codes[s].len = 1U;
+            spare -= (freq[s] == 0U) ? 1U : 0U;
         }
-        codes[s].bits = (uint16_t)reversed;
     }
 }
 
@@ -239,7 +163,7 @@ typedef struct block_header {
     uint32_t litlen_count;
     uint32_t dist_count;
     uint32_t codelen_count;
-    huffman_code codes[CODELEN_SYMBOLS];
+    rot_prefix_code codes[CODELEN_SYMBOLS];
     uint64_t bits;
 } block_header;
 
@@ -286,7 +210,7 @@ static void plan_header(const rot_deflate *d, block_header *h) {
         i += run;
     }
     assign_lengths(freq, CODELEN_SYMBOLS, MAX_CODELEN_BITS, h->codes);
-    assign_codes(h->codes, CODELEN_SYMBOLS);
+    rot_prefix_assign_bits(h->codes, CODELEN_SYMBOLS);
     while (h->codelen_count > 4U && h->codes[codelen_order[h->codelen_count - 1U]].len == 0U) {
         h->codelen_count -= 1U;
     }
@@ -382,8 +306,8 @@ static void write_block(rot_deflate *d, bit_writer *w, const uint8_t *data, size
     if ((header.bits + coded_bits(d)) / 8U >= len) {
         write_stored(w, data, len, last);
     } else {
-        assign_codes(d->litlen, LITLEN_SYMBOLS);
-        assign_codes(d->dist, DIST_SYMBOLS);
+        rot_prefix_assign_bits(d->litlen, LITLEN_SYMBOLS);
+        rot_prefix_assign_bits(d->dist, DIST_SYMBOLS);
         for (uint32_t n = 3; n <= MAX_MATCH; ++n) {
             d->length_code[n] = d->litlen[FIRST_LENGTH + d->length_symbol[n]];
         }

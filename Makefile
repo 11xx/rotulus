@@ -81,7 +81,8 @@ SCENES_LIBS := $(ENGINE_LIBS)
 SCENES_CFLAGS := $(ENGINE_CFLAGS)
 
 LIB_BASE_SRCS = src/image.c
-LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
+LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/prefix_code.c \
+	src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
 LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
 	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
 	src/engine/page_match.c
