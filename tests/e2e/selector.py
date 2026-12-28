@@ -246,6 +246,53 @@ def check_dim(pointer):
     print("dimmed around the region without a seam")
 
 
+def check_layout(pointer):
+    """What a drag marks stays in its place on an output that moves, changes its scale or turns."""
+    before = width, height = pointer.desktop
+    # A layer that glides after its output has the pointer elsewhere until it arrives.
+    ctl("eval", "hl.config({animations={enabled=false}})")
+
+    def monitor(scale=SCALE, transform=0, position="0x0"):
+        rule = f'mode="1280x720@60",position="{position}",scale={scale},transform={transform}'
+        assert ctl("eval", f'hl.monitor({{output="WAYLAND-1",{rule}}})').strip() == b"ok"
+        time.sleep(0.35)
+
+    for name, change, desktop, begin, end, corner in (
+        ("moved", dict(position="100x0"), before, (120, 90), (299, 199), (220, 90)),
+        ("rescaled", dict(scale=2), (640, 360), (120, 90), (299, 199), (120, 90)),
+        ("turned", dict(transform=1), (height, width), (120, 90), (299, 199), (120, 90)),
+        ("shrunk", dict(scale=2), (640, 360), (width - 50, 90), (499, 199), (639, 90)),
+    ):
+        for args in (["snip", "--copy", "none"], ["shot", "--format", "png"]):
+            app = start(*args)
+            pointer.desktop = before
+            pointer.position(*begin)
+            time.sleep(0.05)
+            pointer.event(2, 272, 1)
+            time.sleep(0.1)
+            pointer.position(begin[0] + 30, begin[1] + 30)
+            time.sleep(0.1)
+            monitor(**change)
+            pointer.desktop = desktop
+            pointer.position(*end)
+            time.sleep(0.1)
+            tip = [int(v) for v in ctl("cursorpos").split(b",")]
+            assert tip != [begin[0] + 30, begin[1] + 30]
+            (x, right), (y, bottom) = (sorted(ends) for ends in zip(corner, tip))
+            expected = f"{x},{y} {right - x + 1}x{bottom - y + 1}"
+            pointer.event(2, 272, 0)
+            out, _ = app.communicate(timeout=5)
+            assert app.returncode == 0, (name, args, app.returncode)
+            item = json.loads(out)
+            assert item["geometry"] == expected, (name, args, item["geometry"], expected)
+            fresh = Path(rot("snip", "--geometry", expected, "--copy", "none"))
+            assert Path(item["path"]).read_bytes() == fresh.read_bytes(), (name, args)
+            monitor()
+            pointer.desktop = before
+    ctl("eval", "hl.config({animations={enabled=true}})")
+    print("output moved, rescaled, turned and shrunk under a drag pixel exact")
+
+
 def check_outputs(pointer):
     width, height = pointer.desktop
     ctl("eval", f'hl.monitor({{output="second",mode="1280x720@60",position="{width}x0",scale={SCALE}}})')
@@ -296,6 +343,7 @@ def main():
     check_commands(pointer, reference)
     check_dim(pointer)
     check_controls(pointer, reference)
+    check_layout(pointer)
     if SCALE <= 1.25:
         pointer.region = 160, 120, 480, 360
         pointer.capture({pointer.reference()}, box=True)

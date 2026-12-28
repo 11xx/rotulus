@@ -73,6 +73,7 @@ struct rot_selector {
     ush_font_set fonts;
     rot_select_hook hook;
     size_t hovered; /* The output under the pointer, or count before it enters one. */
+    size_t pressed; /* The output where the drag began. */
 };
 
 static bool read_boxes(rot_selector *s, const char *path) {
@@ -133,6 +134,55 @@ static rot_rect selection(const rot_selector *s) {
     return (rot_rect){.x = (int32_t)x, .y = (int32_t)y, .width = (uint32_t)w, .height = (uint32_t)h};
 }
 
+static bool find_output(const ush_layer *layer, const char *name, ush_layer_output_info *out) {
+    for (size_t i = 0; ush_layer_output_info_at(layer, i, out); i++) {
+        if (!strcmp(out->name, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int64_t follow_axis(int64_t v, int32_t was, uint32_t was_size, int32_t is, uint32_t size) {
+    int64_t local = v - was;
+    if (local >= 0 && local < was_size && local >= size) {
+        local = (int64_t)size - 1;
+    }
+    return is + local;
+}
+
+static point follow(point p, const ush_layer_output_info *was, const ush_layer_output_info *is) {
+    return (point){
+        .x = follow_axis(p.x, was->logical_x, was->logical_w, is->logical_x, is->logical_w),
+        .y = follow_axis(p.y, was->logical_y, was->logical_h, is->logical_y, is->logical_h),
+    };
+}
+
+/* An output can move or change its size at any time. Both ends of the drag keep their places on their outputs, as the
+ * layers that show them do. */
+static void follow_outputs(rot_selector *s) {
+    bool changed = false;
+    for (size_t i = 0; i < s->count; i++) {
+        ush_layer_output_info *was = &s->outputs[i], is;
+        if (!find_output(s->layer, was->name, &is) || !is.logical_w || !is.logical_h ||
+            (is.logical_x == was->logical_x && is.logical_y == was->logical_y && is.logical_w == was->logical_w &&
+             is.logical_h == was->logical_h)) {
+            continue;
+        }
+        if (i == s->pressed) {
+            s->anchor = follow(s->anchor, was, &is);
+        }
+        if (i == s->hovered) {
+            s->tip = follow(s->tip, was, &is);
+        }
+        *was = is;
+        changed = true;
+    }
+    if (changed) {
+        s->region = selection(s);
+    }
+}
+
 static void on_pointer(void *data, const ush_layer_pointer_event *ev) {
     rot_selector *s = data;
     if (s->state == SELECTED || s->state == CANCELLED || ev->kind == USH_LAYER_POINTER_LEAVE ||
@@ -143,7 +193,9 @@ static void on_pointer(void *data, const ush_layer_pointer_event *ev) {
         s->enter_serial = ev->serial;
         wp_cursor_shape_device_v1_set_shape(s->cursor, ev->serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR);
     }
-    for (size_t i = 0; i < s->count; i++) {
+    follow_outputs(s);
+    /* A button repeats the place of the last motion, which the output may have left since. */
+    for (size_t i = 0; i < s->count && ev->kind != USH_LAYER_POINTER_BUTTON; i++) {
         if (ev->surface != s->targets[i].surface) {
             continue;
         }
@@ -168,6 +220,7 @@ static void on_pointer(void *data, const ush_layer_pointer_event *ev) {
     if (left && ev->pressed) {
         s->state = DRAG;
         s->anchor = s->tip;
+        s->pressed = s->hovered;
     }
     s->region = selection(s);
     if (left && !ev->pressed && s->state == DRAG) {
@@ -377,6 +430,7 @@ static bool hide(rot_selector *s, size_t i) {
 
 /* One frame per callback: while one is owed, the pointer moves on and only its latest position is drawn. */
 static bool draw_changes(rot_selector *s) {
+    follow_outputs(s);
     for (size_t i = 0; i < s->count; i++) {
         ush_layer_surface *surface = s->targets[i].surface;
         if (ush_layer_surface_is_closed(surface)) {
@@ -436,7 +490,7 @@ static bool open_outputs(rot_selector *s) {
     if (!count || !s->targets || !s->outputs || !s->views) {
         return false;
     }
-    s->count = s->hovered = count;
+    s->count = s->hovered = s->pressed = count;
     if (s->shapes && s->seat && ush_layer_has_cursor_shape(s->layer)) {
         s->pointer = wl_seat_get_pointer(s->seat);
         if (s->pointer) {
@@ -543,7 +597,8 @@ static bool select_and_clear(rot_selector *s) {
         }
     }
     bool cleared = rot_layer_clear_presented(s->layer, s->presentation, s->targets, s->count);
-    return cleared && s->state == SELECTED;
+    follow_outputs(s);
+    return cleared && s->state == SELECTED && s->region.width;
 }
 
 int rot_select_region(const rot_cli_opts *opts, const rot_config *cfg, char *geometry, size_t cap, rot_rect *out,
