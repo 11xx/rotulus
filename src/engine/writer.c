@@ -1,5 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
 
 #include "engine/writer.h"
 #include "engine/jxl_encode.h"
@@ -8,6 +7,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,7 +126,7 @@ static rot_status create_temp_file(const char *final_path, char **out_tmp_path, 
     memcpy(tmpl, dir, dir_len);
     memcpy(tmpl + dir_len, stem, stem_len + 1U);
 
-    int fd = mkstemp(tmpl);
+    int fd = mkostemp(tmpl, O_CLOEXEC);
     if (fd < 0) {
         int err = errno;
         free(tmpl);

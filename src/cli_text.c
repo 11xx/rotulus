@@ -117,7 +117,7 @@ static bool save_result(const char *path, json_t *result) {
     if (n <= 0 || (size_t)n >= sizeof tmp) {
         return false;
     }
-    int fd = mkstemp(tmp);
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) {
         return false;
     }

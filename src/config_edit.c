@@ -237,7 +237,7 @@ static bool replace_file(const char *path, const setting *field, const char *val
         return false;
     }
     bool ok = false;
-    int fd = mkstemp(tmp);
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) {
         goto done;
     }

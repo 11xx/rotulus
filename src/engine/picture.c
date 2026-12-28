@@ -1,9 +1,10 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "engine/writer.h"
 #include "engine/writer_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -165,13 +166,18 @@ rot_status rot_spill_open(uint64_t total_bytes, int *out_fd) {
     snprintf(tmpl, tmpl_cap, "%s/rot-pic-XXXXXX", dir);
     free(dir);
 
-    int fd = mkstemp(tmpl);
+    int fd = mkostemp(tmpl, O_CLOEXEC);
     if (fd < 0) {
         int err = errno;
         free(tmpl);
         return io_status_from_errno(err);
     }
-    (void)unlink(tmpl);
+    if (unlink(tmpl) != 0) {
+        int err = errno;
+        close(fd);
+        free(tmpl);
+        return io_status_from_errno(err);
+    }
     free(tmpl);
 
     if (total_bytes > (uint64_t)INT64_MAX) {

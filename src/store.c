@@ -158,7 +158,7 @@ static bool write_record(const char *dir, json_t *record) {
     if (!join(path, dir, "item.json") || !join(tmp, dir, ".item-XXXXXX")) {
         return false;
     }
-    int fd = mkstemp(tmp);
+    int fd = mkostemp(tmp, O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
