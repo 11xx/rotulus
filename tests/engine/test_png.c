@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "engine/deflate.h"
 #include "engine/writer.h"
 
 #include <assert.h>
@@ -204,39 +203,6 @@ static void check_failure(const char *dir, const char *path, failure kind, rot_s
     free(f.picture.rgba);
 }
 
-/* An encoder counts the bytes it was given after a table of 2^15 words, and clears the table before the count could
- * wrap. Pieces do not depend on earlier ones, so each must come out as a fresh encoder writes it. */
-static void test_counter_near_its_end(void) {
-    enum { LEN = 60000, COUNTER = 1 << 15 };
-    uint8_t *data = malloc(LEN);
-    uint8_t *fresh = malloc(rot_deflate_bound(LEN));
-    uint8_t *again = malloc(rot_deflate_bound(LEN));
-    void *memory = malloc(rot_deflate_size());
-    assert(data != NULL && fresh != NULL && again != NULL && memory != NULL);
-    for (uint32_t i = 0; i < LEN; ++i) {
-        data[i] = (uint8_t)mix(i % 5000U / 3U);
-    }
-    rot_deflate *d = rot_deflate_init(memory);
-    size_t size = rot_deflate_encode(d, data, LEN, 3U, 300U, false, fresh);
-    assert(size < LEN);
-    uint8_t *counter = (uint8_t *)memory + COUNTER * sizeof(uint32_t);
-    uint32_t count = 0U;
-    memcpy(&count, counter, sizeof count);
-    assert(count == LEN);
-    count = UINT32_MAX - 2U * ROT_DEFLATE_MAX_INPUT - LEN;
-    memcpy(counter, &count, sizeof count);
-    for (int piece = 0; piece < 4; ++piece) {
-        assert(rot_deflate_encode(d, data, LEN, 3U, 300U, false, again) == size);
-        assert(memcmp(again, fresh, size) == 0);
-    }
-    memcpy(&count, counter, sizeof count);
-    assert(count <= 3U * LEN);
-    free(memory);
-    free(again);
-    free(fresh);
-    free(data);
-}
-
 static void test_failures(const char *dir, const char *path) {
     assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
     for (int turn = 0; turn < 5; ++turn) {
@@ -307,30 +273,6 @@ static void test_skewed_bytes(const char *path) {
     assert(unlink(path) == 0);
 }
 
-static void test_checksum(void) {
-    enum { LEN = 20000 };
-    uint8_t *data = malloc(LEN);
-    assert(data != NULL);
-    for (size_t i = 0; i < LEN; ++i) {
-        data[i] = (i < LEN / 2) ? 255U : (uint8_t)mix((uint32_t)i);
-    }
-    static const size_t lengths[] = {0U, 1U, 15U, 255U, 256U, 257U, 5376U, 5552U, 5633U, LEN};
-    for (size_t k = 0; k < sizeof lengths / sizeof *lengths; ++k) {
-        uint32_t low = 1U;
-        uint32_t high = 0U;
-        for (size_t i = 0; i < lengths[k]; ++i) {
-            low = (low + data[i]) % 65521U;
-            high = (high + low) % 65521U;
-        }
-        uint32_t whole = rot_adler32(1U, data, lengths[k]);
-        assert(whole == (high << 16U | low));
-        size_t half = lengths[k] / 3U;
-        uint32_t second = rot_adler32(1U, data + half, lengths[k] - half);
-        assert(rot_adler32_join(rot_adler32(1U, data, half), second, lengths[k] - half) == whole);
-    }
-    free(data);
-}
-
 int main(void) {
     const char *base = getenv("TMPDIR");
     char dir[1024];
@@ -338,8 +280,6 @@ int main(void) {
     assert(mkdtemp(dir) != NULL);
     char path[1100];
     assert(snprintf(path, sizeof path, "%s/picture.png", dir) < (int)sizeof path);
-    test_checksum();
-    test_counter_near_its_end();
     test_shapes(path);
     test_sizes(path);
     test_chunks(path, false);

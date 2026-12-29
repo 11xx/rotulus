@@ -15,9 +15,6 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
 /* The status a failed write or open reports. */
 rot_status rot_writer_status_from_errno(int err);
 
-/* Drops alpha; rgb may be rgba itself or lie below it. */
-void rot_writer_pack_rgb(const uint8_t *rgba, uint8_t *rgb, size_t pixels);
-
 /* A file without a name in the cache directory, for pixels that do not fit in memory. */
 rot_status rot_spill_open(uint64_t total_bytes, int *out_fd);
 rot_status rot_spill_read(int fd, uint8_t *dst, size_t len, off_t off);

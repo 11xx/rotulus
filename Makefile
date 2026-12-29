@@ -27,8 +27,8 @@ PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
 PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
 PKG_WL_LIBS := $(shell pkg-config --libs wayland-client)
-PKG_TITELLUS_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags titellus)
-PKG_TITELLUS_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs titellus)
+PKG_TITELLUS_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags titellus-convert)
+PKG_TITELLUS_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs titellus-convert)
 PKG_USH_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --cflags umber-shell-host umber)
 PKG_USH_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_SEARCH) pkg-config --static --libs umber-shell-host umber)
 
@@ -74,8 +74,8 @@ PROTO_OBJS = \
 
 ENGINE_SRCS := $(wildcard src/engine/*.c)
 # titellus is compiled in by its header and linked statically, so a newer one counts like a source.
-TITELLUS_FILES := $(wildcard $(patsubst -L%,%/libtitellus.a,$(filter -L%,$(PKG_TITELLUS_LIBS))) \
-	$(patsubst -I%,%/titellus.h,$(filter -I%,$(PKG_TITELLUS_CFLAGS))))
+TITELLUS_FILES := $(wildcard $(patsubst -L%,%/libtitellus*.a,$(filter -L%,$(PKG_TITELLUS_LIBS))) \
+	$(patsubst -I%,%/titellus*.h,$(filter -I%,$(PKG_TITELLUS_CFLAGS))))
 ENGINE_HDRS := $(wildcard src/engine/*.h) $(TITELLUS_FILES)
 ENGINE_TESTS := $(patsubst tests/engine/%.c,build/engine/%,$(wildcard tests/engine/test_*.c))
 ENGINE_LIBS := $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4) $(PKG_TITELLUS_LIBS)
@@ -91,7 +91,7 @@ ENGINE_OBJS := $(patsubst %.c,build/obj/%.o,$(ENGINE_SRCS) src/image.c)
 SCENES_OBJS := $(patsubst %.c,build/obj/%.o,$(SCENES_CORE_SRCS)) $(ENGINE_OBJS)
 
 LIB_BASE_SRCS = src/image.c
-LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/prefix_code.c \
+LIB_IO_SRCS = src/engine/writer.c src/engine/prefix_code.c \
 	src/engine/jxl_encode.c src/engine/jxl_group.c src/engine/jxl_predict.c src/engine/jxl_difference.c \
 	src/engine/jxl_match.c src/engine/jxl_tree.c src/engine/jxl_ans.c src/engine/jxl_entropy.c \
 	src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
@@ -331,7 +331,7 @@ build/librotulus.a: build/lib/rotulus_base.o build/lib/rotulus_io.o build/lib/ro
 	$(AR) rcs $@ $^
 
 build/rotulus.pc: Makefile VERSION | build/lib
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus-convert\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $@
 
 build/proto/presentation-time.c build/proto/presentation-time-client-protocol.h &: $(WL_PROTO_DIR)/stable/presentation-time/presentation-time.xml | build/proto
 	wayland-scanner client-header $< build/proto/presentation-time-client-protocol.h
@@ -459,7 +459,7 @@ install: build/rotulus build/librotulus.a build/rotulus.pc
 	install -m 0755 build/rotulus $(PREFIX)/bin/rotulus
 	install -m 0644 build/librotulus.a $(PREFIX)/lib/librotulus.a
 	install -m 0644 include/rotulus/*.h $(PREFIX)/include/rotulus/
-	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
+	printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: rotulus\nDescription: Wayland screen capture stream, stitching engine, break marks, and streaming image writer\nVersion: $(VERSION)\nRequires.private: wayland-client libpng liblz4 titellus-convert\nLibs: -L$${libdir} -lrotulus\nLibs.private: -lm\nCflags: -I$${includedir}\n' '$(PREFIX)' > $(PREFIX)/lib/pkgconfig/rotulus.pc
 	chmod 0644 $(PREFIX)/lib/pkgconfig/rotulus.pc
 
 clean:

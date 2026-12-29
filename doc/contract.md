@@ -308,4 +308,4 @@ Notes:
 
 ## Static Library (`librotulus.a` / `rotulus.pc`)
 
-`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `titellus`, and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not need `wayland-client`: link with `-Wl,--as-needed` to leave it out.
+`librotulus.a` exposes only the C11/C++26 public symbols declared in `include/rotulus/*.h`, hiding all internal engine helpers and Wayland protocol `*_interface` symbols so Wayland consumers can link their own protocol bindings without symbol collisions. Its `rotulus.pc` requires only `wayland-client`, `libpng`, `liblz4`, `titellus-convert` (which is installed with titellus), and `-lm` (zero `umber`, `umber-shell`, or `SDL3` dependencies), and headless consumers using only picture/mark I/O do not need `wayland-client`: link with `-Wl,--as-needed` to leave it out.

@@ -2,7 +2,6 @@
 
 #include "engine/writer.h"
 #include "engine/jxl_encode.h"
-#include "engine/png_encode.h"
 #include "engine/writer_internal.h"
 
 #include <ctype.h>
@@ -16,7 +15,7 @@
 #include <pthread.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <titellus.h>
+#include <titellus-convert.h>
 #include <unistd.h>
 
 /* titellus makes much smaller files, but holds the whole page and more, above all for one with a very long side. Other
@@ -161,16 +160,85 @@ static rot_status commit_temp_file(FILE *fp, char *tmp_path, const char *final_p
     return ROT_OK;
 }
 
-void rot_writer_pack_rgb(const uint8_t *rgba, uint8_t *rgb, size_t pixels) {
-    /* The two spare bytes of every eight-byte store are overwritten by the next one. */
-    for (; pixels > 2U; pixels -= 2U, rgba += 8, rgb += 6) {
-        uint64_t v;
-        memcpy(&v, rgba, sizeof v);
-        v = (v & UINT64_C(0xFFFFFF)) | ((v >> 8U) & UINT64_C(0xFFFFFF000000));
-        memcpy(rgb, &v, sizeof v);
+/* Rows of a picture on their way to titellus, and what it makes of them on its way to a file. */
+typedef struct titellus_job {
+    const rot_row_source *source;
+    uint32_t y0;
+    uint32_t height;
+    bool composite_white; /* blend alpha over white instead of storing it */
+    FILE *fp;
+    rot_status status; /* of the first call that failed */
+    rot_cancel_fn cancelled;
+    void *cancel_ctx;
+    pthread_mutex_t asking; /* titellus asks from any of its threads, the caller answers one at a time */
+} titellus_job;
+
+static bool ask_cancelled(void *context) {
+    titellus_job *job = context;
+    pthread_mutex_lock(&job->asking);
+    const bool cancelled = job->cancelled(job->cancel_ctx);
+    pthread_mutex_unlock(&job->asking);
+    return cancelled;
+}
+
+static void blend_over_white(uint8_t *rgba, size_t pixels) {
+    for (size_t x = 0; x < pixels; ++x) {
+        const uint32_t a = rgba[x * 4U + 3U];
+        for (size_t c = 0; c < 3U; ++c) {
+            rgba[x * 4U + c] = (uint8_t)((rgba[x * 4U + c] * a + 255U * (255U - a) + 127U) / 255U);
+        }
     }
-    for (; pixels > 0U; --pixels, rgba += 4, rgb += 3) {
-        memmove(rgb, rgba, 3U);
+}
+
+static bool give_rows(void *context, uint32_t y, uint32_t rows, uint8_t *pixels, size_t stride) {
+    titellus_job *job = context;
+    job->status = job->source->read(job->source->context, job->y0 + y, rows, pixels, stride);
+    for (uint32_t i = 0; job->status == ROT_OK && job->composite_white && i < rows; ++i) {
+        blend_over_white(pixels + i * stride, job->source->width);
+    }
+    return job->status == ROT_OK;
+}
+
+static bool take_bytes(void *context, const uint8_t *data, size_t size) {
+    titellus_job *job = context;
+    if (fwrite(data, 1U, size, job->fp) != size) {
+        job->status = rot_writer_status_from_errno(errno);
+    }
+    return job->status == ROT_OK;
+}
+
+typedef titellus_status (*titellus_writer)(const titellus_rows *rows, const titellus_options *options,
+                                           const titellus_sink *sink);
+
+static rot_status write_with_titellus(titellus_job *job, titellus_writer writer) {
+    if (pthread_mutex_init(&job->asking, NULL) != 0) {
+        return ROT_ERR_NO_MEMORY;
+    }
+    const titellus_rows rows = {
+        .read = give_rows,
+        .context = job,
+        .width = job->source->width,
+        .height = job->height,
+        .layout = (job->source->has_unseen && !job->composite_white) ? TITELLUS_RGBA : TITELLUS_RGBX,
+    };
+    const titellus_options options = {
+        .cancelled = job->cancelled != NULL ? ask_cancelled : NULL,
+        .cancel_context = job,
+    };
+    const titellus_sink sink = {.write = take_bytes, .context = job};
+    const titellus_status status = writer(&rows, &options, &sink);
+    pthread_mutex_destroy(&job->asking);
+    switch (status) {
+    case TITELLUS_OK:
+        return ROT_OK;
+    case TITELLUS_CANCELLED:
+        return ROT_ERR_CANCELLED;
+    case TITELLUS_NO_MEMORY:
+        return ROT_ERR_NO_MEMORY;
+    case TITELLUS_TOO_LARGE:
+        return ROT_ERR_OVERFLOW;
+    default:
+        return (job->status != ROT_OK) ? job->status : ROT_ERR_IO;
     }
 }
 
@@ -187,11 +255,11 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
         return ROT_ERR_CANCELLED;
     }
 
-    rot_png_job job = {
+    titellus_job job = {
         .source = source,
         .y0 = y0,
         .height = height,
-        .composite_white = composite_white,
+        .composite_white = composite_white && source->has_unseen,
         .cancelled = cancelled,
         .cancel_ctx = cancel_ctx,
     };
@@ -206,7 +274,8 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
             close(dup_fd);
             return ROT_ERR_IO;
         }
-        rot_status st = rot_png_encode(fp, &job);
+        job.fp = fp;
+        rot_status st = write_with_titellus(&job, titellus_write_png);
         if (fclose(fp) != 0 && st == ROT_OK) {
             st = rot_writer_status_from_errno(errno);
         }
@@ -219,81 +288,14 @@ rot_status rot_writer_png_band_cancel(const char *path, const rot_row_source *so
     if (st != ROT_OK) {
         return st;
     }
-    st = rot_png_encode(fp, &job);
+    job.fp = fp;
+    st = write_with_titellus(&job, titellus_write_png);
     return commit_temp_file(fp, tmp_path, path, st, cancelled, cancel_ctx);
 }
 
 rot_status rot_writer_png_band(const char *path, const rot_row_source *source, uint32_t y0, uint32_t height,
                                bool composite_white) {
     return rot_writer_png_band_cancel(path, source, y0, height, composite_white, NULL, NULL);
-}
-
-typedef struct jxl_stream {
-    const rot_row_source *source;
-    FILE *fp;
-    rot_status status; /* of the first call that failed */
-    rot_cancel_fn cancelled;
-    void *cancel_ctx;
-    pthread_mutex_t asking; /* titellus asks from any of its threads, the caller answers one at a time */
-} jxl_stream;
-
-static bool ask_cancelled(void *context) {
-    jxl_stream *stream = context;
-    pthread_mutex_lock(&stream->asking);
-    const bool cancelled = stream->cancelled(stream->cancel_ctx);
-    pthread_mutex_unlock(&stream->asking);
-    return cancelled;
-}
-
-static bool read_jxl_rows(void *context, uint32_t y, uint32_t rows, uint8_t *pixels, size_t stride) {
-    jxl_stream *stream = context;
-    stream->status = stream->source->read(stream->source->context, y, rows, pixels, stride);
-    return stream->status == ROT_OK;
-}
-
-static bool write_jxl_bytes(void *context, const uint8_t *data, size_t size) {
-    jxl_stream *stream = context;
-    if (fwrite(data, 1U, size, stream->fp) != size) {
-        stream->status = rot_writer_status_from_errno(errno);
-    }
-    return stream->status == ROT_OK;
-}
-
-static rot_status write_with_titellus(FILE *fp, const rot_row_source *source, rot_cancel_fn cancelled,
-                                      void *cancel_ctx) {
-    jxl_stream stream = {
-        .source = source,
-        .fp = fp,
-        .cancelled = cancelled,
-        .cancel_ctx = cancel_ctx,
-        .asking = PTHREAD_MUTEX_INITIALIZER,
-    };
-    const titellus_rows rows = {
-        .read = read_jxl_rows,
-        .context = &stream,
-        .width = source->width,
-        .height = source->height,
-        .layout = source->has_unseen ? TITELLUS_RGBA : TITELLUS_RGBX,
-    };
-    const titellus_options options = {
-        .cancelled = cancelled != NULL ? ask_cancelled : NULL,
-        .cancel_context = &stream,
-    };
-    const titellus_sink sink = {.write = write_jxl_bytes, .context = &stream};
-    const titellus_status status = titellus_write_rows(&rows, &options, &sink);
-    pthread_mutex_destroy(&stream.asking);
-    switch (status) {
-    case TITELLUS_OK:
-        return ROT_OK;
-    case TITELLUS_CANCELLED:
-        return ROT_ERR_CANCELLED;
-    case TITELLUS_NO_MEMORY:
-        return ROT_ERR_NO_MEMORY;
-    case TITELLUS_TOO_LARGE:
-        return ROT_ERR_OVERFLOW;
-    default:
-        return (stream.status != ROT_OK) ? stream.status : ROT_ERR_IO;
-    }
 }
 
 static bool suits_titellus(const rot_row_source *source) {
@@ -313,7 +315,9 @@ static rot_status write_jxl_atomic(const char *path, const rot_row_source *sourc
         return st;
     }
     if (suits_titellus(source)) {
-        st = write_with_titellus(fp, source, cancelled, cancel_ctx);
+        titellus_job job = {
+            .source = source, .height = source->height, .fp = fp, .cancelled = cancelled, .cancel_ctx = cancel_ctx};
+        st = write_with_titellus(&job, titellus_write_rows);
     } else {
         st = rot_jxl_encode(fp, &(rot_jxl_job){.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx});
     }
