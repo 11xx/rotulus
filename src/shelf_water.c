@@ -54,7 +54,7 @@ static void material(rot_canvas *c) {
 
 /* Clear water has no colour to write on, so its ink follows the screen beneath. Smoke stands in where that is
  * mixed or not known. */
-static uint32_t drop(rot_canvas *c, rot_shelf_box b, bool on) {
+static uint32_t drop(rot_canvas *c, rot_shelf_box b, float glow) {
     static const uint32_t painted[] = {0xe6221a0bU, 0xdbfffbf5U, 0xb8302010U};
     rot_ground_tone tone = rot_ground_under(c->ground, c->l, b);
     bool light = tone == ROT_GROUND_LIGHT;
@@ -66,8 +66,9 @@ static uint32_t drop(rot_canvas *c, rot_shelf_box b, bool on) {
     } else {
         rot_put(c, b, UMBER_FILL, painted[tone], r);
     }
-    if (on) {
-        rot_put(c, b, UMBER_FILL, light ? 0x2e3c3012U : 0x1fffffffU, r);
+    if (glow > 0) {
+        uint32_t veil = light ? 0x2e3c3012U : 0x1fffffffU;
+        rot_put(c, b, UMBER_FILL, rot_mix(veil & 0xffffffU, veil, glow), r);
     }
     if (light) {
         rot_put(c, b, UMBER_BORDER, 0x4d3c3012U, r)->p[0] = c->scale;
@@ -92,7 +93,7 @@ static void halo(rot_canvas *c, uint32_t ink) {
         *k = word;
         k->x += i & 1 ? reach : -reach;
         k->y += i & 2 ? reach : -reach;
-        k->colour = other(ink);
+        k->colour = rot_faded(c, other(ink));
     }
     c->commands[c->count++] = word;
 }
@@ -124,7 +125,7 @@ static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
         return;
     }
     bool settings = action == ROT_SHELF_SETTINGS;
-    uint32_t ink = drop(c, b, c->hover == action || (settings && c->m->settings));
+    uint32_t ink = drop(c, b, settings && c->m->settings ? 1 : rot_glow(c, action));
     for (int i = 0; i < 5; i++) {
         int x = i == 4 ? 0 : i & 1 ? 1 : -1, y = i == 4 ? 0 : i & 2 ? 1 : -1;
         uint32_t colour = i == 4 ? ink : other(ink);
@@ -142,14 +143,25 @@ static void draw(rot_canvas *c) {
     if (c->m->alone) {
         return;
     }
+    for (size_t i = 0; i < l->rows; i++) {
+        rot_carry_row(c, i);
+        slab(c, l->first + i, l->cards[i], l->first + i == l->selected, false);
+        rot_sheen(c, l->first + i, rot_expand(l->cards[i], -2), 18);
+    }
+    rot_carry_none(c);
     for (int i = c->m->count < 3 ? (int)c->m->count : 3; i-- > 0;) {
+        if (!i) {
+            rot_carry_newest(c);
+        }
         slab(c, (size_t)i, rot_place(l, 27 + 5 * i, 24 + 7 * i, 150, 100), false, true);
     }
+    rot_carry_none(c);
     rot_shelf_box n = l->badge;
     rot_shadow(c, rot_expand(n, -3), 22, 4, 8, 0x80000000U);
     /* The count rests on the pile and bends the picture beneath it. */
     c->lens = umber_default_placement(0);
     c->lens.backdrop = c->count;
+    c->lens.opacity = 1 - c->gone;
     rot_put(c, n, UMBER_MATERIAL, 0, 26);
     rot_put(c, n, UMBER_FILL, 0x5c2c2204U, 26);
     rot_gradient(c, n, 26, 0x66ffffffU, 0x00ffffffU);
@@ -158,18 +170,17 @@ static void draw(rot_canvas *c) {
     if (!l->rows) {
         return;
     }
-    for (size_t i = 0; i < l->rows; i++) {
-        slab(c, l->first + i, l->cards[i], l->first + i == l->selected, false);
-    }
+    rot_carry_bar(c);
     for (size_t i = 0; i < l->actions; i++) {
         rot_shelf_control a = l->controls[i];
         rot_shelf_box b = rot_area(a.box.x + 3, a.box.y, a.box.w - 6, a.box.h);
         b = c->m->pressed == a.action ? rot_expand(b, -1) : b;
-        words(c, b, a.label, 14, drop(c, b, c->hover == a.action));
+        words(c, b, a.label, 14, drop(c, b, rot_glow(c, a.action)));
     }
     if (l->terms.w) {
-        words(c, l->terms, c->m->terms, 13, drop(c, l->terms, false));
+        words(c, l->terms, c->m->terms, 13, drop(c, l->terms, 0));
     }
+    rot_carry_open(c);
     bead(c, l->close, ROT_SHELF_CLOSE);
     bead(c, l->settings, ROT_SHELF_SETTINGS);
 }
@@ -186,20 +197,20 @@ static void sample(rot_canvas *c, rot_shelf_box b) {
 static void caption(rot_canvas *c, float progress) {
     rot_shelf_box b = c->l->hint;
     if (progress <= 0) {
-        words(c, b, c->hint, 14, drop(c, b, false));
+        words(c, b, c->hint, 14, drop(c, b, 0));
         return;
     }
     float left = 1 - progress;
     int h = (int)roundf((float)b.h * left), part = b.w / 3;
     int w = (int)roundf((float)b.h * left + (float)(part - b.h) * left * left);
     for (int i = 0; i < 3 && h > 3; i++) {
-        drop(c, rot_area(b.x + part * i + (part - w) / 2, b.y + (b.h - h) / 2, w, h), false);
+        drop(c, rot_area(b.x + part * i + (part - w) / 2, b.y + (b.h - h) / 2, w, h), 0);
     }
 }
 
 static void button(rot_canvas *c, rot_shelf_box b) {
     material(c);
-    uint32_t ink = drop(c, b, false);
+    uint32_t ink = drop(c, b, rot_glow(c, ROT_SHELF_START_SCROLL));
     rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, ink);
 }
 

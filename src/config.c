@@ -29,6 +29,7 @@ rot_config rot_config_default(void) {
         .snip_notify = true,
         .capture_copy = ROT_COPY_AUTO,
         .capture_notify = true,
+        .motion = true,
         .shelf_enabled = true,
         .shelf_hint = true,
         .shelf_skin = "spines",
@@ -330,6 +331,13 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
     }
     if (strcmp(section, "output") == 0) {
         return apply_output_kv(cfg, key, val, err_buf, err_cap);
+    }
+    if (!strcmp(section, "interface") && !strcmp(key, "motion")) {
+        if (!parse_bool_val(val, &cfg->motion)) {
+            set_err(err_buf, err_cap, "invalid interface.motion (true or false)", val);
+            return false;
+        }
+        return true;
     }
     if (!strcmp(section, "shelf")) {
         if (!strcmp(key, "enabled")) {

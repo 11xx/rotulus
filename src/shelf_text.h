@@ -49,6 +49,8 @@ typedef struct rot_shelf_text {
     pid_t pid;
     rot_shelf_text_notice notice;
     char pending[ROT_ID_LEN + 1];
+    char reading[ROT_ID_LEN + 1]; /* The picture that is being read. */
+    int64_t since; /* when that began */
     bool install; /* Accept the offer without reading a picture. */
     bool asked; /* The worker installs or reads, so what the card lists may be out of date afterwards. */
     bool survey; /* The settings card is open and lists the readers. */

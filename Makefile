@@ -135,7 +135,7 @@ CLI_LINK_LIBS = -Wl,--as-needed $(PKG_TITELLUS_LIBS) $(PKG_PNG_LIBS) $(shell pkg
 SHELF_SRCS = $(wildcard src/shelf*.c)
 CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_actions.c src/cli_text.c src/text_provider.c src/beneath.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = $(wildcard src/shelf*.h) src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/beneath.h src/selector.h \
+CLI_HDRS = $(wildcard src/shelf*.h) src/motion.h src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/beneath.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -504,7 +504,7 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_pills.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_moves.c src/shelf_images.c src/shelf_spines.c src/shelf_pills.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
 	src/shelf_panel.c src/shelf_settings.c src/shelf_picker.c src/config.c src/actions.c providers/provider_client.c providers/wire.c
 SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 build/test_shelf: $(call cli_objs,$(SHELF_UNIT_SRCS)) $(call sanitized_objs,$(SHELF_UNIT_SRCS)) build/librotulus.a $(USH_ARCHIVES)

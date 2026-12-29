@@ -1239,6 +1239,7 @@ static void saving(void) {
         {.setting = ROT_SET_SKIN, .key = "shelf.skin", .value = "spines"},
         {.setting = ROT_SET_COLOUR, .key = "shelf.colour", .value = "auto"},
         {.setting = ROT_SET_HINT, .key = "shelf.hint", .value = "true"},
+        {.setting = ROT_SET_MOTION, .key = "interface.motion", .value = "true"},
         {.setting = ROT_SET_CORNER, .key = "shelf.corner", .value = "bottom-right"},
         {.setting = ROT_SET_ACTIONS, .key = "actions.enabled", .value = ""},
         {.setting = ROT_SET_COPY, .key = "capture.copy", .value = "auto"},
@@ -1304,7 +1305,73 @@ static void folding(void) {
     umber_close(core);
 }
 
+/* Every movement arrives, rests without a wish to be called again, and turns around where it is. */
+static void moving(const rot_skin *skin) {
+    rot_item items[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        snprintf(items[i].id, sizeof items[i].id, "%d", i);
+        items[i].record = json_pack("{s:s}", "kind", "shot");
+    }
+    rot_config cfg = rot_config_default();
+    rot_shelf_model m = {
+        .skin = skin, .items = items + 1, .count = 3, .selected = ROT_SHELF_NO_ROW, .hover = ROT_SHELF_NONE};
+    m.shown = &cfg;
+    rot_shelf_moves v = {0};
+    rot_shelf_layout l;
+    int64_t now = 1000;
+    enum { APPEAR, EXPAND, POINT, FOLD, UNFOLD, ARRIVE, CLOSE, STEPS };
+    for (int step = 0; step < STEPS; step++) {
+        m.expanded = step >= EXPAND;
+        m.selected = step >= POINT ? 0 : ROT_SHELF_NO_ROW;
+        m.hover = step == POINT ? ROT_SHELF_COPY : ROT_SHELF_NONE;
+        v.folding = step == FOLD;
+        v.leaving = step == CLOSE;
+        if (step == ARRIVE) {
+            m.items = items;
+            m.count = 4;
+        }
+        rot_shelf_arrange(&l, &m, 1280, 720, "bottom-right");
+        int64_t began = now;
+        int drawn = 0;
+        do {
+            rot_shelf_move(&v, &l, &m, now);
+            assert(!l.travel.w == !v.next);
+            for (size_t i = 0; l.travel.w && i < l.rows; i++) {
+                rot_shelf_box at = l.cards[i];
+                at.y += (int)rot_shelf_card_drift(&v, &l, i);
+                int bottom = at.y + at.h < l.surface_height ? at.y + at.h : l.surface_height;
+                assert(at.y >= l.travel.y && bottom <= l.travel.y + l.travel.h);
+            }
+            drawn++;
+            now = v.next ? v.next : now;
+            /* The pointer comes back before the rows are on the pile. */
+        } while (v.next && !(step == FOLD && drawn == 4));
+        assert(now - began <= 640 && drawn > 2);
+        if (step == FOLD) {
+            assert(v.open > 0 && v.open < 1);
+            continue;
+        }
+        assert(!v.last && v.whole == (float)(step != CLOSE) && v.land == 1 && v.open == (float)m.expanded);
+        for (size_t i = 0; i < l.rows; i++) {
+            assert(rot_shelf_card_drift(&v, &l, i) == 0 && v.cards[i].show == 1);
+        }
+        assert(v.glow[ROT_SHELF_COPY] == (float)(step == POINT) && rot_shelf_bar_drift(&v, &l) == 0);
+        now += 5000;
+    }
+    /* Somebody who wants no movement sees the end of each at once. */
+    v = (rot_shelf_moves){0};
+    m.still = true;
+    rot_shelf_move(&v, &l, &m, now);
+    assert(!v.next && !l.travel.w && v.whole == 1 && v.open == 1 && v.land == 1);
+    for (int i = 0; i < 4; i++) {
+        json_decref(items[i].record);
+    }
+}
+
 int main(void) {
+    for (size_t i = 0; rot_skin_at(i); i++) {
+        moving(rot_skin_at(i));
+    }
     folding();
     hint_clock();
     skins();

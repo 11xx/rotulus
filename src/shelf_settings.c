@@ -33,6 +33,9 @@ static const struct {
     [ROT_SET_CORNER] = {.key = "shelf.corner",
                         .error = "Corner not saved. The old one is back.",
                         .words = {"top-left", "top-right", "bottom-left", "bottom-right"}},
+    [ROT_SET_MOTION] = {.key = "interface.motion",
+                        .error = "Movement not saved. The old choice is back.",
+                        .words = {"true", "false"}},
     [ROT_SET_ACTIONS] = {.key = "actions.enabled", .error = "Button not saved. The old choice is back."},
     [ROT_SET_COPY] = {.key = "capture.copy",
                       .error = "Copying not saved. The old choice is back.",
@@ -169,6 +172,9 @@ static setting_text describe(const rot_config *cfg, rot_setting setting) {
         break;
     case ROT_SET_CORNER:
         text = cfg->shelf_corner;
+        break;
+    case ROT_SET_MOTION:
+        text = cfg->motion ? "true" : "false";
         break;
     case ROT_SET_ACTIONS:
         text = cfg->actions_enabled;
@@ -318,6 +324,7 @@ void rot_settings_open(rot_shelf_settings *st, rot_config *shown) {
     st->scroll = 0;
     st->error = NULL;
     st->hover = st->pressed = (rot_part){0};
+    memset(st->marks, 0, sizeof st->marks);
     st->home = getenv("HOME");
     st->can_choose = chooser_present();
     if (!shown->shelf_colour_rgba && st->hue.value == 0) {

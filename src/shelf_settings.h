@@ -16,6 +16,7 @@ typedef enum rot_setting {
     ROT_SET_SIZE,
     ROT_SET_HINT,
     ROT_SET_CORNER,
+    ROT_SET_MOTION,
     ROT_SET_ACTIONS, /* The value of a choice is twice the place of the program, and one more for on. */
     ROT_SET_COPY,
     ROT_SET_LAYERS,
@@ -67,6 +68,12 @@ typedef struct rot_shelf_settings {
     bool ask_readers; /* A choice was made that changes what they answer. */
     bool can_choose, alone; /* ALONE is the card without a pile. */
     char keep[32], folder[512], offer[256], others[80], lacks[64];
+    /* The mark of the choice in force, on its way from the one before. */
+    struct {
+        bool known;
+        int value;
+        float x, y, w, h; /* what its box still lacks to the new one, in card units */
+    } marks[ROT_SETTING_COUNT];
     rot_config saved; /* The file as last read. */
     uint32_t pending; /* Settings shown but not yet sent, one bit each. */
     bool saving;
@@ -85,6 +92,8 @@ typedef enum rot_panel_event {
 rot_shelf_box rot_settings_room(rot_shelf_settings *st, const rot_shelf_model *model);
 void rot_settings_arrange(rot_shelf_settings *st, rot_shelf_layout *layout, const rot_shelf_model *model);
 void rot_settings_draw(struct rot_canvas *canvas);
+/* Moves the marks for MS milliseconds. Returns whether any is still on its way. */
+bool rot_settings_glide(rot_shelf_settings *st, const rot_config *shown, float ms);
 
 void rot_settings_open(rot_shelf_settings *st, rot_config *shown);
 void rot_settings_wheel(rot_shelf_settings *st, double value);

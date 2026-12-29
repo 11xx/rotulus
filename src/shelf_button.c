@@ -1,9 +1,12 @@
 #include "shelf_button.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "cli_opts.h"
+#include "shelf_draw.h"
 #include "shelf_layout.h"
+#include "shelf_moves.h"
 
 void rot_shelf_button_update(rot_shelf_button *button, const rot_item *item, bool snip) {
     if (!item || strcmp(button->id, item->id)) {
@@ -68,4 +71,23 @@ bool rot_shelf_button_show(rot_shelf_button *button, rot_shelf_layer *layer, con
         }
     }
     return true;
+}
+
+void rot_shelf_button_move(rot_shelf_button *b, bool still, int64_t now) {
+    enum { GOING_MS = 170 };
+    if (!b->view.drawn) {
+        b->over = false;
+        b->show = b->glow = 0;
+        b->last = 0;
+    } else if (!rot_shelf_used(&b->view) && b->last && now < b->next) {
+        return;
+    }
+    bool going = !still && now >= b->expires - GOING_MS;
+    float show = b->show, glow = b->glow, ms = still ? 1e6f : b->last ? fminf(50, (float)(now - b->last)) : 12;
+    b->show = rot_approach(show, !going, .02f, ms, 42);
+    b->glow = rot_approach(glow, b->over, .02f, ms, b->over ? 22 : 55);
+    b->changed |= b->show != show || b->glow != glow;
+    bool moving = b->show != (float)!going || b->glow != (float)b->over;
+    b->last = moving ? now : 0;
+    b->next = moving ? now + 16 : still || going ? 0 : b->expires - GOING_MS;
 }

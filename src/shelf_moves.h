@@ -1,0 +1,37 @@
+#ifndef ROT_SHELF_MOVES_H
+#define ROT_SHELF_MOVES_H
+
+#include "motion.h"
+#include "shelf_layout.h"
+
+/* Where the pile is drawn while it is on its way to its layout. The layout itself changes at once, and the pointer
+ * always meets that, so nothing ever waits for a movement. Every value approaches its aim by the same share in the same
+ * time, which needs no plan and turns around at any moment. Distances are layout units. */
+typedef struct rot_shelf_moves {
+    int64_t last; /* the last step, or 0 at rest */
+    int64_t next; /* when to draw again at the latest, or 0 at rest */
+    bool paced; /* NEXT is when to draw, and not the latest */
+    bool folding, leaving; /* asked for by the caller: rows return to the pile, the pile leaves its corner */
+    bool closing; /* and the settings card goes */
+    float whole; /* from 0, out of the corner, to 1 */
+    float open; /* from 0, all rows on the pile, to 1 */
+    float land; /* from 0, the newest picture above the pile, to 1 */
+    float bar, bar_rise; /* the row of buttons: how much it shows, and its distance from the corner */
+    float panel; /* the settings card */
+    float near; /* the control of the card under the pointer */
+    float glow[ROT_SHELF_LAST_PROGRAM + 1]; /* how much each action is lit */
+    size_t rows;
+    struct {
+        char id[ROT_ID_LEN + 1];
+        float rise, show; /* the distance from the corner, and the opacity */
+    } cards[ROT_SHELF_ROWS];
+    char newest[ROT_ID_LEN + 1], over[ROT_ID_LEN + 1];
+} rot_shelf_moves;
+
+/* One step towards LAYOUT, for a frame at NOW. */
+void rot_shelf_move(rot_shelf_moves *moves, rot_shelf_layout *layout, const rot_shelf_model *model, int64_t now);
+/* How far picture ROW is above its place, down being positive. */
+float rot_shelf_card_drift(const rot_shelf_moves *moves, const rot_shelf_layout *layout, size_t row);
+float rot_shelf_bar_drift(const rot_shelf_moves *moves, const rot_shelf_layout *layout);
+
+#endif

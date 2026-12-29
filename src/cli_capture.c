@@ -522,6 +522,10 @@ static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overl
         }
 
         int wait_ms = compute_poll_timeout(stream_to, opts->has_duration, deadline_ns);
+        int fade_ms = rot_overlay_timeout(ov);
+        if (fade_ms >= 0 && (wait_ms < 0 || fade_ms < wait_ms)) {
+            wait_ms = fade_ms;
+        }
         int pr = poll(pfds, nfds, wait_ms);
         if (pr < 0 && errno != EINTR) {
             rot_overlay_finish_poll(ov, 0);
@@ -809,8 +813,8 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
     rot_overlay *ov = NULL;
     bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
     if (use_overlay) {
-        rot_status ov_st =
-            rot_overlay_open_region(rect, cfg->overlay_width, cfg->overlay_color_rgba, ROT_LOST_BORDER_RGBA, &ov);
+        rot_status ov_st = rot_overlay_open_region(rect, cfg->overlay_width, cfg->overlay_color_rgba,
+                                                   ROT_LOST_BORDER_RGBA, !cfg->motion, &ov);
         if (ov_st != ROT_OK) {
             fprintf(stderr, "rotulus: warning: overlay disabled (%s)\n", rot_status_name(ov_st));
         }

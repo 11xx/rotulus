@@ -32,6 +32,7 @@ static const setting settings[] = {
     {.key = "select.tool", .quoted = true},
     {.key = "snip.copy", .quoted = true},
     {.key = "snip.notify"},
+    {.key = "interface.motion"},
     {.key = "shelf.enabled"},
     {.key = "shelf.hint"},
     {.key = "shelf.colour", .quoted = true},
@@ -92,6 +93,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
              : copy == ROT_COPY_IMAGE ? "image"
              : copy == ROT_COPY_PATH  ? "path"
                                       : "none");
+    } else if (!strcmp(key, "interface.motion")) {
+        puts(cfg->motion ? "true" : "false");
     } else if (!strcmp(key, "shelf.enabled")) {
         puts(cfg->shelf_enabled ? "true" : "false");
     } else if (!strcmp(key, "shelf.hint")) {

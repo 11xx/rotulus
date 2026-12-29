@@ -29,9 +29,9 @@ def layer():
     return tuple(map(int, match.groups())) if match else None
 
 
-def place(text):
-    """Centre of a drawn label, in logical pixels of the output."""
-    for line in Path("places").read_text().splitlines():
+def place(text, last=False):
+    """Centre of a drawn label, in logical pixels of the output. Of equal ones, the first or the LAST."""
+    for line in Path("places").read_text().splitlines()[:: -1 if last else 1]:
         x, y, w, h, label = line.split(" ", 4)
         if label == text:
             left, top, _, _ = layer()
@@ -40,15 +40,15 @@ def place(text):
     return None
 
 
-def still(text):
+def still(text, last=False):
     """Its place, once the card stopped moving."""
-    before = place(text)
+    before = place(text, last)
     time.sleep(0.12)
-    return before if place(text) == before else None
+    return before if place(text, last) == before else None
 
 
-def press(p, text, dx=0, dy=0):
-    x, y = until(lambda: still(text), f"no control {text}")
+def press(p, text, dx=0, dy=0, last=False):
+    x, y = until(lambda: still(text, last), f"no control {text}")
     click(p, int(x + dx), int(y + dy))
 
 
@@ -158,6 +158,17 @@ def check_choices(p, w, h):
         shot("size-" + name.lower())
     press(p, "Hide")
     saved("shelf.hint", "false")
+    press(p, "Off")
+    saved("interface.motion", "false")
+    time.sleep(0.2)
+    drawn = Path("drawn")
+    drawn.write_text("")
+    move(p, *map(int, place("Large")))
+    move(p, *map(int, place("Small")))
+    frames = drawn.read_text().splitlines()
+    assert 0 < len(frames) <= 4, frames
+    press(p, "On")
+    saved("interface.motion", "true")
     for name, value in [("Picture", "image"), ("File path", "path"), ("Nothing", "none"), ("Automatic", "auto")]:
         press(p, name)
         saved("capture.copy", value)
@@ -555,11 +566,11 @@ def check_programs(p, w, h):
     until(lambda: place("Buttons of other programs"), "the program is not listed")
     assert place("Read aloud") and place("example")
     shot("off")
-    press(p, "On")
+    press(p, "On", last=True)
     saved("actions.enabled", "reader")
     time.sleep(0.3)
     shot("on")
-    press(p, "Off")
+    press(p, "Off", last=True)
     saved("actions.enabled", "")
     press(p, "Close")
     until(lambda: not pid(), "the card stayed")

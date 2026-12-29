@@ -27,8 +27,9 @@ static void pill(rot_canvas *c, rot_shelf_box b) {
 }
 
 static void lit(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
-    if (c->hover == action) {
-        rot_put(c, b, UMBER_FILL, c->m->pressed == action ? 0x1fffffffU : 0x3affffffU, (float)b.h / 2);
+    float glow = rot_glow(c, action) * (c->m->pressed == action ? .5f : 1);
+    if (glow > 0) {
+        rot_put(c, b, UMBER_FILL, rot_mix(0xffffffU, 0x3affffffU, glow), (float)b.h / 2);
     }
 }
 
@@ -36,17 +37,9 @@ static void draw(rot_canvas *c) {
     static const float angles[] = {-2, 5, -9};
     const rot_shelf_model *m = c->m;
     const rot_shelf_layout *l = c->l;
-    for (size_t i = m->count < 3 ? m->count : 3; i-- > 0;) {
-        rot_shadow(c, l->pile[i], 8, 3, 10, 0x79000000U);
-        rot_draw_card(c, i, l->pile[i], (rot_card){.radius = 8, .degrees = angles[i], .place = ROT_CARD_PILE});
-    }
-    rot_put(c, l->badge, UMBER_FILL, blue, 16);
-    label(c, l->badge, c->number, 15, 700);
-    if (!l->rows) {
-        return;
-    }
     for (size_t i = 0; i < l->rows; i++) {
         size_t index = l->first + i;
+        rot_carry_row(c, i);
         bool on = index == l->selected;
         rot_shadow(c, l->cards[i], 8, 3, 10, 0x79000000U);
         rot_draw_card(c, index, l->cards[i],
@@ -54,11 +47,28 @@ static void draw(rot_canvas *c) {
                                  .degrees = rot_lean(&m->items[index]),
                                  .ring = on ? blue : 0,
                                  .place = on ? ROT_CARD_POINTED : ROT_CARD_ROW});
+        rot_sheen(c, index, rot_expand(l->cards[i], -3), 6);
     }
+    rot_carry_none(c);
+    for (size_t i = m->count < 3 ? m->count : 3; i-- > 0;) {
+        if (!i) {
+            rot_carry_newest(c);
+        }
+        rot_shadow(c, l->pile[i], 8, 3, 10, 0x79000000U);
+        rot_draw_card(c, i, l->pile[i], (rot_card){.radius = 8, .degrees = angles[i], .place = ROT_CARD_PILE});
+    }
+    rot_carry_none(c);
+    rot_put(c, l->badge, UMBER_FILL, blue, 16);
+    label(c, l->badge, c->number, 15, 700);
+    if (!l->rows) {
+        return;
+    }
+    rot_carry_open(c);
     pill(c, l->close);
     lit(c, l->close, ROT_SHELF_CLOSE);
     rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 16, l->close.y + 16, pale);
     rot_shadow(c, l->settings, 16, 3, 10, 0x79000000U);
+    rot_carry_bar(c);
     if (l->terms.w) {
         pill(c, l->terms);
         label(c, l->terms, m->terms, 12, 500);
@@ -85,6 +95,7 @@ static void caption(rot_canvas *c, float progress) {
 
 static void button(rot_canvas *c, rot_shelf_box b) {
     pill(c, b);
+    lit(c, b, ROT_SHELF_START_SCROLL);
     rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, pale);
 }
 

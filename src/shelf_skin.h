@@ -3,6 +3,7 @@
 
 #include "shelf_ground.h"
 #include "shelf_images.h"
+#include "shelf_moves.h"
 
 enum { ROT_LOOKS = 8 };
 
@@ -15,7 +16,9 @@ typedef struct rot_canvas {
     umber_cpu *cpu;
     umber_command commands[640];
     uint32_t count;
-    int32_t clip[8]; /* The drag tip, then the rows of the settings card. */
+    int32_t clip[12]; /* The drag tip, then the rows of the settings card, then a sheet that unrolls. */
+    float shift_x, shift_y; /* output pixels that everything is drawn away from its place, */
+    float gone; /* and how much of it is missing, up to 1 */
     const rot_shelf_layout *l;
     const rot_shelf_model *m;
     rot_shelf_images *images;
@@ -47,6 +50,8 @@ typedef struct rot_skin {
     int button_height;
     int fonts, margin, closed, open, start, gap, center, card_width, tail, bar, inset, bar_height;
     int widths[5]; /* of the actions in their order; 0 takes the common width */
+    bool stepped; /* moves in a few hard steps, and never fades */
+    bool sheet; /* the pictures stay on one sheet, which unrolls */
     bool samples; /* the look depends on the brightness beneath its controls */
     void (*layout)(rot_shelf_layout *, const rot_shelf_model *);
     void (*draw)(rot_canvas *);
@@ -61,6 +66,20 @@ const rot_skin *rot_skin_at(size_t index);
 rot_shelf_box rot_place(const rot_shelf_layout *l, int x, int y, int w, int h);
 rot_shelf_box rot_area(int x, int y, int w, int h);
 rot_shelf_box rot_expand(rot_shelf_box b, int d);
+/* What is drawn next belongs to a thing on its way: DX and DY are layout units from its place, SHOW its opacity. */
+void rot_carry(rot_canvas *c, float dx, float dy, float show);
+void rot_carry_none(rot_canvas *c);
+/* What is there only while the pile is open. */
+void rot_carry_open(rot_canvas *c);
+void rot_carry_newest(rot_canvas *c);
+void rot_carry_row(rot_canvas *c, size_t row);
+void rot_carry_bar(rot_canvas *c);
+/* A second colour of what is drawn. rot_put does this to the first one. */
+uint32_t rot_faded(const rot_canvas *c, uint32_t colour);
+/* From 0 to 1, how much ACTION is lit. */
+float rot_glow(const rot_canvas *c, rot_shelf_action action);
+/* A light that passes over picture INDEX in B while its text is being read. */
+void rot_sheen(rot_canvas *c, size_t index, rot_shelf_box b, float radius);
 umber_command *rot_put(rot_canvas *c, rot_shelf_box b, uint16_t kind, uint32_t colour, float radius);
 void rot_label(rot_canvas *c, rot_shelf_box b, const char *text, int px, int weight, uint32_t family, uint32_t colour);
 /* LABEL with its icon, both centred. The icon goes when the box is too narrow. */

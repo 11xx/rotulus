@@ -47,15 +47,22 @@ static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->wide = focus(l, m);
     rot_shelf_motion empty = {0};
     rot_shelf_motion *motion = m->motion ? m->motion : &empty;
+    bool animated = m->moves && !m->still;
     if (motion->actions != l->actions) {
-        *motion = (rot_shelf_motion){.actions = l->actions, .wide = l->wide, .start = m->now - 112};
+        /* The stripes come out of the one that a closed picture has. */
+        *motion = (rot_shelf_motion){
+            .actions = l->actions, .wide = l->wide, .start = m->now - (animated ? 0 : 112), .opening = animated};
+        for (int i = 0; i < n; i++) {
+            motion->origin[i] = 12 * (i + 1) / n;
+        }
     } else if (motion->wide != l->wide) {
         memcpy(motion->origin, motion->edge, sizeof motion->edge);
         motion->wide = l->wide;
-        motion->start = m->now;
+        motion->start = m->still ? m->now - 112 : m->now;
     }
     int64_t elapsed = m->now - motion->start;
     motion->next = elapsed < 112 ? m->now + (elapsed > 96 ? 112 - elapsed : 16) : 0;
+    motion->opening &= motion->next != 0;
     int x = 0;
     for (size_t i = 0; i < l->actions; i++) {
         int far = (int)(i + 1) * zone;
@@ -63,7 +70,7 @@ static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
         if (motion->next) {
             end += (motion->origin[i] - end) * (112 - (int)elapsed) / 112;
             /* Even a reversal mid-glide must expose the entire pointed zone. */
-            if (i < l->wide ? end > far : end < far) {
+            if (!motion->opening && (i < l->wide ? end > far : end < far)) {
                 end = far;
             }
         }
@@ -205,24 +212,20 @@ static uint32_t dye(rot_canvas *c, size_t i, uint32_t newer) {
     return i ? rot_distinct(rgb, newer) : rgb;
 }
 
-static void draw(rot_canvas *c) {
+static void lit(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
+    float glow = rot_glow(c, action);
+    if (glow > 0) {
+        rot_put(c, b, UMBER_FILL, rot_mix(0xffffffU, 0x38ffffffU, glow), 0);
+    }
+}
+
+static void rows(rot_canvas *c, const uint32_t colours[4]) {
     const rot_shelf_layout *l = c->l;
-    uint32_t colours[4] = {0};
-    uint32_t rgb = 0;
-    for (size_t i = 0; i < 4 && i < c->m->count; i++) {
-        rgb = dye(c, i, rgb);
-        colours[i] = rgb;
-        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, rot_paint(rgb), 0);
-    }
-    rot_draw_picture(c, 0, l->pile[0], 0, false);
-    rot_put(c, l->badge, UMBER_FILL, rot_paint(ROT_COAL), 0);
-    rot_label(c, l->badge, c->number, 27, 700, 0, UINT32_MAX);
-    if (!l->rows) {
-        return;
-    }
+    uint32_t rgb = colours[3];
     for (size_t i = 0; i < l->rows; i++) {
         size_t index = l->first + i;
         rgb = index < 4 ? colours[index] : dye(c, index, rgb);
+        rot_carry_row(c, i);
         rot_shelf_box b = l->cards[i];
         if (index == l->selected) {
             stripes(c, rgb);
@@ -232,12 +235,41 @@ static void draw(rot_canvas *c) {
             rot_put(c, beside(b, l->left, 0, 12), UMBER_FILL, rot_paint(rgb), 0);
         }
         rot_draw_picture(c, index, b, 0, false);
+        rot_sheen(c, index, b, 0);
     }
+    rot_carry_none(c);
+}
+
+static void draw(rot_canvas *c) {
+    const rot_shelf_layout *l = c->l;
+    uint32_t colours[4] = {0};
+    uint32_t rgb = 0;
+    size_t count = c->m->count < 4 ? c->m->count : 4;
+    for (size_t i = 0; i < count; i++) {
+        rgb = dye(c, i, rgb);
+        colours[i] = rgb;
+    }
+    rows(c, colours);
+    for (size_t i = 0; i < count; i++) {
+        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, rot_paint(colours[i]), 0);
+    }
+    rot_carry_newest(c);
+    rot_draw_picture(c, 0, l->pile[0], 0, false);
+    rot_carry_none(c);
+    rot_put(c, l->badge, UMBER_FILL, rot_paint(ROT_COAL), 0);
+    rot_label(c, l->badge, c->number, 27, 700, 0, UINT32_MAX);
+    if (!l->rows) {
+        return;
+    }
+    rot_carry_open(c);
     rot_put(c, l->close, UMBER_FILL, rot_paint(ROT_COAL), 0);
+    lit(c, l->close, ROT_SHELF_CLOSE);
     rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, UINT32_MAX);
     if (l->terms.w) {
+        rot_carry_bar(c);
         rot_put(c, l->terms, UMBER_FILL, rot_paint(ROT_COAL), 0);
         rot_label(c, l->terms, c->m->terms, 16, 600, 0, UINT32_MAX);
+        rot_carry_none(c);
     }
 }
 
@@ -258,6 +290,7 @@ static void caption(rot_canvas *c, float progress) {
 static void button(rot_canvas *c, rot_shelf_box b) {
     uint32_t ink = rot_paint(rot_stripe_ink(c->colour));
     rot_put(c, b, UMBER_FILL, rot_paint(c->colour), 0);
+    lit(c, b, ROT_SHELF_START_SCROLL);
     rot_label(c, rot_area(b.x + 6, b.y, 58, b.h), "Scroll", 21, 600, 0, ink);
     rot_icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
 }

@@ -14,7 +14,9 @@
 #include "cli_signals.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "layer_clear.h"
+#include "motion.h"
 #include "presentation-time-client-protocol.h"
+#include "shelf_socket.h"
 
 typedef struct point {
     int64_t x, y;
@@ -31,6 +33,7 @@ enum {
     STRIPS = 4,
     LABEL_WIDTH = 240,
     LABEL_HEIGHT = 32,
+    DIM = 0x68, /* of 255 */
 };
 
 /* All that decides what one output shows, in its own logical coordinates. An empty hole dims everything. */
@@ -41,6 +44,7 @@ typedef struct picture {
     point pointer;
     uint32_t region_width, region_height;
     uint32_t scale;
+    uint32_t dim;
 } picture;
 
 /* The compositor stretches one pixel over each strip, so a move sends geometry and no pixels. */
@@ -50,6 +54,9 @@ typedef struct view {
     ush_layer_surface *label;
     ush_layer_cpu_target *text;
     picture shown;
+    float dim, edges[4]; /* on their way to the opacity and the hole */
+    int64_t stepped;
+    bool moving;
 } view;
 
 struct rot_selector {
@@ -68,6 +75,7 @@ struct rot_selector {
     size_t box_count;
     phase state;
     bool move;
+    bool still; /* the person wants no movement */
     point anchor, tip;
     rot_rect region;
     ush_font_set fonts;
@@ -270,16 +278,36 @@ static picture compose(const rot_selector *s, size_t i) {
     return p;
 }
 
+/* The screen darkens softly, and between boxes the hole glides. A drag follows the hand without delay. */
+static void step(const rot_selector *s, view *v, picture *p) {
+    int64_t now = rot_shelf_now();
+    float ms = s->still ? 1e6f : v->moving ? fminf(50, (float)(now - v->stepped)) : 8;
+    float aims[4] = {(float)p->left, (float)p->top, (float)p->right, (float)p->bottom};
+    bool glide = s->box_count && s->state == HOVER && p->right && v->shown.right;
+    v->stepped = now;
+    v->dim = rot_approach(v->dim, DIM, 1, ms, 32);
+    v->moving = v->dim != (float)DIM;
+    for (int i = 0; i < 4; i++) {
+        v->edges[i] = glide ? rot_approach(v->edges[i], aims[i], .5f, ms, 26) : aims[i];
+        v->moving |= v->edges[i] != aims[i];
+    }
+    p->dim = (uint32_t)lroundf(v->dim);
+    p->left = (int32_t)lroundf(v->edges[0]);
+    p->top = (int32_t)lroundf(v->edges[1]);
+    p->right = (int32_t)lroundf(v->edges[2]);
+    p->bottom = (int32_t)lroundf(v->edges[3]);
+}
+
 static bool same_picture(const picture *a, const picture *b) {
     return a->width == b->width && a->height == b->height && a->left == b->left && a->top == b->top &&
            a->right == b->right && a->bottom == b->bottom && a->labelled == b->labelled &&
            a->pointer.x == b->pointer.x && a->pointer.y == b->pointer.y && a->region_width == b->region_width &&
-           a->region_height == b->region_height && a->scale == b->scale;
+           a->region_height == b->region_height && a->scale == b->scale && a->dim == b->dim;
 }
 
 /* An empty strip stays mapped as one clear pixel. Unmapping it makes Hyprland move the pointer focus and
  * show its own cursor, which a capture would include. */
-static ush_layer_strip_spec strip(int32_t x, int32_t y, int32_t right, int32_t bottom) {
+static ush_layer_strip_spec strip(int32_t x, int32_t y, int32_t right, int32_t bottom, uint32_t dim) {
     if (x >= right || y >= bottom) {
         return (ush_layer_strip_spec){.width = 1, .height = 1, .visible = true};
     }
@@ -288,7 +316,7 @@ static ush_layer_strip_spec strip(int32_t x, int32_t y, int32_t right, int32_t b
         .y = y,
         .width = right - x,
         .height = bottom - y,
-        .rgba = 0x68000000U,
+        .rgba = dim << 24,
         .visible = true,
     };
 }
@@ -407,10 +435,10 @@ static bool draw(rot_selector *s, size_t i, const picture *p) {
     view *v = &s->views[i];
     ush_layer_surface *surface = s->targets[i].surface;
     const ush_layer_strip_spec specs[STRIPS] = {
-        strip(0, 0, p->width, p->top),
-        strip(0, p->bottom, p->width, p->height),
-        strip(0, p->top, p->left, p->bottom),
-        strip(p->right, p->top, p->width, p->bottom),
+        strip(0, 0, p->width, p->top, p->dim),
+        strip(0, p->bottom, p->width, p->height, p->dim),
+        strip(0, p->top, p->left, p->bottom, p->dim),
+        strip(p->right, p->top, p->width, p->bottom, p->dim),
     };
     if (!draw_label(s, i, p) || !place_strips(v, surface, specs) ||
         ush_layer_surface_request_frame(surface) != USH_OK || ush_layer_surface_commit(surface) != USH_OK) {
@@ -423,7 +451,7 @@ static bool draw(rot_selector *s, size_t i, const picture *p) {
 static bool hide(rot_selector *s, size_t i) {
     ush_layer_strip_spec specs[STRIPS];
     for (size_t j = 0; j < STRIPS; j++) {
-        specs[j] = strip(0, 0, 0, 0);
+        specs[j] = strip(0, 0, 0, 0, 0);
     }
     return draw_label(s, i, &(picture){0}) && place_strips(&s->views[i], s->targets[i].surface, specs);
 }
@@ -439,8 +467,11 @@ static bool draw_changes(rot_selector *s) {
         if (ush_layer_surface_frame_pending(surface)) {
             continue;
         }
+        view *v = &s->views[i];
         picture p = compose(s, i);
-        if (!same_picture(&p, &s->views[i].shown) && !draw(s, i, &p)) {
+        step(s, v, &p);
+        /* A step can be too small to see, and the frame it asks for brings the next one. */
+        if ((v->moving || !same_picture(&p, &v->shown)) && !draw(s, i, &p)) {
             return false;
         }
     }
@@ -611,6 +642,7 @@ int rot_select_region(const rot_cli_opts *opts, const rot_config *cfg, char *geo
     if (hook) {
         s->hook = *hook;
     }
+    s->still = !cfg->motion;
     if (cfg->select_slurp || !connect_layer(s)) {
         rot_selector_close(s);
         rot_slurp_status st = rot_cli_resolve_slurp(opts->recent_capture, opts->boxes, geometry, cap, out);

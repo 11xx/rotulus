@@ -14,6 +14,7 @@
 #include "cli_signals.h"
 #include "cli_text.h"
 #include "shelf_settings.h"
+#include "shelf_socket.h"
 #include "text_provider.h"
 
 const char *rot_shelf_text_label(const rot_shelf_text *text) {
@@ -181,6 +182,8 @@ void rot_shelf_text_start(rot_shelf_text *text, const rot_config *cfg) {
         if (*text->pending || text->install) {
             text->notice.state = ROT_TEXT_BUSY;
             text->notice.terms[0] = 0;
+            memcpy(text->reading, text->pending, sizeof text->reading);
+            text->since = rot_shelf_now();
         }
     }
     text->pending[0] = 0;
@@ -214,6 +217,7 @@ void rot_shelf_text_receive(rot_shelf_text *text) {
     }
     close(text->fd);
     text->fd = -1;
+    text->reading[0] = 0;
     while (waitpid(text->pid, NULL, 0) < 0 && errno == EINTR) {
     }
     text->pid = 0;

@@ -243,6 +243,12 @@ static void test_config_defaults_and_keys(void) {
     write_text_file(cfg_tmp, "[select]\ntool = \"other\"\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
 
+    assert(def.motion);
+    write_text_file(cfg_tmp, "[interface]\nmotion = false\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK && !cfg.motion);
+    write_text_file(cfg_tmp, "[interface]\nmotion = \"slow\"\n");
+    assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_ERR_INVALID_ARG);
+
     assert(!strcmp(def.shelf_size, "medium"));
     write_text_file(cfg_tmp, "[shelf]\nsize = \"large\"\n");
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK && !strcmp(cfg.shelf_size, "large"));

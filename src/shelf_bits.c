@@ -63,6 +63,13 @@ static void plate(rot_canvas *c, rot_shelf_box b, int line) {
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     rot_shelf_box w = l->pile[0];
+    for (size_t i = 0; i < l->rows; i++) {
+        rot_carry_row(c, i);
+        bool active = l->first + i == l->selected;
+        plate(c, rot_expand(l->cards[i], active ? 5 : 2), active ? 3 : 2);
+        rot_draw_picture(c, l->first + i, l->cards[i], 0, !active);
+    }
+    rot_carry_none(c);
     for (int i = 2; i > 0; i--) {
         if (l->pile[i].w) {
             rot_put(c, l->pile[i], UMBER_FILL, white, 0);
@@ -85,11 +92,7 @@ static void draw(rot_canvas *c) {
     if (!l->rows) {
         return;
     }
-    for (size_t i = 0; i < l->rows; i++) {
-        bool active = l->first + i == l->selected;
-        plate(c, rot_expand(l->cards[i], active ? 5 : 2), active ? 3 : 2);
-        rot_draw_picture(c, l->first + i, l->cards[i], 0, !active);
-    }
+    rot_carry_bar(c);
     if (l->terms.w) {
         plate(c, l->terms, 2);
         rot_label(c, l->terms, c->m->terms, 18, 400, 0, black);
@@ -174,6 +177,7 @@ const rot_skin rot_bits = {
     .sample = sample,
     .faces = {{.data = fonts_Jersey15_Regular_ttf, .size = sizeof fonts_Jersey15_Regular_ttf, .weight = 400}},
     .fonts = 1,
+    .stepped = true,
     .margin = 9,
     .closed = 196,
     .open = 720,

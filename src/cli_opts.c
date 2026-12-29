@@ -212,7 +212,7 @@ void rot_cli_print_usage(void) {
          "    Set shelf.skin to spines (default), pills, one-bit, roll, liquid-glass or water.\n"
          "    In spines, shelf.colour is auto or the #RRGGBB the other colours derive from.\n"
          "    shelf.size is small, medium (default) or large.\n"
-         "    Set shelf.hint to false to hide the drag tip.\n"
+         "    Set shelf.hint to false to hide the drag tip, and interface.motion to false to stop all movement.\n"
          "    The Settings button on the open pile changes all of this, and what is copied and kept.\n"
          "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
          "  rotulus recent list|clear [--json]\n"

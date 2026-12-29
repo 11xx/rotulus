@@ -43,6 +43,7 @@ typedef struct shelf {
     rot_shelf_result result;
     rot_shelf_hint hint;
     rot_shelf_motion motion;
+    rot_shelf_moves moves;
     rot_shelf_ground ground;
     rot_shelf_settings settings;
     rot_item *items;
@@ -127,6 +128,7 @@ static bool refresh(shelf *s) {
         const rot_item *next = &items[model.selected];
         s->heir |= strcmp(next->id, open) && strcmp(rot_item_string(next, "replaces"), open);
     }
+    s->moves.leaving &= !s->bus.pile;
     s->alone &= !s->bus.pile || !n;
     s->unseen &= s->alone;
     s->bus.pile = false;
@@ -193,7 +195,7 @@ static bool same_output(const ush_layer_output_info *a, const ush_layer_output_i
 
 /* Rows can move beneath a resting pointer. Pictures stay closed beside an open settings card. */
 static void aim(shelf *s, int left, int top) {
-    if (!s->collapse && !s->dragging && !s->settings.open) {
+    if (!s->collapse && !s->moves.folding && !s->dragging && !s->settings.open) {
         s->model.selected = s->layout.selected;
         s->hover = rot_shelf_hit(&s->layout, s->pointer_x - left, s->pointer_y - top, &s->model.selected);
         if (s->heir && (s->hover == ROT_SHELF_NONE || s->hover == ROT_SHELF_PILE || s->hover == ROT_SHELF_CLOSE ||
@@ -202,6 +204,21 @@ static void aim(shelf *s, int left, int top) {
         }
     } else if (s->heir) {
         s->model.selected = ROT_SHELF_NO_ROW;
+    }
+}
+
+/* A capture may be running where a movement would pass. Then everything is in its place at once. */
+static void move(shelf *s) {
+    rot_shelf_moves *v = &s->moves;
+    s->model.moves = v;
+    s->model.still = !s->cfg.motion;
+    if (!s->pile.drawn) {
+        v->last = 0;
+    }
+    rot_shelf_move(v, &s->layout, &s->model, s->model.now);
+    if (s->pile.target.surface && rot_shelf_passes(&s->bus, &s->pile, &s->layout)) {
+        s->model.still = true;
+        rot_shelf_move(v, &s->layout, &s->model, s->model.now);
     }
 }
 
@@ -243,7 +260,9 @@ static bool arrange(shelf *s) {
     s->model.now = rot_shelf_now();
     s->model.text_reporting = s->text.notice.state >= ROT_TEXT_BUSY;
     s->model.pressed = s->pressed;
-    s->model.departure = s->cfg.shelf_hint ? s->hint.departure : 1;
+    s->model.departure = !s->cfg.shelf_hint ? 1 : s->cfg.motion || s->hint.departure <= 0 ? s->hint.departure : 1;
+    s->model.reading = s->text.notice.state == ROT_TEXT_BUSY && *s->text.reading ? s->text.reading : NULL;
+    s->model.reading_since = s->text.since;
     s->model.result = &s->result;
     s->model.text = rot_shelf_text_label(&s->text);
     s->model.size = s->cfg.shelf_size;
@@ -272,11 +291,13 @@ static bool arrange(shelf *s) {
     s->model.first = s->layout.first;
     s->model.standing = s->layout.rows && !s->settings.open ? s->layout.height : 0;
     if (!v->target.surface) {
+        move(s);
         ush_layer_rect bounds = {.x = left, .y = top, .width = w, .height = h};
         return rot_shelf_view_open(&s->layer, v, &output, bounds, "rotulus-shelf");
     }
     v->left = left;
     v->top = top;
+    move(s);
     return ush_layer_surface_request_geometry(v->target.surface, left, top, (uint32_t)w, (uint32_t)h) == USH_OK;
 }
 
@@ -307,20 +328,58 @@ static void leave(shelf *s) {
     s->settings.open = s->text.survey = s->model.expanded = false;
     s->model.selected = ROT_SHELF_NO_ROW;
     s->collapse = 0;
+    s->moves = (rot_shelf_moves){0};
     s->dirty = true;
+}
+
+static void close_settings(shelf *s) {
+    s->settings.open = s->text.survey = false;
+    if (!s->cfg.text_ask_download) {
+        rot_shelf_text_reset(&s->text); /* Only the card offers an installation then. */
+    }
+    s->aim = true;
+    if (s->alone) {
+        leave(s);
+    }
+}
+
+static void collapse(shelf *s) {
+    s->model.expanded = false;
+    s->model.selected = ROT_SHELF_NO_ROW;
+    s->model.first = 0;
+    rot_shelf_images_rest(&s->images);
+    if (s->text.fd < 0 && !*s->text.pending) {
+        s->text.notice = (rot_shelf_text_notice){0};
+    }
+    s->release = rot_shelf_now() + ROT_WARM_MS;
+}
+
+/* What goes away does so once it cannot be seen. */
+static bool faded(const shelf *s, float value) {
+    return value <= 0 || !s->cfg.motion || !s->pile.drawn;
+}
+
+static void settle(shelf *s) {
+    rot_shelf_moves *v = &s->moves;
+    if (v->folding && faded(s, v->open)) {
+        v->folding = false;
+        collapse(s);
+        s->dirty = true;
+    }
+    if (v->closing && faded(s, v->panel)) {
+        v->closing = false;
+        close_settings(s);
+        s->dirty = true;
+    }
+    if (v->leaving && faded(s, v->whole)) {
+        leave(s);
+    }
 }
 
 static void toggle_settings(shelf *s) {
     s->dirty = true;
     if (s->settings.open) {
-        s->settings.open = s->text.survey = false;
-        if (!s->cfg.text_ask_download) {
-            rot_shelf_text_reset(&s->text); /* Only the card offers an installation then. */
-        }
-        s->aim = true;
-        if (s->alone) {
-            leave(s);
-        }
+        s->moves.closing = !s->moves.closing;
         return;
     }
     reload(s);
@@ -352,7 +411,7 @@ static void start_program(shelf *s, rot_shelf_action action, const rot_item *ite
 
 static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     if (action == ROT_SHELF_CLOSE) {
-        leave(s);
+        s->moves.leaving = s->dirty = true;
         return;
     }
     if (action == ROT_SHELF_SETTINGS) {
@@ -410,7 +469,7 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
 /* True if the card took the event. */
 static bool on_card(shelf *s, const ush_layer_pointer_event *ev, int x, int y) {
     rot_shelf_settings *st = &s->settings;
-    bool over = st->open && !s->pressed && rot_shelf_inside(s->layout.panel, x, y);
+    bool over = st->open && !s->moves.closing && !s->pressed && rot_shelf_inside(s->layout.panel, x, y);
     if (over != s->on_card) {
         s->on_card = over;
         s->dirty = true;
@@ -434,7 +493,11 @@ static bool on_card(shelf *s, const ush_layer_pointer_event *ev, int x, int y) {
                                                             : ROT_PANEL_RELEASE,
                                               x, y);
     s->hover = ROT_SHELF_NONE;
-    s->dirty |= button || st->pressed.kind || memcmp(&before.box, &st->hover.box, sizeof before.box);
+    if (memcmp(&before.box, &st->hover.box, sizeof before.box)) {
+        s->moves.near = 0;
+        s->dirty = true;
+    }
+    s->dirty |= button || st->pressed.kind;
     if (kind == ROT_PART_BACK) {
         toggle_settings(s);
     } else if (kind == ROT_PART_READER) {
@@ -451,7 +514,10 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     shelf *s = data;
     if (s->button.view.drawn && ev->surface == s->button.view.target.surface) {
         if (ev->kind == USH_LAYER_POINTER_ENTER) {
+            s->button.over = true;
             ush_layer_set_cursor_shape(s->layer.host, ev->serial, USH_LAYER_CURSOR_POINTER);
+        } else if (ev->kind == USH_LAYER_POINTER_LEAVE) {
+            s->button.over = false;
         } else if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
             rot_shelf_box b = rot_button_box(s->button.view.skin);
             if (!ev->pressed && s->button.pressed && rot_shelf_inside(b, (int)floor(ev->x), (int)floor(ev->y))) {
@@ -477,7 +543,14 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         s->dirty = true;
         return;
     }
+    if (s->moves.leaving) {
+        return;
+    }
     s->collapse = 0;
+    if (s->moves.folding) {
+        s->moves.folding = false;
+        s->dirty = true;
+    }
     if (ev->kind == USH_LAYER_POINTER_ENTER) {
         s->serial = ev->serial;
         s->on_card = false;
@@ -626,11 +699,21 @@ static bool render(shelf *s) {
         clear[n++] = &s->button.view;
     }
     bool ok = rot_shelf_clear(&s->layer, clear, n, &s->bus);
+    if (covered) {
+        s->moves.whole = 0;
+        if (s->layout.travel.w) { /* It may be clear of the capture once it is in its place. */
+            s->layout.travel = (rot_shelf_box){0};
+            s->moves.next = rot_shelf_now();
+        }
+    }
     if (s->unseen) {
         rot_shelf_view_close(v);
     }
-    if (button && !rot_shelf_button_draw(&s->button.view, s->button.colour >> 8, &s->button.ground)) {
-        return false;
+    if (button) {
+        rot_shelf_button_move(&s->button, !s->cfg.motion, rot_shelf_now());
+        if (!rot_shelf_button_draw(&s->button)) {
+            return false;
+        }
     }
     rot_shelf_reply(&s->bus, ok);
     return true;
@@ -649,6 +732,12 @@ static int timeout_ms(const shelf *s) {
         int64_t next =
             s->motion.next && (!s->hint.next || s->motion.next < s->hint.next) ? s->motion.next : s->hint.next;
         ms = deadline(ms, next - rot_shelf_now());
+    }
+    if (!s->early && s->moves.next) {
+        ms = deadline(ms, s->moves.next - rot_shelf_now());
+    }
+    if (s->button.view.drawn && s->button.next) {
+        ms = deadline(ms, s->button.next - rot_shelf_now());
     }
     if (s->button.colour_due) {
         ms = deadline(ms, s->button.colour_due - rot_shelf_now());
@@ -793,6 +882,10 @@ static int loop(shelf *s) {
             s->motion.next = 0;
             s->dirty = true;
         }
+        if (s->moves.next && ((used && !s->moves.paced) || rot_shelf_now() >= s->moves.next)) {
+            s->moves.next = 0;
+            s->dirty = true;
+        }
         s->dirty |= rot_ground_finish(&s->ground);
         rot_ground_finish(&s->button.ground);
         if (s->refused && !s->child) {
@@ -807,15 +900,12 @@ static int loop(shelf *s) {
         }
         if (s->collapse && rot_shelf_now() >= s->collapse) {
             s->collapse = 0;
-            s->model.expanded = false;
-            s->model.selected = ROT_SHELF_NO_ROW;
-            s->model.first = 0;
-            rot_shelf_images_rest(&s->images);
-            if (s->text.fd < 0 && !*s->text.pending) {
-                s->text.notice = (rot_shelf_text_notice){0};
-            }
-            s->release = rot_shelf_now() + ROT_WARM_MS;
+            s->moves.folding = s->model.expanded;
             s->dirty = true;
+        }
+        settle(s);
+        if (s->done) {
+            break;
         }
         if (s->release && rot_shelf_now() >= s->release) {
             s->release = 0;
@@ -843,6 +933,7 @@ static int loop(shelf *s) {
         if (s->bus.configure) {
             s->bus.configure = s->unseen = false;
             s->collapse = 0;
+            s->moves.folding = s->moves.closing = s->moves.leaving = false;
             s->model.expanded = true;
             if (s->settings.open) {
                 reload(s);

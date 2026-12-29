@@ -1,5 +1,7 @@
 #include "overlay.h"
+#include "motion.h"
 #include "overlay_geom.h"
+#include "shelf_socket.h"
 
 #include <poll.h>
 #include <stdlib.h>
@@ -25,6 +27,9 @@ struct rot_overlay {
     uint32_t locked_rgba;
     uint32_t lost_rgba;
     bool locked;
+    uint32_t shown, from, aim; /* colours of the strips */
+    int64_t since; /* when the fade began, or 0 */
+    bool still;
     bool read_prepared;
     bool failed;
 };
@@ -189,7 +194,7 @@ static rot_status init_overlay_layer(rot_overlay *ov) {
 }
 
 rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint32_t border_width, uint32_t locked_rgba,
-                            uint32_t lost_rgba, rot_overlay **out) {
+                            uint32_t lost_rgba, bool still, rot_overlay **out) {
     if (out == NULL || border_width == 0U || local_region.width == 0U || local_region.height == 0U) {
         return ROT_ERR_INVALID_ARG;
     }
@@ -204,6 +209,10 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
     ov->locked_rgba = locked_rgba;
     ov->lost_rgba = lost_rgba;
     ov->locked = true;
+    ov->still = still;
+    ov->aim = rot_overlay_strip_rgba(locked_rgba);
+    ov->from = ov->shown = still ? ov->aim : ov->aim & 0xFFFFFFU;
+    ov->since = still ? 0 : rot_shelf_now();
 
     rot_status st = init_overlay_layer(ov);
     if (st != ROT_OK) {
@@ -211,7 +220,7 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
         return st;
     }
 
-    uint32_t strip_rgba = rot_overlay_strip_rgba(locked_rgba);
+    uint32_t strip_rgba = ov->shown;
     size_t out_count = ush_layer_output_count(ov->layer);
     if (output_name != NULL && output_name[0] != '\0') {
         ush_layer_output_info primary = {0};
@@ -252,16 +261,13 @@ rot_status rot_overlay_open(const char *output_name, rot_rect local_region, uint
 }
 
 rot_status rot_overlay_open_region(rot_rect global_region, uint32_t border_width, uint32_t locked_rgba,
-                                   uint32_t lost_rgba, rot_overlay **out) {
-    return rot_overlay_open(NULL, global_region, border_width, locked_rgba, lost_rgba, out);
+                                   uint32_t lost_rgba, bool still, rot_overlay **out) {
+    return rot_overlay_open(NULL, global_region, border_width, locked_rgba, lost_rgba, still, out);
 }
 
-void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
-    if (ov == NULL || ov->failed || ov->locked == locked || ov->output_count == 0U) {
-        return;
-    }
-    ov->locked = locked;
-    uint32_t rgba = rot_overlay_strip_rgba(locked ? ov->locked_rgba : ov->lost_rgba);
+/* The compositor stretches one pixel over each strip, so a step sends four pixels. */
+static void paint(rot_overlay *ov, uint32_t rgba) {
+    ov->shown = rgba;
     for (size_t i = 0; i < ov->output_count; ++i) {
         rot_overlay_output *slot = &ov->outputs[i];
         for (size_t j = 0; j < slot->strip_count; ++j) {
@@ -283,9 +289,47 @@ void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
     }
 }
 
+enum { FADE_MS = 160, FADE_STEP_MS = 12 };
+
+static void fade(rot_overlay *ov) {
+    if (ov->since == 0) {
+        return;
+    }
+    float part = fminf(1, (float)(rot_shelf_now() - ov->since) / (float)FADE_MS);
+    uint32_t rgba = rot_mix(ov->from, ov->aim, part * (2 - part));
+    if (rgba != ov->shown) {
+        paint(ov, rgba);
+    }
+    if (part >= 1) {
+        ov->since = 0;
+    }
+}
+
+void rot_overlay_set_locked(rot_overlay *ov, bool locked) {
+    if (ov == NULL || ov->failed || ov->locked == locked || ov->output_count == 0U) {
+        return;
+    }
+    ov->locked = locked;
+    ov->aim = rot_overlay_strip_rgba(locked ? ov->locked_rgba : ov->lost_rgba);
+    if (ov->still) {
+        paint(ov, ov->aim);
+        return;
+    }
+    ov->from = ov->shown;
+    ov->since = rot_shelf_now();
+}
+
+int rot_overlay_timeout(const rot_overlay *ov) {
+    return ov != NULL && ov->since != 0 && !ov->failed ? FADE_STEP_MS : -1;
+}
+
 int rot_overlay_prepare_poll(rot_overlay *ov, short *out_events) {
     if (ov == NULL || ov->layer == NULL || ov->failed || ov->output_count == 0U || out_events == NULL ||
         ov->read_prepared) {
+        return -1;
+    }
+    fade(ov);
+    if (ov->failed) {
         return -1;
     }
     ush_status pst = USH_OK;

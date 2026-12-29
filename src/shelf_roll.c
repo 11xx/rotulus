@@ -64,6 +64,7 @@ static void slip(rot_canvas *c, rot_shelf_box b) {
 
 static void actions(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
+    rot_carry_bar(c);
     if (l->actions) {
         slip(c, l->bar);
     }
@@ -71,11 +72,14 @@ static void actions(rot_canvas *c) {
         rot_shelf_control a = l->controls[i];
         rot_shelf_box b = a.box;
         bool on = c->hover == a.action;
+        float glow = rot_glow(c, a.action);
         if (i) {
             rot_put(c, rot_area(b.x, b.y + 8, 1, 18), UMBER_FILL, 0xff608fb0U, 0);
         }
-        if (on) {
-            rot_put(c, rot_area(b.x + 12, b.y + 28, b.w - 24, 1), UMBER_FILL, red, 0);
+        if (glow > 0) {
+            /* The line is drawn from the middle outwards. */
+            int w = (int)((float)(b.w - 24) * glow);
+            rot_put(c, rot_area(b.x + (b.w - w) / 2, b.y + 28, w, 1), UMBER_FILL, red, 0);
         }
         b.y += c->m->pressed == a.action ? 2 : 0;
         rot_label(c, b, a.label, 17, 400, on ? 0 : 1, on ? red : ink);
@@ -84,6 +88,7 @@ static void actions(rot_canvas *c) {
         slip(c, l->terms);
         rot_label(c, l->terms, c->m->terms, 16, 400, 0, ink);
     }
+    rot_carry_open(c);
     slip(c, l->close);
     rot_label(c, l->close, "×", 20, 400, 0, c->hover == ROT_SHELF_CLOSE ? red : ink);
 }
@@ -91,20 +96,35 @@ static void actions(rot_canvas *c) {
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     rot_shelf_box s = l->pile[1];
+    /* The sheet unrolls from the length it has at rest, and shows only the pictures above the lower rod. */
+    float open = l->rows && c->m->moves ? c->m->moves->open : 1;
+    int hidden = l->rows ? (int)((float)(s.h - 107) * (1 - open)) : 0;
+    s.y += l->top ? 0 : hidden;
+    s.h -= hidden;
     rot_shadow(c, s, 0, 4, 16, 0x69000000U);
     if (l->rows) {
         actions(c);
     }
+    rot_carry_none(c);
     rot_gradient(c, s, 0, edge, vellum)->p[0] = 0;
     rot_gradient(c, rot_area(s.x + 60, s.y, s.w - 60, s.h), 0, vellum & 0xffffffU, edge)->p[0] = 0;
     for (int i = 0; i < 2; i++) {
         rot_put(c, rot_area(i ? s.x + s.w - 6 : s.x + 5, s.y, 1, s.h), UMBER_FILL, 0x591c2aa3U, 0);
     }
+    uint32_t first = c->count;
     for (size_t i = 0; i < (l->rows ? l->rows : 1); i++) {
+        if (l->rows) {
+            rot_carry_row(c, i);
+        } else {
+            rot_carry(c, 0, 0, c->m->moves ? c->m->moves->land : 1);
+        }
         rot_shelf_box b = l->rows ? l->cards[i] : rot_area(s.x + 13, l->top ? 55 : l->height - 135, s.w - 26, 80);
         bool on = l->rows && l->first + i == l->selected;
         rot_put(c, rot_expand(b, 3), UMBER_FILL, 0xfff0faffU, 0);
         rot_draw_picture(c, l->rows ? l->first + i : 0, b, 0, false);
+        if (l->rows) {
+            rot_sheen(c, l->first + i, b, 0);
+        }
         rot_put(c, rot_expand(b, 3), UMBER_BORDER, on ? red : 0xff5c8aa9U, 0)->p[0] = (on ? 3 : .8f) * c->scale;
         if (i) {
             int y = l->top ? b.y - 9 : b.y + b.h + 9;
@@ -119,7 +139,19 @@ static void draw(rot_canvas *c) {
             }
         }
     }
-    rod(c, l->pile[2]);
+    rot_carry_none(c);
+    if (hidden) {
+        c->clip[8] = (int)(roundf((float)(s.x - 4) * c->scale) + c->shift_x);
+        c->clip[9] = (int)roundf((float)s.y * c->scale);
+        c->clip[10] = (int)roundf((float)(s.w + 8) * c->scale);
+        c->clip[11] = (int)roundf((float)s.h * c->scale);
+        for (uint32_t i = first; i < c->count; i++) {
+            c->commands[i].clip = 3;
+        }
+    }
+    rot_shelf_box far = l->pile[2];
+    far.y += l->top ? -hidden : hidden;
+    rod(c, far);
     rod(c, l->pile[0]);
     seal(c, l->badge);
 }
@@ -183,6 +215,7 @@ const rot_skin rot_roll = {
                .weight = 400,
                .family = 1}},
     .fonts = 2,
+    .sheet = true,
     .margin = 21,
     .closed = 234,
     .open = 720,

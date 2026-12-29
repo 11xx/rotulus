@@ -28,6 +28,7 @@ typedef struct rot_config {
     rot_copy_mode capture_copy;
     bool capture_notify;
     bool layers_excluded;
+    bool motion; /* Things of the interface may move. */
     bool shelf_enabled, shelf_hint;
     uint32_t shelf_colour_rgba;
     char shelf_skin[16];

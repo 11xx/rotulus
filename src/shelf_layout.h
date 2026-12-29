@@ -48,6 +48,7 @@ typedef struct rot_shelf_layout {
     float size;
     int width, height, surface_width, surface_height, origin_x, origin_y;
     bool left, top, leaving;
+    rot_shelf_box travel; /* what a movement can pass over, in surface pixels */
     rot_shelf_box pile[3], badge, close, settings, hint, bar, terms, panel;
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[ROT_SHELF_BUTTONS];
@@ -66,11 +67,16 @@ typedef struct rot_shelf_motion {
     int edge[ROT_SHELF_BUTTONS], origin[ROT_SHELF_BUTTONS];
     size_t actions, wide;
     int64_t start, next;
+    bool opening;
 } rot_shelf_motion;
 
 typedef struct rot_shelf_model {
     uint32_t colour_rgba;
     rot_shelf_motion *motion;
+    const struct rot_shelf_moves *moves; /* NULL where nothing moves */
+    bool still; /* the person wants no movement */
+    const char *reading; /* the picture whose text is being read, or NULL */
+    int64_t reading_since;
     int64_t now;
     rot_shelf_action hover;
     bool text_reporting;
