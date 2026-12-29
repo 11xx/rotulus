@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "engine/jxl_encode.h"
 #include "engine/writer.h"
 
 #include <assert.h>
@@ -40,7 +39,8 @@ typedef enum pattern {
 
 enum {
     PATTERN_COUNT = PATTERN_STACKED + 1,
-    MEMORY_LIMIT_KB = 60 * 1024,
+    MEMORY_LIMIT_KB = 600 * 1024,
+    WIDE_MEMORY_LIMIT_KB = 1024 * 1024,
     WIDE = 45000,
 };
 
@@ -130,12 +130,6 @@ static rot_status read_rows(void *context, uint32_t y, uint32_t rows, uint8_t *r
     return ROT_OK;
 }
 
-/* The writer of long pages, whatever the size. */
-static void write_page(const char *path, const rot_row_source *source) {
-    FILE *fp = fopen(path, "w+b");
-    assert(fp != NULL && rot_jxl_encode(fp, &(rot_jxl_job){.source = source}) == ROT_OK && fclose(fp) == 0);
-}
-
 /* Returns the size of the file after titellus has found every pixel in it. */
 static uint64_t check_drawn(const char *path, picture *p) {
     rot_row_source source = {
@@ -145,7 +139,7 @@ static uint64_t check_drawn(const char *path, picture *p) {
         .context = p,
         .read = read_rows,
     };
-    write_page(path, &source);
+    assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
     assert(p->next_row == p->height);
     struct stat st = {0};
     assert(stat(path, &st) == 0);
@@ -223,12 +217,12 @@ static void test_alpha(const char *path) {
 static void test_sizes(const char *path) {
     const uint64_t raw = UINT64_C(1000) * 800U * 3U;
     assert(check_picture(path, PATTERN_FLAT, 0U, 1000U, 800U, false) < 100U);
-    assert(check_picture(path, PATTERN_TILES, 0U, 1000U, 800U, false) < raw / 1000U);
-    assert(check_picture(path, PATTERN_GRADIENT, 0U, 1000U, 800U, false) < raw / 300U);
+    assert(check_picture(path, PATTERN_TILES, 0U, 1000U, 800U, false) < raw / 50U);
+    assert(check_picture(path, PATTERN_GRADIENT, 0U, 1000U, 800U, false) < raw / 150U);
     assert(check_picture(path, PATTERN_NOISE, 2U, 1000U, 800U, false) < raw / 18U);
     assert(check_picture(path, PATTERN_ICONS, 0U, 1000U, 800U, false) < raw / 16U);
-    assert(check_picture(path, PATTERN_GRAIN, 0U, 1000U, 800U, false) < raw * 37U / 100U);
-    assert(check_picture(path, PATTERN_NOISE, 0U, 1000U, 800U, false) < raw * 107U / 100U);
+    assert(check_picture(path, PATTERN_GRAIN, 0U, 1000U, 800U, false) < raw * 42U / 100U);
+    assert(check_picture(path, PATTERN_NOISE, 0U, 1000U, 800U, false) < raw * 113U / 100U);
 }
 
 /* Counts that grow like Fibonacci numbers ask for codes longer than the format has. */
@@ -266,7 +260,7 @@ static void test_level(const char *path) {
     for (size_t i = 0; i < sizeof heights / sizeof *heights; ++i) {
         picture p = draw(PATTERN_ICONS, 0U, 3U, heights[i], false);
         rot_row_source source = {.width = 3U, .height = heights[i], .context = &p, .read = read_rows};
-        write_page(path, &source);
+        assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
         uint8_t head[41];
         FILE *fp = fopen(path, "rb");
         assert(fp != NULL && fread(head, 1U, sizeof head, fp) == sizeof head);
@@ -281,12 +275,11 @@ static void test_level(const char *path) {
     }
 }
 
-/* Groups reach the file before their sizes are known, once they no longer fit in memory together. */
 static void test_large_file(const char *path) {
     assert(check_picture(path, PATTERN_NOISE, 0U, 2100U, 1400U, false) > UINT64_C(8) << 20U);
 }
 
-/* So wide that not even the lowest groups fit in memory beside each other. */
+/* Few rows, but as many pixels as a page has. */
 static void test_wide_page(const char *path) {
     (void)check_picture(path, PATTERN_STACKED, 0U, WIDE, 600U, false);
     (void)check_picture(path, PATTERN_ICONS, 0U, WIDE, 257U, true);
@@ -299,7 +292,7 @@ static rot_status read_blank(void *context, uint32_t y, uint32_t rows, uint8_t *
     return ROT_OK;
 }
 
-/* Low groups would be so many here that libjxl refused the file. */
+/* libjxl refuses files with many more groups than these. */
 static void test_many_groups(const char *path) {
 #if !SANITIZED
     rot_row_source source = {.width = 20481U, .height = 51201U, .read = read_blank};
@@ -318,7 +311,7 @@ static void test_many_groups(const char *path) {
     free(file);
     unlink(path);
 #endif
-    rot_row_source thread = {.width = 1U, .height = 15000000U, .read = read_blank};
+    rot_row_source thread = {.width = 1U, .height = 14000000U, .read = read_blank};
     assert(rot_picture_write(path, ROT_FMT_JXL, &thread) == ROT_OK && unlink(path) == 0);
     rot_row_source too_large = {.width = 65536U, .height = UINT32_MAX, .read = read_blank};
     assert(rot_picture_write(path, ROT_FMT_JXL, &too_large) == ROT_ERR_OVERFLOW);
@@ -383,7 +376,7 @@ static void check_failure(const char *dir, const char *path, uint32_t width, uin
 
 static void test_failures(const char *dir, const char *path) {
     assert(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
-    static const uint32_t shapes[][2] = {{1200U, 6000U}, {1200U, 30000U}, {WIDE, 800U}}; /* titellus writes the first */
+    static const uint32_t shapes[][2] = {{1200U, 6000U}, {1200U, 30000U}, {WIDE, 800U}};
     for (size_t i = 0; i < sizeof shapes / sizeof *shapes; ++i) {
         check_failure(dir, path, shapes[i][0], shapes[i][1], FAIL_READ, ROT_ERR_OVERFLOW);
         check_failure(dir, path, shapes[i][0], shapes[i][1], FAIL_CANCEL, ROT_ERR_CANCELLED);
@@ -391,20 +384,20 @@ static void test_failures(const char *dir, const char *path) {
     }
 }
 
-/* What a page takes does not depend on its size or its content. */
+/* No content takes much more than pages usually do. */
 static void test_memory(const char *path) {
     if (SANITIZED) {
         return;
     }
     for (int turn = 0; turn < 2 * PATTERN_COUNT + 2; ++turn) {
-        const bool wide = turn >= 2 * PATTERN_COUNT; /* few pixels, and still not one for titellus */
+        const bool wide = turn >= 2 * PATTERN_COUNT;
         const int kind = wide ? PATTERN_STACKED : turn / 2;
         const pid_t child = fork();
         assert(child >= 0);
         if (child == 0) {
             picture p = {.kind = (pattern)kind, .unseen = turn % 2 == 0, .width = 2560U, .height = 3500U};
             if (wide) {
-                p.width = turn % 2 == 0 ? 150000U : 4000000U;
+                p.width = turn % 2 == 0 ? 65536U : 4000000U;
                 p.height = turn % 2 == 0 ? 300U : 1U;
             }
             rot_row_source source = {
@@ -414,9 +407,10 @@ static void test_memory(const char *path) {
                 .context = &p,
                 .read = read_rows,
             };
-            write_page(path, &source);
+            assert(rot_picture_write(path, ROT_FMT_JXL, &source) == ROT_OK);
             struct rusage used = {0};
-            if (getrusage(RUSAGE_SELF, &used) != 0 || used.ru_maxrss > MEMORY_LIMIT_KB) {
+            if (getrusage(RUSAGE_SELF, &used) != 0 ||
+                used.ru_maxrss > (wide ? WIDE_MEMORY_LIMIT_KB : MEMORY_LIMIT_KB)) {
                 fprintf(stderr, "pattern %d: %ld kB\n", turn, used.ru_maxrss);
                 _exit(1);
             }

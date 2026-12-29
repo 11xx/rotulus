@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 
 #include "engine/writer.h"
-#include "engine/jxl_encode.h"
 #include "engine/writer_internal.h"
 
 #include <ctype.h>
@@ -18,11 +17,15 @@
 #include <titellus-convert.h>
 #include <unistd.h>
 
-/* titellus makes much smaller files, but holds the whole page and more, above all for one with a very long side. Other
- * pages are written as they are read. */
 enum {
-    TITELLUS_MAX_PIXELS = 32 * 1024 * 1024,
-    TITELLUS_MAX_SIDE = 65536,
+    /* What titellus may take. By default it holds pages of up to 64 Mi pixels whole, and asking the system for so much
+     * memory takes longer than the writing. */
+    WRITER_MEMORY = 256 * 1024 * 1024,
+    WIDE_PAGE = 32768, /* A thread holds hundreds of rows, so that wider pages get only one. */
+    JXL_WIDEST = 65536, /* unless the caller asks for the format, since the memory grows with the width */
+    JXL_GROUP = 256, /* pixels a side */
+    JXL_MAX_SECTIONS = 65536, /* libjxl opens no file with more */
+    JXL_MAX_SIDE = 1 << 30,
 };
 
 rot_status rot_writer_status_from_errno(int err) {
@@ -67,6 +70,17 @@ static bool has_suffix_ci(const char *path, const char *suffix) {
     return true;
 }
 
+static uint64_t jxl_group_count(uint32_t width, uint32_t height, uint32_t side) {
+    return ((uint64_t)width + side - 1U) / side * (((uint64_t)height + side - 1U) / side);
+}
+
+/* True if the format, and the readers in use, can hold a picture of this size. */
+static bool fits_jxl(uint32_t width, uint32_t height) {
+    return width <= JXL_MAX_SIDE && height <= JXL_MAX_SIDE &&
+           jxl_group_count(width, height, JXL_GROUP) + jxl_group_count(width, height, JXL_GROUP * 8U) + 2U <=
+               JXL_MAX_SECTIONS;
+}
+
 rot_image_format rot_picture_format(const char *path, rot_image_format format, const rot_row_source *source) {
     if (path != NULL && strcmp(path, "-") == 0) {
         return ROT_FMT_PNG;
@@ -85,7 +99,7 @@ rot_image_format rot_picture_format(const char *path, rot_image_format format, c
     if (source == NULL || source->width == 0U || source->height == 0U) {
         return ROT_FMT_PNG;
     }
-    return rot_jxl_fits(source->width, source->height) ? ROT_FMT_JXL : ROT_FMT_PNG;
+    return source->width <= JXL_WIDEST && fits_jxl(source->width, source->height) ? ROT_FMT_JXL : ROT_FMT_PNG;
 }
 
 static rot_status resolve_format(const char *path, rot_image_format requested, const rot_row_source *source,
@@ -166,6 +180,7 @@ typedef struct titellus_job {
     uint32_t y0;
     uint32_t height;
     bool composite_white; /* blend alpha over white instead of storing it */
+    uint32_t threads; /* 0 for as many as help */
     FILE *fp;
     /* titellus reads and writes in different threads at the same time, so each has a status of its own. */
     rot_status read, written;
@@ -225,6 +240,8 @@ static rot_status write_with_titellus(titellus_job *job, titellus_writer writer)
     const titellus_options options = {
         .cancelled = job->cancelled != NULL ? ask_cancelled : NULL,
         .cancel_context = job,
+        .memory = WRITER_MEMORY,
+        .threads = job->threads,
     };
     const titellus_sink sink = {.write = take_bytes, .context = job};
     const titellus_status status = writer(&rows, &options, &sink);
@@ -303,11 +320,6 @@ rot_status rot_writer_png_band(const char *path, const rot_row_source *source, u
     return rot_writer_png_band_cancel(path, source, y0, height, composite_white, NULL, NULL);
 }
 
-static bool suits_titellus(const rot_row_source *source) {
-    return (uint64_t)source->width * source->height <= TITELLUS_MAX_PIXELS && source->width <= TITELLUS_MAX_SIDE &&
-           source->height <= TITELLUS_MAX_SIDE;
-}
-
 static rot_status write_jxl_atomic(const char *path, const rot_row_source *source, rot_cancel_fn cancelled,
                                    void *cancel_ctx) {
     if (cancelled != NULL && cancelled(cancel_ctx)) {
@@ -319,13 +331,15 @@ static rot_status write_jxl_atomic(const char *path, const rot_row_source *sourc
     if (st != ROT_OK) {
         return st;
     }
-    if (suits_titellus(source)) {
-        titellus_job job = {
-            .source = source, .height = source->height, .fp = fp, .cancelled = cancelled, .cancel_ctx = cancel_ctx};
-        st = write_with_titellus(&job, titellus_write_rows);
-    } else {
-        st = rot_jxl_encode(fp, &(rot_jxl_job){.source = source, .cancelled = cancelled, .cancel_ctx = cancel_ctx});
-    }
+    titellus_job job = {
+        .source = source,
+        .height = source->height,
+        .threads = source->width > WIDE_PAGE ? 1U : 0U,
+        .fp = fp,
+        .cancelled = cancelled,
+        .cancel_ctx = cancel_ctx,
+    };
+    st = write_with_titellus(&job, titellus_write_rows);
     return commit_temp_file(fp, tmp_path, path, st, cancelled, cancel_ctx);
 }
 

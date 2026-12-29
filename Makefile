@@ -91,10 +91,7 @@ ENGINE_OBJS := $(patsubst %.c,build/obj/%.o,$(ENGINE_SRCS) src/image.c)
 SCENES_OBJS := $(patsubst %.c,build/obj/%.o,$(SCENES_CORE_SRCS)) $(ENGINE_OBJS)
 
 LIB_BASE_SRCS = src/image.c
-LIB_IO_SRCS = src/engine/writer.c src/engine/prefix_code.c \
-	src/engine/jxl_encode.c src/engine/jxl_group.c src/engine/jxl_predict.c src/engine/jxl_difference.c \
-	src/engine/jxl_match.c src/engine/jxl_tree.c src/engine/jxl_ans.c src/engine/jxl_entropy.c \
-	src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
+LIB_IO_SRCS = src/engine/writer.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
 LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
 	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
 	src/engine/page_match.c

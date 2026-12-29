@@ -235,9 +235,11 @@ static void test_format_selection(const char *dir) {
     assert(rot_picture_format("page.png", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
     assert(rot_picture_format("-", ROT_FMT_AUTO, &small_rgb) == ROT_FMT_PNG);
 
-    rot_row_source wide = {.width = 4000000U, .height = 100U};
+    rot_row_source wide = {.width = 65536U, .height = 100U};
+    rot_row_source too_wide = {.width = 65537U, .height = 100U};
     rot_row_source too_large = {.width = 65536U, .height = 4000000U};
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &wide) == ROT_FMT_JXL);
+    assert(rot_picture_format(NULL, ROT_FMT_AUTO, &too_wide) == ROT_FMT_PNG);
     assert(rot_picture_format(NULL, ROT_FMT_AUTO, &too_large) == ROT_FMT_PNG);
 
     /* Extensionless ROT_FMT_AUTO actually writes JXL, which opens again at any width. */
@@ -254,7 +256,7 @@ static void test_format_selection(const char *dir) {
     assert(png_sig_cmp(sig, 0U, 8U) != 0);
 
     static const uint32_t widths[] = {65537U, 300000U, 1000000U};
-    static const rot_image_format formats[] = {ROT_FMT_AUTO, ROT_FMT_PNG};
+    static const rot_image_format formats[] = {ROT_FMT_JXL, ROT_FMT_PNG};
     for (size_t i = 0; i < 6U; ++i) {
         const uint32_t w = widths[i / 2U];
         uint8_t *px = make_pattern(w, 3U, true);
@@ -1043,10 +1045,9 @@ static void wait_child_ok(pid_t pid, const char *path) {
 }
 
 static void test_peak_memory(const char *dir) {
-    /* Encoder budget is 60 MiB in plain builds (leaving 40 MiB for the live page under 100 MiB). titellus holds all
-     * of the pages that it gets, of which 900x28000 is nearly the largest. */
+    /* A JPEG XL file takes the same however long the page is. A PNG leaves 40 MiB for the live page under 100 MiB. */
     long cap_kb = 60L * 1024L;
-    long whole_page_kb = 400L * 1024L;
+    long jxl_cap_kb = 300L * 1024L;
     char p1[2048];
     char p2[2048];
     char p3[2048];
@@ -1055,12 +1056,12 @@ static void test_peak_memory(const char *dir) {
     /* Balance the seven forked checks across two lanes (at most two children active at once). */
     assert(snprintf(p1, sizeof p1, "%s/mem_900x28000.jxl", dir) < (int)sizeof p1);
     assert(snprintf(p2, sizeof p2, "%s/mem_2500x40000.jxl", dir) < (int)sizeof p2);
-    pid_t lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 28000U, whole_page_kb, false);
-    pid_t lane_b = spawn_peak_memory(p2, ROT_FMT_JXL, 2500U, 40000U, cap_kb, false);
+    pid_t lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 28000U, jxl_cap_kb, false);
+    pid_t lane_b = spawn_peak_memory(p2, ROT_FMT_JXL, 2500U, 40000U, jxl_cap_kb, false);
     wait_child_ok(lane_a, p1);
 
     assert(snprintf(p1, sizeof p1, "%s/mem_900x40000.jxl", dir) < (int)sizeof p1);
-    lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 40000U, cap_kb, false);
+    lane_a = spawn_peak_memory(p1, ROT_FMT_JXL, 900U, 40000U, jxl_cap_kb, false);
     wait_child_ok(lane_a, p1);
 
     assert(snprintf(p3, sizeof p3, "%s/mem_900x5000.jxl", dir) < (int)sizeof p3);
