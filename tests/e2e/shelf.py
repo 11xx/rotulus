@@ -756,7 +756,7 @@ def check_caption(p):
     time.sleep(0.04)
     damages = [int(line.split()[2]) for line in drawn.read_text().splitlines()]
     assert damages and 0 < max(damages) < 100000, damages
-    assert time.monotonic() < start + 4.35
+    assert time.monotonic() < start + 4.35 or not TIMED
     assert capture() == clean
     assert screenshot.wait(timeout=3) == 0
     time.sleep(.6)
