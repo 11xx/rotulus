@@ -141,7 +141,7 @@ static void assert_doc_equal(const uint8_t *got, uint32_t gw, uint32_t gh, const
     }
 }
 
-/* Rule 1: identical frame -> ROT_PAGE_SAME. */
+/* Identical frame -> ROT_PAGE_SAME. */
 static void test_rule1_same(void) {
     synth_doc d = make_rich_doc(240, 480, 11, 16);
     rot_page *page = NULL;
@@ -169,7 +169,7 @@ static void test_rule1_same(void) {
     doc_free(&d);
 }
 
-/* Rule 2: two identical places must not be guessed; continuity may settle it, jump holds. */
+/* Two identical places must not be guessed; continuity may settle it, jump holds. */
 static void test_rule2_ambiguity_and_continuity(void) {
     synth_doc d = make_rich_doc(240, 900, 22, 16);
     /* Copy [0..220) to [600..820) so two regions are pixel-identical. */
@@ -207,7 +207,7 @@ static void test_rule2_ambiguity_and_continuity(void) {
     doc_free(&d);
 }
 
-/* Rule 3 & 5: fractional movement + noise -> approximate matching & blending; averaged flag set. */
+/* Fractional movement + noise -> approximate matching & blending; averaged flag set. */
 static void test_rule3_approximate_video(void) {
     synth_doc d = make_rich_doc(240, 700, 33, 12);
     rot_page *page = NULL;
@@ -260,7 +260,7 @@ static void test_rule3_approximate_video(void) {
     doc_free(&d);
 }
 
-/* Rule 4 & 8: LOST, recovery, blank views, BROKEN, JOINED, finish layout & bars. */
+/* LOST, recovery, blank views, BROKEN, JOINED, finish layout & bars. */
 static void test_rule4_and_rule8_lost_broken_joined(void) {
     synth_doc d = make_rich_doc(240, 1200, 44, 12);
     synth_doc blank = doc_alloc(240, 200);
@@ -293,14 +293,12 @@ static void test_rule4_and_rule8_lost_broken_joined(void) {
     assert(rot_page_add(page, &p1a, &s) == ROT_OK && s.event == ROT_PAGE_LOST);
     assert(rot_page_add(page, &p1b, &s) == ROT_OK && s.event == ROT_PAGE_BROKEN && s.part == 1);
 
-    /* Scroll back to bridge Part 0 [0..350) and Part 1 [500..740): bridge at y = 320? No, 320..520 bridges both! */
-    rot_frame bridge = doc_view(&d, 0, 320, 240, 200);
-    /* Wait: 320..520 overlaps Part 0 by 30 px (320..350) and Part 1 by 20 px (500..520). Use 270 then 360 to ensure >=10% overlap. */
+    /* Scroll back to join Part 0 [0..350) and Part 1 [500..740). A view must overlap each by a tenth, so Part 0 grows
+     * first. */
     rot_frame ext0 = doc_view(&d, 0, 230, 240, 200); /* Part 0 now [0..430) */
     assert(rot_page_add(page, &ext0, &s) == ROT_OK && s.event == ROT_PAGE_FOLLOWED && s.part == 0 && s.y == 230);
-    rot_frame bridge2 = doc_view(&d, 0, 360, 240, 200); /* [360..560): 70 px on Part 0, 60 px on Part 1! */
+    rot_frame bridge2 = doc_view(&d, 0, 360, 240, 200); /* [360..560): 70 px on Part 0, 60 px on Part 1 */
     assert(rot_page_add(page, &bridge2, &s) == ROT_OK && s.event == ROT_PAGE_JOINED && s.part == 0 && s.y == 360);
-    (void)bridge;
 
     /* Now create a genuine separate Part 2 at y = 900, 940 to test finish with bars. */
     rot_frame p2a = doc_view(&d, 0, 900, 240, 200);
@@ -351,7 +349,7 @@ static void test_rule4_and_rule8_lost_broken_joined(void) {
     doc_free(&d);
 }
 
-/* Rule 5: faded edges on top and bottom are removed by middle-of-view quality. */
+/* Faded edges on top and bottom are removed by middle-of-view quality. */
 static void test_rule5_faded_edges(void) {
     synth_doc d = make_rich_doc(240, 800, 55, 8);
     rot_page *page = NULL;
@@ -399,7 +397,7 @@ static void test_rule5_faded_edges(void) {
     doc_free(&d);
 }
 
-/* Rule 6: fixed header, fixed footer (step < footer height), floating button, resting pointer, blank margin. */
+/* Fixed header, fixed footer (step < footer height), floating button, resting pointer, blank margin. */
 static void test_rule6_fixed_elements(void) {
     synth_doc d = make_rich_doc(256, 900, 66, 24);
     rot_page *page = NULL;
@@ -486,7 +484,7 @@ static void test_rule6_fixed_elements(void) {
     doc_free(&d);
 }
 
-/* Rule 7: animation, late-loading picture, and text fading in neither break nor trigger fixed cells. */
+/* Animation, late-loading picture, and text fading in neither break nor trigger fixed cells. */
 static void test_rule7_inplace_changes(void) {
     synth_doc d = make_rich_doc(240, 500, 77, 16);
     /* Put a blank placeholder at [80..160) x [80..140) initially, and prepare a rich patch for late load. */
@@ -557,7 +555,7 @@ static void test_rule7_inplace_changes(void) {
     doc_free(&d);
 }
 
-/* Rule 8 & 9: 2D unseen corners -> has_unseen == true; real disk spill error leaves capture usable. */
+/* 2D unseen corners -> has_unseen == true; real disk spill error leaves capture usable. */
 static void test_rule9_errors_and_unseen(void) {
     synth_doc d = make_rich_doc(400, 1200, 88, 10);
 

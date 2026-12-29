@@ -11,8 +11,9 @@ For compatibility, `rotulus snip` accepts the same capture options and always ta
 ## Subcommands
 
 - `shot` takes a picture without offering Scroll. It never finishes a scroll. See [file output](#configuration-and-output-naming) for destinations and formats.
-- `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
+- `text` reads a recent capture, a PNG or a lossless JPEG XL file, lists text providers and enables a selected offer.
 - `shelf` opens the corner pile of recent pictures.
+- `settings` opens the settings card of the [shelf](#capture-shelf).
 - `recent` lists, saves, copies, protects and removes temporary pictures.
 - `actions` lists the buttons that other programs offer for a picture. `actions run ID [PICTURE]` starts one. See [actions of other programs](#actions-of-other-programs).
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
@@ -28,7 +29,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 ## Exit Statuses
 
 - `0`: completed cleanly.
-- `1`: idle (for `status`, `finish`, `cancel`) or missing required runtime capability (for `doctor`).
+- `1`: idle (for `status`, `finish`, `cancel`), a missing required runtime capability (for `doctor`), or a program that failed within two seconds (for `actions run`).
 - `2`: validation, configuration, or fatal I/O error before a usable picture could be written (including missing explicit `--config` or `ROTULUS_CONFIG` file, missing `slurp` binary in `PATH` when required, nonpositive dimensions or overflowing values in `--geometry`, inapplicable subcommand flags, `--strip-max-height < 64`, `--foreground --duration`, `--ready-file`, `--no-session` or `-o -` in detached mode, outputs that meet, `--format jxl -o -`, or `unmark` targeting its own input). Also returned when standard output could not be written, even if the work itself was done.
 - `3`: starting a `--foreground` or `--duration` scroll capture while another live global session is active (unless `--no-session` is passed). For `text`, [no reader is ready](#recognizing-text).
 - `4`: incomplete capture saved after a late error (such as a change of output mode, position or scale, out-of-space `no-space`, cache spill I/O failure, or memory exhaustion) occurring after at least one frame was captured. Also returned when the picture was written but the strips or the result JSON could not be: the picture stays. If the strips failed, `strips` is empty and an earlier set in the folder stays as it was. A set replaces all of an earlier one, even when that had more strips. If only the result JSON failed, the strips and `strips.json` stay, and `--json` lists them. Everything captured before the error is written to the output path, optional strips and result JSON are written with an additive `error` object, and the reason is printed to standard error. For `text`, the reading failed.
@@ -44,7 +45,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell, subsurfaces or Wayland presentation feedback is unavailable.
 - `[interface]` sets `motion` (default `true`). With `false` the pile, its settings card, the Scroll button, the region selector and the border of a scroll change at once instead of moving or fading.
 - `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot or scroll and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`). The pile and Scroll button use `skin = "spines"` by default. The other looks are `"pills"`, `"one-bit"`, `"roll"`, `"liquid-glass"` and `"water"`. The last two use real glass where the compositor offers it and paint their own background elsewhere. Water reads the brightness of the screen beneath its buttons when the pile opens, when its pictures move and when the Scroll button appears. The reading stays in memory. `size` is `"small"`, `"medium"` (default) or `"large"` and scales the whole pile by 0.8, 1 or 1.25. An output too small to open a large pile gets the medium one. In Spines, `colour` (also `color`) defaults to `"auto"`, which picks a colour from each picture. Set it to a quoted `#RRGGBB` to give the newest picture that colour and derive the others from it. The drag tip appears for four seconds each time the pile opens and pauses under the pointer. Set `hint = false` to hide it. The next capture or `rotulus shelf` applies these settings to an open pile. A choice on the settings card shows at once.
-- `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
+- `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download beside a picture. The settings card always offers it. The CLI always requires explicit enablement.
 - `[actions]` sets `enabled`, a comma-separated string with the ids of [actions](#actions-of-other-programs) that a picture offers. It is empty by default.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
@@ -111,7 +112,7 @@ With the pile enabled, a temporary screenshot or a temporary scroll starts the s
 
 Movements never delay anything. Buttons and pictures work in their final places from the first frame, and the pointer can turn a movement around at any time. Each ends within about half a second, after which nothing is drawn. A picture whose text is being read carries a passing light for at most ten seconds. A capture that a movement would pass over makes the pile clear the screen first, as it does when it stands there, and then shows everything in its final place.
 
-The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `interface.motion`, `actions.enabled` (only while a program offers an action), `capture.copy`, `capture.layers`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. If a reader is being installed or a text is being copied when the card or the pile closes, that goes on unseen, and opening the card again shows how far it is. On a small output it shrinks to fit the width and scrolls with the wheel.
+The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `interface.motion`, `actions.enabled` (only while a program offers an action), `capture.copy`, `capture.layers`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. If a reader is being installed or a text is being copied when the pile or its card closes, that goes on unseen, and opening the card again shows how far it is. On a small output it shrinks to fit the width and scrolls with the wheel.
 
 Other folder asks the desktop portal for a folder in a separate process and falls back to `zenity`. Without a session bus or `zenity` the choice is hidden.
 
@@ -206,7 +207,7 @@ Pass `--no-marks` or set `marks = false` to omit the bars. `rotulus unmark IMAGE
 
 Bars, notifications, launchers and other layer-shell surfaces are part of a picture by default. With `--layers exclude` or `capture.layers = "exclude"`, pictures and scrolls show the window beneath them. `--layers` overrides the setting for one capture. This needs Hyprland with `hyprland-workspace-image-capture-source-v1`, which `rotulus doctor` lists.
 
-Every record says what happened in `layers`: `excluded` means that no overlay is in the picture, and `included` that the picture shows the screen. `exclude` is a wish, and the capture goes ahead either way:
+Every record says what happened in `layers`: `excluded` means that no layer-shell surface is in the picture, and `included` that the picture shows the screen. `exclude` is a wish, and the capture goes ahead either way:
 
 - Where opaque windows of one workspace fill the region, the picture is that of the windows, however much covers them.
 - Where they do not, a single picture shows the windows laid over the screen, unless an overlay lies on a part without an opaque window. A scroll shows the screen.
@@ -222,7 +223,7 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 - `session.json`: atomically written (`temp` + `rename(2)`) session metadata:
 
 ```json
-{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1797804430000, "starttime": 3617465, "layers": "included"}
+{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1800000000000, "starttime": 100000, "layers": "included"}
 ```
 
 - `layers` appears with the phase `"capturing"`, see [overlays](#overlays-on-a-window).
@@ -270,7 +271,7 @@ Transient unplaced frames that later rejoin earlier content continuously are cou
 
 Use `--json` with file-output `shot` or synchronous `scroll` (`--foreground` or `--duration`). It cannot share stdout with `-o -`. Detached captures redirect stdout to `/dev/null`, so they refuse `-o -`. Use `--result-json FILE` for their record.
 
-The emitted `rotulus/capture-1` JSON object carries:
+The emitted `rotulus/capture-1` JSON object looks like this, with the list of strips shortened:
 
 ```json
 {

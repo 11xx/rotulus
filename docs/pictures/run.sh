@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regenerates the README pictures in docs/images (or OUT_DIR) from a real capture inside headless nested Hyprland.
-# Requires Python 3, pangocairo, grim, swaybg, ImageMagick, libwebp's tools, jq, P052 font (gsfonts), and NESTED.
+# Requires Python 3, pangocairo, grim, swaybg, ImageMagick, libwebp's tools, jq, P052 font (gsfonts), and
+# a clone of https://github.com/11xx/umber-gallery beside this one, or NESTED naming its tools/nested-hyprland.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(realpath "$here/../..")

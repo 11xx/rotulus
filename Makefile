@@ -51,7 +51,10 @@ PROTO_XML_COLOR_MGMT = $(WL_PROTO_DIR)/staging/color-management/color-management
 PROTO_XML_XDG_SHELL = $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml
 PROTO_XML_VIEWPORTER = $(WL_PROTO_DIR)/stable/viewporter/viewporter.xml
 PROTO_XML_FRAC_SCALE = $(WL_PROTO_DIR)/staging/fractional-scale/fractional-scale-v1.xml
-NESTED_HYPRLAND ?= $(HOME)/code/umber-gallery/tools/nested-hyprland/run.sh
+# The folder that holds the clones of the sibling projects, also when this is a linked worktree.
+SIBLINGS := $(shell realpath -m "$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo .git)/../..")
+# Hyprland that no monitor shows, for the desktop tests: https://github.com/11xx/umber-gallery
+NESTED_HYPRLAND ?= $(SIBLINGS)/umber-gallery/tools/nested-hyprland/run.sh
 
 PROTO_HDRS = \
 	build/proto/ext-image-capture-source-v1-client-protocol.h \
@@ -518,7 +521,7 @@ shelf-test: build/test_shelf
 
 check-all: shelf-test
 
-UMBER_SHELL_SOURCE ?= $(HOME)/code/umber-shell
+UMBER_SHELL_SOURCE ?= $(SIBLINGS)/umber-shell
 build/shelf:
 	mkdir -p $@
 

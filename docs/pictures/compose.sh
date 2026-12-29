@@ -64,27 +64,6 @@ pids+=($!)
 headers joined bars-page.png &
 pids+=($!)
 
-# The strips side by side, in reading order, sizing the wallpaper dynamically so no strip clips.
-magick strips/strip-*.png -resize 540x -background none -gravity north -extent 580x%[fx:h] +append strips-paper.png
-strips_paper_w=$(magick identify -format %w strips-paper.png)
-strips_paper_h=$(magick identify -format %h strips-paper.png)
-strips_w=$((strips_paper_w + 60))
-if [ "$strips_w" -lt 1800 ]; then
-    strips_w=1800
-fi
-strips_h=$((strips_paper_h + 96))
-wall_w=$(magick identify -format %w wallpaper.png)
-wall_h=$(magick identify -format %h wallpaper.png)
-if [ "$strips_w" -le "$wall_w" ] && [ "$strips_h" -le "$wall_h" ]; then
-    crop_x=$(((wall_w - strips_w) / 2))
-    crop_y=$(((wall_h - strips_h) / 2))
-    magick wallpaper.png -crop "${strips_w}x${strips_h}+${crop_x}+${crop_y}" +repage strips-paper.png \
-        -gravity north -geometry +0+48 -composite strips.png
-else
-    magick wallpaper.png -resize "${strips_w}x${strips_h}^" -gravity center -extent "${strips_w}x${strips_h}" \
-        strips-paper.png -gravity north -geometry +0+48 -composite strips.png
-fi
-still strips "$strips_w" "$strips_h"
 for pid in "${pids[@]}"; do
     wait "$pid"
 done

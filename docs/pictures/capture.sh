@@ -110,7 +110,7 @@ start() {
 
 # The hero: the page scrolls to its end, one picture of the screen per step.
 open_reader plain
-start --format png -o hero-page.png --result-json hero.json --strips-dir strips --strip-max-height 1300
+start --format png -o hero-page.png --result-json hero.json
 frame=0
 while read -r row _; do
     scroll_to $((row * last / 1000))
