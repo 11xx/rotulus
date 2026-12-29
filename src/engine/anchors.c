@@ -1,5 +1,7 @@
 #include "engine/anchors.h"
 
+#include "engine/crew.h"
+
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,15 +363,14 @@ static uint32_t scan_span_scalar(const uint8_t *r0, const uint8_t *r1, uint32_t 
     return n;
 }
 
-static rot_status find_anchors_scalar(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
-                                      rot_anchor_list *out) {
+static rot_status find_anchors_scalar(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask, uint32_t y0,
+                                      uint32_t y1, rot_anchor_list *out) {
     uint32_t width = plane->width;
     uint32_t max_x = width - (ROT_ANCHOR_W - 1U);
-    uint32_t max_y = plane->height - (ROT_ANCHOR_H - 1U);
     const uint8_t *luma = plane->luma;
     uint32_t xs[ROT_SPAN_PIXELS];
 
-    for (uint32_t y = 0; y < max_y; ++y) {
+    for (uint32_t y = y0; y < y1; ++y) {
         const uint8_t *base = luma + (size_t)y * width;
         const uint8_t *r0 = base + (size_t)ROT_CORE_Y0 * width + ROT_CORE_DX;
         const uint8_t *r1 = base + (size_t)ROT_CORE_Y1 * width + ROT_CORE_DX;
@@ -492,15 +493,14 @@ __attribute__((target("avx2"))) static uint32_t scan_span_avx2(const uint8_t *r0
     return n;
 }
 
-static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
-                                    rot_anchor_list *out) {
+static rot_status find_anchors_avx2(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask, uint32_t y0,
+                                    uint32_t y1, rot_anchor_list *out) {
     uint32_t width = plane->width;
     uint32_t max_x = width - (ROT_ANCHOR_W - 1U);
-    uint32_t max_y = plane->height - (ROT_ANCHOR_H - 1U);
     const uint8_t *luma = plane->luma;
     uint32_t xs[ROT_SPAN_PIXELS];
 
-    for (uint32_t y = 0; y < max_y; ++y) {
+    for (uint32_t y = y0; y < y1; ++y) {
         const uint8_t *base = luma + (size_t)y * width;
         const uint8_t *r0 = base + (size_t)ROT_CORE_Y0 * width + ROT_CORE_DX;
         const uint8_t *r1 = base + (size_t)ROT_CORE_Y1 * width + ROT_CORE_DX;
@@ -530,7 +530,55 @@ rot_status rot_anchors_find_level_scalar(const rot_plane *plane, const uint8_t *
     if (plane->width < ROT_ANCHOR_W || plane->height < ROT_ANCHOR_H) {
         return ROT_OK;
     }
-    return find_anchors_scalar(plane, mask, level_mask, out);
+    return find_anchors_scalar(plane, mask, level_mask, 0U, plane->height - (ROT_ANCHOR_H - 1U), out);
+}
+
+enum {
+    ANCHOR_PARTS_MAX = 32,
+};
+
+typedef struct anchor_job {
+    const rot_plane *plane;
+    const uint8_t *mask;
+    uint32_t level_mask;
+    uint32_t rows; /* where an anchor can begin */
+    uint32_t parts;
+    rot_status status[ANCHOR_PARTS_MAX];
+    rot_anchor_list found[ANCHOR_PARTS_MAX];
+} anchor_job;
+
+static void find_anchor_part(void *context, uint32_t part) {
+    anchor_job *job = context;
+    uint32_t y0 = rot_crew_share(job->rows, job->parts, part);
+    uint32_t y1 = rot_crew_share(job->rows, job->parts, part + 1U);
+#if ROT_HAVE_X86_AVX2
+    if (__builtin_cpu_supports("avx2") != 0) {
+        job->status[part] = find_anchors_avx2(job->plane, job->mask, job->level_mask, y0, y1, &job->found[part]);
+        return;
+    }
+#endif
+    job->status[part] = find_anchors_scalar(job->plane, job->mask, job->level_mask, y0, y1, &job->found[part]);
+}
+
+/* Puts the anchors of every part behind each other, so the list is the one that a single pass gives. */
+static rot_status join_anchor_parts(anchor_job *job, rot_anchor_list *out) {
+    size_t total = 0U;
+    rot_status st = ROT_OK;
+    for (uint32_t i = 0U; i < job->parts && st == ROT_OK; ++i) {
+        st = job->status[i];
+        total += job->found[i].count;
+    }
+    if (st == ROT_OK) {
+        st = anchor_list_reserve(out, total);
+    }
+    for (uint32_t i = 0U; i < job->parts; ++i) {
+        if (st == ROT_OK && job->found[i].count > 0U) {
+            memcpy(out->items + out->count, job->found[i].items, job->found[i].count * sizeof *out->items);
+            out->count += job->found[i].count;
+        }
+        rot_anchors_free(&job->found[i]);
+    }
+    return st;
 }
 
 rot_status rot_anchors_find_level(const rot_plane *plane, const uint8_t *mask, uint32_t level_mask,
@@ -542,12 +590,22 @@ rot_status rot_anchors_find_level(const rot_plane *plane, const uint8_t *mask, u
     if (plane->width < ROT_ANCHOR_W || plane->height < ROT_ANCHOR_H) {
         return ROT_OK;
     }
-#if ROT_HAVE_X86_AVX2
-    if (__builtin_cpu_supports("avx2") != 0) {
-        return find_anchors_avx2(plane, mask, level_mask, out);
+    anchor_job job = {
+        .plane = plane,
+        .mask = mask,
+        .level_mask = level_mask,
+        .rows = plane->height - (ROT_ANCHOR_H - 1U),
+    };
+    job.parts = rot_crew_parts((uint64_t)plane->width * plane->height, ANCHOR_PARTS_MAX);
+    job.parts = job.parts < job.rows ? job.parts : job.rows;
+    if (job.parts == 1U) {
+        job.found[0] = *out;
+        find_anchor_part(&job, 0U);
+        *out = job.found[0];
+        return job.status[0];
     }
-#endif
-    return find_anchors_scalar(plane, mask, level_mask, out);
+    rot_crew_run(job.parts, find_anchor_part, &job);
+    return join_anchor_parts(&job, out);
 }
 
 rot_status rot_anchors_find(const rot_plane *plane, const uint8_t *mask, rot_anchor_list *out) {

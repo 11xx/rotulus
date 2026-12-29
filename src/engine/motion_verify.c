@@ -6,6 +6,7 @@
 
 static const double ROT_CORR_THR = 0.60;
 static const float ROT_HUBER_DELTA = 32.0f;
+static const double ROT_NO_TEXTURE = -8.0; /* below every correlation */
 
 enum {
     ROT_MOTION_SUBPIX_POOL = 96,
@@ -417,6 +418,33 @@ static double score_full_boxed(const rot_plane *a, const uint8_t *a_mask, const 
     return score_boxed_masked(a->luma, a_mask, b->luma, b_mask, a->width, g, dx, dy, box, step);
 }
 
+/* Places to score, each of which is a part. */
+typedef struct place_job {
+    const rot_plane *a;
+    const uint8_t *a_mask;
+    const rot_plane *b;
+    const uint8_t *b_mask;
+    uint32_t box;
+    uint32_t blocks;
+    uint32_t count;
+    int32_t x[ROT_MOTION_PLACES];
+    int32_t y[ROT_MOTION_PLACES];
+    double score[ROT_MOTION_PLACES];
+} place_job;
+
+static void score_place(void *context, uint32_t part) {
+    place_job *job = context;
+    job->score[part] =
+        score_full_boxed(job->a, job->a_mask, job->b, job->b_mask, job->x[part], job->y[part], job->box, job->blocks);
+}
+
+static void add_place(place_job *job, int32_t x, int32_t y) {
+    assert(job->count < ROT_MOTION_PLACES);
+    job->x[job->count] = x;
+    job->y[job->count] = y;
+    job->count++;
+}
+
 void rot_motion_refine_int(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
                            const uint8_t *b_mask, int32_t start_x, int32_t start_y, uint32_t start_step,
                            int32_t *out_dx, int32_t *out_dy) {
@@ -429,30 +457,27 @@ void rot_motion_refine_int(const rot_motion_work *w, const rot_plane *a, const u
         int32_t rad = step == start_step ? 2 : 1;
         uint32_t box = step >= 4u ? 4u : (step == 2u ? 2u : 1u);
         uint32_t nblk = step == 1u ? 40u : 32u;
-        int32_t best_x = cx;
-        int32_t best_y = cy;
-        double center_s = score_full_boxed(a, a_mask, b, b_mask, cx, cy, box, nblk);
-        double best_s = center_s >= 0.0 ? center_s : -1.0;
-
+        place_job job = {.a = a, .a_mask = a_mask, .b = b, .b_mask = b_mask, .box = box, .blocks = nblk};
+        add_place(&job, cx, cy);
         for (int32_t ey = -rad; ey <= rad; ey++) {
             int32_t ny = cy + ey * (int32_t)step;
-            if (ny < -max_dy || ny > max_dy) {
-                continue;
-            }
             for (int32_t ex = -rad; ex <= rad; ex++) {
-                if (ex == 0 && ey == 0) {
-                    continue;
-                }
                 int32_t nx = cx + ex * (int32_t)step;
-                if (nx < -max_dx || nx > max_dx) {
-                    continue;
+                bool inside = ny >= -max_dy && ny <= max_dy && nx >= -max_dx && nx <= max_dx;
+                if (inside && (ex != 0 || ey != 0)) {
+                    add_place(&job, nx, ny);
                 }
-                double s = score_full_boxed(a, a_mask, b, b_mask, nx, ny, box, nblk);
-                if (s >= 0.0 && s > best_s) {
-                    best_s = s;
-                    best_x = nx;
-                    best_y = ny;
-                }
+            }
+        }
+        rot_crew_run(job.count, score_place, &job);
+        int32_t best_x = cx;
+        int32_t best_y = cy;
+        double best_s = -1.0;
+        for (uint32_t i = 0; i < job.count; i++) {
+            if (job.score[i] >= 0.0 && job.score[i] > best_s) {
+                best_s = job.score[i];
+                best_x = job.x[i];
+                best_y = job.y[i];
             }
         }
         cx = best_x;
@@ -477,36 +502,6 @@ static rot_motion_eval finish_eval(double x, double y, uint32_t textured, uint32
     res.mean_corr = corr_sum / (double)textured;
     res.rank_score = ((double)agreed / (double)(textured + 2u)) + 0.50 * res.mean_corr;
     return res;
-}
-
-ROT_MOTION_HOT static rot_motion_eval eval_grid_int_nomask(const uint8_t *restrict pa, const uint8_t *restrict pb,
-                                                           uint32_t pw, rot_grid g, int32_t ix, int32_t iy,
-                                                           uint32_t step) {
-    uint32_t textured = 0;
-    uint32_t agreed = 0;
-    double corr_sum = 0.0;
-    for (uint32_t by = 0; by < g.ny; by += step) {
-        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + iy);
-        for (uint32_t bx = 0; bx < g.nx; bx += step) {
-            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
-            rot_block_sums s =
-                sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, ROT_MOTION_BLOCK);
-            double c = 0.0;
-            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
-                textured++;
-                if (c >= ROT_CORR_THR) {
-                    agreed++;
-                }
-                if (c > 0.0) {
-                    corr_sum += c;
-                }
-            }
-        }
-    }
-    return finish_eval((double)ix, (double)iy, textured, agreed, corr_sum, (g.nx + step - 1u) / step,
-                       (g.ny + step - 1u) / step);
 }
 
 static inline rot_block_sums sum_block_frac_inline(const uint8_t *restrict ap, const uint8_t *restrict bp, uint32_t pw,
@@ -542,81 +537,107 @@ static inline rot_block_sums sum_block_frac_inline(const uint8_t *restrict ap, c
     };
 }
 
-/* 8-bit bilinear weights summing to 256 keep interpolation inside uint16_t SIMD lanes. */
-ROT_MOTION_HOT static rot_motion_eval eval_grid_frac_nomask(const uint8_t *restrict pa, const uint8_t *restrict pb,
-                                                            uint32_t pw, rot_grid g, double x, double y, int32_t ix,
-                                                            int32_t iy, uint16_t w00, uint16_t w01, uint16_t w10,
-                                                            uint16_t w11, uint32_t step) {
-    uint32_t textured = 0;
-    uint32_t agreed = 0;
-    double corr_sum = 0.0;
-    for (uint32_t by = 0; by < g.ny; by += step) {
-        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + iy);
-        for (uint32_t bx = 0; bx < g.nx; bx += step) {
-            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
-            rot_block_sums s =
-                sum_block_frac_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, w00, w01, w10, w11);
-            double c = 0.0;
-            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
-                textured++;
-                if (c >= ROT_CORR_THR) {
-                    agreed++;
-                }
-                if (c > 0.0) {
-                    corr_sum += c;
-                }
-            }
+/* A grid of blocks whose correlations are found side by side. A block without texture gets ROT_NO_TEXTURE. */
+typedef struct eval_job {
+    const uint8_t *pa;
+    const uint8_t *a_mask;
+    const uint8_t *pb;
+    const uint8_t *b_mask;
+    uint32_t pw;
+    rot_grid g;
+    int32_t ix;
+    int32_t iy;
+    bool is_frac;
+    /* 8-bit bilinear weights summing to 256 keep interpolation inside uint16_t SIMD lanes. */
+    uint16_t w00;
+    uint16_t w01;
+    uint16_t w10;
+    uint16_t w11;
+    uint32_t step;
+    uint32_t across; /* blocks of a row that count */
+    uint32_t first; /* the row that is done first, as those that count go */
+    uint32_t rows;
+    uint32_t parts;
+    double *corr;
+} eval_job;
+
+static inline void correlate_block(const eval_job *job, uint32_t x_a, uint32_t y_a, uint32_t x_b, uint32_t y_b,
+                                   bool masked, bool is_frac, double *out) {
+    const uint32_t pw = job->pw;
+    const uint8_t *ap = job->pa + (size_t)y_a * pw + x_a;
+    const uint8_t *bp = job->pb + (size_t)y_b * pw + x_b;
+    const uint32_t pad = is_frac ? 1u : 0u;
+    rot_block_sums s = {0};
+    if (!masked ||
+        (rot_motion_rect_mask_clear(job->a_mask, pw, x_a, y_a, ROT_MOTION_BLOCK + pad, ROT_MOTION_BLOCK + pad) &&
+         rot_motion_block24_mask_clear(job->b_mask, pw, x_b, y_b))) {
+        s = !is_frac ? sum_block_int_inline(ap, bp, pw, ROT_MOTION_BLOCK)
+                     : sum_block_frac_inline(ap, bp, pw, job->w00, job->w01, job->w10, job->w11);
+    } else {
+        s = sum_block_masked(job->pa, job->a_mask, job->pb, job->b_mask, pw, x_a, y_a, x_b, y_b, ROT_MOTION_BLOCK,
+                             is_frac, (int32_t)pad, (int32_t)pad, job->w00, job->w01, job->w10, job->w11);
+        if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
+            *out = ROT_NO_TEXTURE;
+            return;
         }
     }
-    return finish_eval(x, y, textured, agreed, corr_sum, (g.nx + step - 1u) / step, (g.ny + step - 1u) / step);
+    if (!eval_block_stats(s, ROT_MOTION_VAR_FLOOR, out)) {
+        *out = ROT_NO_TEXTURE;
+    }
 }
 
-ROT_MOTION_HOT static rot_motion_eval eval_grid_masked(const uint8_t *restrict pa, const uint8_t *restrict a_mask,
-                                                       const uint8_t *restrict pb, const uint8_t *restrict b_mask,
-                                                       uint32_t pw, rot_grid g, double x, double y, int32_t ix,
-                                                       int32_t iy, bool is_frac, int32_t pad_x, int32_t pad_y,
-                                                       uint16_t w00, uint16_t w01, uint16_t w10, uint16_t w11,
-                                                       uint32_t step) {
-    uint32_t aw = ROT_MOTION_BLOCK + (uint32_t)pad_x;
-    uint32_t ah = ROT_MOTION_BLOCK + (uint32_t)pad_y;
+ROT_MOTION_HOT static void correlate_row(const eval_job *job, uint32_t row, double *restrict corr) {
+    uint32_t y_b = job->g.sy + row * job->step * ROT_MOTION_BLOCK;
+    uint32_t y_a = (uint32_t)((int32_t)y_b + job->iy);
+    bool masked = job->a_mask != NULL || job->b_mask != NULL;
+    for (uint32_t i = 0; i < job->across; i++) {
+        uint32_t x_b = job->g.sx + i * job->step * ROT_MOTION_BLOCK;
+        uint32_t x_a = (uint32_t)((int32_t)x_b + job->ix);
+        if (job->is_frac) {
+            correlate_block(job, x_a, y_a, x_b, y_b, masked, true, &corr[i]);
+        } else {
+            correlate_block(job, x_a, y_a, x_b, y_b, masked, false, &corr[i]);
+        }
+    }
+}
+
+static void correlate_rows(void *context, uint32_t part) {
+    const eval_job *job = context;
+    uint32_t end = rot_crew_share(job->rows, job->parts, part + 1u);
+    for (uint32_t r = rot_crew_share(job->rows, job->parts, part); r < end; r++) {
+        correlate_row(job, job->first + r, job->corr + (size_t)r * job->across);
+    }
+}
+
+/* Adds the correlations up block by block, so the sum does not depend on who found them. */
+static rot_motion_eval eval_grid(eval_job *job, double x, double y) {
+    double corr[ROT_MOTION_EVAL_BLOCKS];
+    uint32_t down = (job->g.ny + job->step - 1u) / job->step;
     uint32_t textured = 0;
     uint32_t agreed = 0;
     double corr_sum = 0.0;
-    for (uint32_t by = 0; by < g.ny; by += step) {
-        uint32_t y_b = g.sy + by * ROT_MOTION_BLOCK;
-        uint32_t y_a = (uint32_t)((int32_t)y_b + iy);
-        for (uint32_t bx = 0; bx < g.nx; bx += step) {
-            uint32_t x_b = g.sx + bx * ROT_MOTION_BLOCK;
-            uint32_t x_a = (uint32_t)((int32_t)x_b + ix);
-            rot_block_sums s = {0};
-            if (rot_motion_rect_mask_clear(a_mask, pw, x_a, y_a, aw, ah) &&
-                rot_motion_block24_mask_clear(b_mask, pw, x_b, y_b)) {
-                s = !is_frac ? sum_block_int_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw,
-                                                    ROT_MOTION_BLOCK)
-                             : sum_block_frac_inline(pa + (size_t)y_a * pw + x_a, pb + (size_t)y_b * pw + x_b, pw, w00,
-                                                     w01, w10, w11);
-            } else {
-                s = sum_block_masked(pa, a_mask, pb, b_mask, pw, x_a, y_a, x_b, y_b, ROT_MOTION_BLOCK, is_frac, pad_x,
-                                     pad_y, w00, w01, w10, w11);
-                if (s.cnt * 2u < ROT_MOTION_BLOCK * ROT_MOTION_BLOCK) {
-                    continue;
-                }
+    job->across = (job->g.nx + job->step - 1u) / job->step;
+    job->corr = corr;
+    uint32_t most = ROT_MOTION_EVAL_BLOCKS / job->across;
+    for (job->first = 0; job->first < down; job->first += job->rows) {
+        job->rows = down - job->first < most ? down - job->first : most;
+        job->parts =
+            rot_crew_parts((uint64_t)job->rows * job->across * ROT_MOTION_BLOCK * ROT_MOTION_BLOCK * 4u, job->rows);
+        rot_crew_run(job->parts, correlate_rows, job);
+        for (size_t i = 0; i < (size_t)job->rows * job->across; i++) {
+            if (corr[i] == ROT_NO_TEXTURE) {
+                continue;
             }
-            double c = 0.0;
-            if (eval_block_stats(s, ROT_MOTION_VAR_FLOOR, &c)) {
-                textured++;
-                if (c >= ROT_CORR_THR) {
-                    agreed++;
-                }
-                if (c > 0.0) {
-                    corr_sum += c;
-                }
+            textured++;
+            if (corr[i] >= ROT_CORR_THR) {
+                agreed++;
+            }
+            if (corr[i] > 0.0) {
+                corr_sum += corr[i];
             }
         }
     }
-    return finish_eval(x, y, textured, agreed, corr_sum, (g.nx + step - 1u) / step, (g.ny + step - 1u) / step);
+    return finish_eval(x, y, textured, agreed, corr_sum, job->across, down);
 }
 
 rot_motion_eval rot_motion_eval_at(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask,
@@ -648,14 +669,23 @@ rot_motion_eval rot_motion_eval_at(const rot_motion_work *w, const rot_plane *a,
     uint16_t w11 = (uint16_t)((wx * wy) >> 8u);
     uint16_t w00 = (uint16_t)(256u - w01 - w10 - w11);
 
-    if (a_mask == NULL && b_mask == NULL) {
-        if (!is_frac) {
-            return eval_grid_int_nomask(a->luma, b->luma, pw, g, ix, iy, step);
-        }
-        return eval_grid_frac_nomask(a->luma, b->luma, pw, g, x, y, ix, iy, w00, w01, w10, w11, step);
-    }
-    return eval_grid_masked(a->luma, a_mask, b->luma, b_mask, pw, g, x, y, ix, iy, is_frac, pad_x, pad_y, w00, w01, w10,
-                            w11, step);
+    eval_job job = {
+        .pa = a->luma,
+        .a_mask = a_mask,
+        .pb = b->luma,
+        .b_mask = b_mask,
+        .pw = pw,
+        .g = g,
+        .ix = ix,
+        .iy = iy,
+        .is_frac = is_frac,
+        .w00 = w00,
+        .w01 = w01,
+        .w10 = w10,
+        .w11 = w11,
+        .step = step,
+    };
+    return eval_grid(&job, x, y);
 }
 
 ROT_MOTION_HOT static uint32_t scan_subpix_pool(const uint8_t *restrict pa, const uint8_t *restrict a_mask,
@@ -1053,6 +1083,19 @@ rot_motion_eval rot_motion_refine_subpix(const rot_motion_work *w, const rot_pla
     return base;
 }
 
+/* The best score above -1, or that. */
+static double best_place(const place_job *job, int32_t *out_x, int32_t *out_y) {
+    double best = -1.0;
+    for (uint32_t i = 0; i < job->count; i++) {
+        if (job->score[i] > best) {
+            best = job->score[i];
+            *out_x = job->x[i];
+            *out_y = job->y[i];
+        }
+    }
+    return best;
+}
+
 static void scan_ring_candidates(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask,
                                  const rot_plane *b, const uint8_t *b_mask, const rot_motion_eval *winner,
                                  int32_t *out_nx, int32_t *out_ny, double *out_ns, int32_t *out_fx, int32_t *out_fy,
@@ -1070,45 +1113,43 @@ static void scan_ring_candidates(const rot_motion_work *w, const rot_plane *a, c
     int32_t max_dx = (int32_t)w->width - (int32_t)w->min_ov_w;
     int32_t max_dy = (int32_t)w->height - (int32_t)w->min_ov_h;
 
-    *out_ns = -1.0;
+    place_job near = {.a = a, .a_mask = a_mask, .b = b, .b_mask = b_mask, .box = 1u, .blocks = 12u};
     for (size_t i = 0; i < sizeof near_off / sizeof *near_off; i++) {
         int32_t nx = wx + near_off[i][0];
         int32_t ny = wy + near_off[i][1];
-        if (nx < -max_dx || nx > max_dx || ny < -max_dy || ny > max_dy ||
-            rot_motion_dist_sq((double)nx, (double)ny, winner->x, winner->y) < ROT_RIVAL_DIST_SQ) {
-            continue;
-        }
-        double s = score_full_boxed(a, a_mask, b, b_mask, nx, ny, 1u, 12u);
-        if (s > *out_ns) {
-            *out_ns = s;
-            *out_nx = nx;
-            *out_ny = ny;
+        if (nx >= -max_dx && nx <= max_dx && ny >= -max_dy && ny <= max_dy &&
+            rot_motion_dist_sq((double)nx, (double)ny, winner->x, winner->y) >= ROT_RIVAL_DIST_SQ) {
+            add_place(&near, nx, ny);
         }
     }
-
-    const uint8_t *rma = a_mask != NULL ? w->rmask_a : NULL;
-    const uint8_t *rmb = b_mask != NULL ? w->rmask_b : NULL;
-    uint32_t rblk = ROT_MOTION_BLOCK / w->scale;
-    if (rblk < 6u) {
-        rblk = 6u;
-    }
-    *out_fs = -1.0;
+    place_job far = near;
+    far.count = 0;
     for (size_t i = 0; i < sizeof far_off / sizeof *far_off; i++) {
         int32_t nx = wx + far_off[i][0];
         int32_t ny = wy + far_off[i][1];
-        if (nx < -max_dx || nx > max_dx || ny < -max_dy || ny > max_dy) {
-            continue;
-        }
-        double s = w->scale > 1u ? rot_motion_score_coarse(w->red_a, rma, w->red_b, rmb, w->rw, w->rh, rblk,
-                                                           (int32_t)llround((double)nx / (double)w->scale),
-                                                           (int32_t)llround((double)ny / (double)w->scale), 20u)
-                                 : score_full_boxed(a, a_mask, b, b_mask, nx, ny, 1u, 12u);
-        if (s > *out_fs) {
-            *out_fs = s;
-            *out_fx = nx;
-            *out_fy = ny;
+        if (nx >= -max_dx && nx <= max_dx && ny >= -max_dy && ny <= max_dy) {
+            add_place(&far, nx, ny);
         }
     }
+
+    rot_crew_run(near.count, score_place, &near);
+    if (w->scale == 1u) {
+        rot_crew_run(far.count, score_place, &far);
+    } else {
+        const uint8_t *rma = a_mask != NULL ? w->rmask_a : NULL;
+        const uint8_t *rmb = b_mask != NULL ? w->rmask_b : NULL;
+        uint32_t rblk = ROT_MOTION_BLOCK / w->scale;
+        if (rblk < 6u) {
+            rblk = 6u;
+        }
+        for (uint32_t i = 0; i < far.count; i++) {
+            far.score[i] = rot_motion_score_coarse(w->red_a, rma, w->red_b, rmb, w->rw, w->rh, rblk,
+                                                   (int32_t)llround((double)far.x[i] / (double)w->scale),
+                                                   (int32_t)llround((double)far.y[i] / (double)w->scale), 20u);
+        }
+    }
+    *out_ns = best_place(&near, out_nx, out_ny);
+    *out_fs = best_place(&far, out_fx, out_fy);
 }
 
 double rot_motion_ring_rival(const rot_motion_work *w, const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,

@@ -1,6 +1,7 @@
 #ifndef ROT_ENGINE_MOTION_INTERNAL_H
 #define ROT_ENGINE_MOTION_INTERNAL_H
 
+#include "engine/crew.h"
 #include "engine/motion.h"
 
 #include <assert.h>
@@ -47,6 +48,8 @@ enum {
     ROT_MOTION_SUBPIX_BLOCKS = 24,
     ROT_MOTION_SUBPIX_ITERS = 6,
     ROT_MOTION_VAR_FLOOR = 64,
+    ROT_MOTION_PLACES = 32, /* that are scored together */
+    ROT_MOTION_EVAL_BLOCKS = 4096, /* that are correlated before they are added up */
 };
 
 static_assert(ROT_MOTION_BLOCK == 24, "block24 mask fast path assumes 24-pixel blocks");

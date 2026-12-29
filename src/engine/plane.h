@@ -64,7 +64,7 @@ static inline bool rot_plane_step_block(uint32_t *cursor, uint32_t lo, uint32_t 
 rot_agreement rot_plane_compare(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
                                 int32_t dx, int32_t dy);
 
-/* The same, but all zero as soon as equal / textured is certain to end below min_ratio. */
+/* The same without counting alike, and all zero as soon as equal / textured is certain to end below min_ratio. */
 rot_agreement rot_plane_compare_above(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
                                       const uint8_t *b_mask, int32_t dx, int32_t dy, double min_ratio);
 

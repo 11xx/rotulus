@@ -19,7 +19,7 @@ static inline uint64_t fp_mix64(uint64_t x) {
     return x ^ (x >> 31u);
 }
 
-ROT_MOTION_HOT static bool fingerprint_bytes(const uint8_t *buf, size_t len, uint64_t *out_h0, uint64_t *out_h1) {
+ROT_MOTION_HOT static bool fingerprint_piece(const uint8_t *buf, size_t len, uint64_t *out_h0, uint64_t *out_h1) {
     uint64_t a0 = UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)len;
     uint64_t a1 = UINT64_C(0xd1b54a32d192ed03) ^ ((uint64_t)len << 1u);
     uint64_t a2 = UINT64_C(0x94d049bb133111eb);
@@ -51,6 +51,43 @@ ROT_MOTION_HOT static bool fingerprint_bytes(const uint8_t *buf, size_t len, uin
     *out_h0 = fp_mix64(a0 ^ fp_mix64(a2));
     *out_h1 = fp_mix64(a1 ^ fp_mix64(a3));
     return nz == 0u;
+}
+
+enum {
+    FINGERPRINT_PIECES = 16,
+};
+
+typedef struct fingerprint_job {
+    const uint8_t *buf;
+    size_t len;
+    uint64_t h0[FINGERPRINT_PIECES];
+    uint64_t h1[FINGERPRINT_PIECES];
+    bool empty[FINGERPRINT_PIECES];
+} fingerprint_job;
+
+static void fingerprint_part(void *context, uint32_t part) {
+    fingerprint_job *job = context;
+    size_t piece = job->len / FINGERPRINT_PIECES;
+    size_t from = piece * part;
+    size_t len = part + 1u < FINGERPRINT_PIECES ? piece : job->len - from;
+    job->empty[part] = fingerprint_piece(job->buf + from, len, &job->h0[part], &job->h1[part]);
+}
+
+/* Returns whether every byte is zero. */
+static bool fingerprint_bytes(const uint8_t *buf, size_t len, uint64_t *out_h0, uint64_t *out_h1) {
+    fingerprint_job job = {.buf = buf, .len = len};
+    rot_crew_run(FINGERPRINT_PIECES, fingerprint_part, &job);
+    uint64_t h0 = 0u;
+    uint64_t h1 = 0u;
+    bool empty = true;
+    for (uint32_t i = 0; i < FINGERPRINT_PIECES; i++) {
+        h0 = fp_mix64(h0 ^ job.h0[i]);
+        h1 = fp_mix64(h1 ^ job.h1[i]);
+        empty = empty && job.empty[i];
+    }
+    *out_h0 = h0;
+    *out_h1 = h1;
+    return empty;
 }
 
 ROT_MOTION_HOT static bool mask_is_empty(const uint8_t *mask, size_t len) {
@@ -246,13 +283,35 @@ static void downsample_masked(const uint8_t *src, const uint8_t *mask, uint32_t 
     }
 }
 
+typedef struct reduce_job {
+    const rot_motion_work *work;
+    const uint8_t *luma;
+    const uint8_t *mask;
+    uint8_t *dst;
+    uint8_t *dmask;
+    uint32_t parts;
+} reduce_job;
+
+static void reduce_rows(void *context, uint32_t part) {
+    const reduce_job *job = context;
+    const rot_motion_work *w = job->work;
+    uint32_t y0 = rot_crew_share(w->rh, job->parts, part);
+    uint32_t rows = rot_crew_share(w->rh, job->parts, part + 1u) - y0;
+    size_t from = (size_t)y0 * w->scale * w->width;
+    size_t to = (size_t)y0 * w->rw;
+    if (job->mask == NULL) {
+        downsample_nomask(job->luma + from, w->width, w->scale, w->rw, rows, job->dst + to);
+    } else {
+        downsample_masked(job->luma + from, job->mask + from, w->width, w->scale, w->rw, rows, job->dst + to,
+                          job->dmask + to);
+    }
+}
+
 static void prepare_reduced_one(const rot_motion_work *w, const uint8_t *luma, const uint8_t *mask, uint8_t *dst,
                                 uint8_t *dmask) {
-    if (mask == NULL) {
-        downsample_nomask(luma, w->width, w->scale, w->rw, w->rh, dst);
-    } else {
-        downsample_masked(luma, mask, w->width, w->scale, w->rw, w->rh, dst, dmask);
-    }
+    reduce_job job = {.work = w, .luma = luma, .mask = mask, .dst = dst, .dmask = dmask};
+    job.parts = rot_crew_parts((uint64_t)w->width * w->height, w->rh);
+    rot_crew_run(job.parts, reduce_rows, &job);
 }
 
 static void prepare_coarse_hint(rot_motion_work *w, const uint8_t *a_mask, const uint8_t *b_mask, bool target_hit) {

@@ -2,6 +2,7 @@
 #define ROT_ENGINE_PAGE_INTERNAL_H
 
 #include "engine/anchors.h"
+#include "engine/crew.h"
 #include "engine/motion.h"
 #include "engine/page.h"
 
@@ -111,6 +112,8 @@ typedef struct rot_match_result {
 
 enum {
     ROT_CELL_SCAN_WORDS = 4, /* of cell_scan, for each cell of a row */
+    ROT_CELL_ROWS = 32, /* of cells that are looked at together */
+    ROT_CELL_PARTS = 16, /* in which they are shared out */
 };
 
 struct rot_page {
@@ -123,6 +126,7 @@ struct rot_page {
     uint32_t cells_w;
     uint32_t cells_h;
     size_t cell_count;
+    rot_crew *crew; /* NULL for a view too small to share */
     rot_page_state state;
     bool finished;
     uint32_t active_part;
@@ -169,7 +173,9 @@ struct rot_page {
     rot_cell_state *cells;
     uint8_t *fixed_cells;
     uint8_t *refresh_fixed;
-    uint64_t *cell_scan; /* scratch for one row of cells */
+    uint64_t *cell_scan; /* scratch for one row of cells in each part */
+    uint8_t *cell_skipped; /* scratch for every row that is looked at, as the next one */
+    struct cell_look *cell_looks;
     uint32_t fixed_count;
     rot_anchor_list curr_anchors;
     uint32_t curr_anchors_level_mask;
@@ -181,7 +187,7 @@ struct rot_page {
     size_t curr_yn;
     bool curr_grid_known;
     rot_grid curr_grid;
-    uint32_t *period_scratch;
+    double *period_scratch;
     uint8_t *foot_mask;
     bool curr_blank_valid;
     bool curr_is_blank;
@@ -218,6 +224,7 @@ static inline void rot_page_invalidate_ref_cache(rot_page *page) {
 /* Quality ramps, fixed-cell detection, mask building, and distrust helpers (page_fixed.c). */
 void rot_page_build_ramps(rot_page *page);
 uint8_t rot_page_estimate_bg(const rot_page *page);
+size_t rot_page_cell_scratch_bytes(const rot_page *page);
 rot_view_quality rot_page_view_quality(const rot_page *page);
 rot_status rot_page_ensure_view_mask(rot_page *page, const uint8_t **out_mask);
 void rot_page_record_recent(rot_part_rec *part, int32_t x, int32_t y);
@@ -231,6 +238,7 @@ rot_status rot_page_refresh_frontier_fixed(rot_page *page, rot_part_rec *part, c
 
 /* Whole-page exact and approximate matching (page_match.c). */
 void rot_page_match_result_free(rot_match_result *res);
+size_t rot_page_period_scratch_bytes(const rot_page *page);
 bool rot_page_curr_is_blank(rot_page *page, const uint8_t *curr_mask);
 rot_status rot_page_read_ref(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y);
 rot_status rot_page_find_ref_anchors(rot_page *page, rot_canvas *canvas, int32_t x, int32_t y, rot_anchor_list *out);

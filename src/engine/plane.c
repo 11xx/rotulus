@@ -1,6 +1,9 @@
 #include "engine/plane.h"
 
+#include "engine/crew.h"
+
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,12 +41,6 @@ enum {
 
 /* Inside a ROT_AVX2_CLONES function only inlined code is compiled for AVX2. */
 #define ROT_ALWAYS_INLINE static inline __attribute__((always_inline))
-
-typedef enum block_mask_state {
-    MASK_NONE = 0,
-    MASK_PARTIAL,
-    MASK_ALL,
-} block_mask_state;
 
 typedef struct block_stats {
     uint32_t usable;
@@ -179,6 +176,31 @@ void rot_plane_from_frame(const rot_frame *frame, rot_plane *dst) {
     luma_frame(frame, dst->luma);
 }
 
+enum {
+    HASH_ROWS = 1024, /* that are hashed before their hashes are put together */
+};
+
+typedef struct hash_job {
+    const rot_frame *frame;
+    rot_plane *dst;
+    row_hash (*hash_row)(const uint8_t *restrict, uint8_t *restrict, uint32_t, bool);
+    uint32_t y0;
+    uint32_t rows;
+    uint32_t parts;
+    row_hash hashes[HASH_ROWS];
+} hash_job;
+
+static void hash_rows(void *context, uint32_t part) {
+    hash_job *job = context;
+    const rot_frame *frame = job->frame;
+    uint32_t end = rot_crew_share(job->rows, job->parts, part + 1U);
+    for (uint32_t r = rot_crew_share(job->rows, job->parts, part); r < end; ++r) {
+        size_t y = (size_t)job->y0 + r;
+        job->hashes[r] = job->hash_row(frame->pixels + y * frame->stride, job->dst->luma + y * frame->width,
+                                       frame->width, frame->bgr);
+    }
+}
+
 rot_status rot_plane_from_frame_hashed(const rot_frame *frame, rot_plane *dst, uint64_t *out_hash_a,
                                        uint64_t *out_hash_b) {
     if (frame == NULL || dst == NULL || out_hash_a == NULL || out_hash_b == NULL || frame->pixels == NULL ||
@@ -187,19 +209,24 @@ rot_status rot_plane_from_frame_hashed(const rot_frame *frame, rot_plane *dst, u
         return ROT_ERR_INVALID_ARG;
     }
 
-    row_hash (*hash_row)(const uint8_t *restrict, uint8_t *restrict, uint32_t, bool) = luma_hash_row;
+    hash_job job = {.frame = frame, .dst = dst, .hash_row = luma_hash_row};
 #if ROT_HAVE_X86_AVX2
     if (__builtin_cpu_supports("avx2") != 0) {
-        hash_row = luma_hash_row_avx2;
+        job.hash_row = luma_hash_row_avx2;
     }
 #endif
     uint64_t ha = UINT64_C(0xcbf29ce484222325);
     uint64_t hb = UINT64_C(0x9e3779b97f4a7c15);
-    for (uint32_t y = 0; y < frame->height; ++y) {
-        row_hash h = hash_row(frame->pixels + (size_t)y * frame->stride, dst->luma + (size_t)y * frame->width,
-                              frame->width, frame->bgr);
-        ha = (ha ^ h.sum) * UINT64_C(0x100000001b3);
-        hb = (hb ^ h.mix ^ ((uint64_t)y << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
+    for (job.y0 = 0U; job.y0 < frame->height; job.y0 += job.rows) {
+        uint32_t left = frame->height - job.y0;
+        job.rows = left < HASH_ROWS ? left : HASH_ROWS;
+        job.parts = rot_crew_parts((uint64_t)job.rows * frame->width, job.rows);
+        rot_crew_run(job.parts, hash_rows, &job);
+        for (uint32_t r = 0U; r < job.rows; ++r) {
+            row_hash h = job.hashes[r];
+            ha = (ha ^ h.sum) * UINT64_C(0x100000001b3);
+            hb = (hb ^ h.mix ^ ((uint64_t)(job.y0 + r) << 32)) * UINT64_C(0xbf58476d1ce4e5b9);
+        }
     }
     *out_hash_a = ha;
     *out_hash_b = hb;
@@ -228,7 +255,141 @@ bool rot_plane_equal(const rot_plane *a, const rot_plane *b) {
     return memcmp(a->luma, b->luma, (size_t)a->width * (size_t)a->height) == 0;
 }
 
-ROT_ALWAYS_INLINE void score_block(rot_agreement *agg, block_stats s) {
+/* Two blocks that lie on each other. The masks may be NULL. */
+typedef struct block_pair {
+    const uint8_t *a;
+    const uint8_t *a_mask;
+    const uint8_t *b;
+    const uint8_t *b_mask;
+    uint32_t a_stride;
+    uint32_t b_stride;
+    uint32_t width;
+    uint32_t height;
+} block_pair;
+
+/* What is always needed. */
+static inline void sum_first(const block_pair *p, block_stats *s) {
+    for (uint32_t r = 0; r < p->height; ++r) {
+        size_t oa = (size_t)r * p->a_stride;
+        size_t ob = (size_t)r * p->b_stride;
+        for (uint32_t c = 0; c < p->width; ++c) {
+            uint32_t masked = (p->a_mask != NULL ? (uint32_t)p->a_mask[oa + c] : 0U) |
+                              (p->b_mask != NULL ? (uint32_t)p->b_mask[ob + c] : 0U);
+            uint32_t keep = (uint32_t)(masked == 0U);
+            uint32_t va = keep != 0U ? (uint32_t)p->a[oa + c] : 0U;
+            s->usable += keep;
+            s->sum_a += va;
+            s->sum_aa += va * va;
+            s->equal += keep & (uint32_t)(p->a[oa + c] == p->b[ob + c]);
+        }
+    }
+}
+
+/* What is only needed where the blocks differ. */
+static inline void sum_second(const block_pair *p, block_stats *s) {
+    for (uint32_t r = 0; r < p->height; ++r) {
+        size_t oa = (size_t)r * p->a_stride;
+        size_t ob = (size_t)r * p->b_stride;
+        for (uint32_t c = 0; c < p->width; ++c) {
+            uint32_t masked = (p->a_mask != NULL ? (uint32_t)p->a_mask[oa + c] : 0U) |
+                              (p->b_mask != NULL ? (uint32_t)p->b_mask[ob + c] : 0U);
+            uint32_t va = masked == 0U ? (uint32_t)p->a[oa + c] : 0U;
+            uint32_t vb = masked == 0U ? (uint32_t)p->b[ob + c] : 0U;
+            s->sum_b += vb;
+            s->sum_bb += vb * vb;
+            s->sum_ab += va * vb;
+        }
+    }
+}
+
+#if ROT_HAVE_X86_AVX2
+#define ROT_AVX2 __attribute__((target("avx2")))
+
+ROT_AVX2 static inline uint32_t add_lanes(__m256i v) {
+    __m128i half = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    half = _mm_add_epi32(half, _mm_shuffle_epi32(half, _MM_SHUFFLE(1, 0, 3, 2)));
+    return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi32(half, _mm_shuffle_epi32(half, _MM_SHUFFLE(2, 3, 0, 1))));
+}
+
+/* Sixteen pixels of a row and of the next one, which is all zero where there is none. */
+ROT_AVX2 static inline __m256i load_rows(const uint8_t *p, uint32_t stride, bool both) {
+    __m256i rows = _mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)p));
+    return both ? _mm256_inserti128_si256(rows, _mm_loadu_si128((const __m128i *)(const void *)(p + stride)), 1) : rows;
+}
+
+/* All ones where neither mask drops the pixel. */
+ROT_AVX2 static inline __m256i load_keep(const block_pair *p, size_t oa, size_t ob, bool both) {
+    __m256i mask = both ? _mm256_setzero_si256() : _mm256_inserti128_si256(_mm256_setzero_si256(), _mm_set1_epi8(1), 1);
+    if (p->a_mask != NULL) {
+        mask = _mm256_or_si256(mask, load_rows(p->a_mask + oa, p->a_stride, both));
+    }
+    if (p->b_mask != NULL) {
+        mask = _mm256_or_si256(mask, load_rows(p->b_mask + ob, p->b_stride, both));
+    }
+    return _mm256_cmpeq_epi8(mask, _mm256_setzero_si256());
+}
+
+/* The sum of every product of two bytes, in eight parts. */
+ROT_AVX2 static inline __m256i multiply_bytes(__m256i a, __m256i b) {
+    const __m256i zero = _mm256_setzero_si256();
+    return _mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero)),
+                            _mm256_madd_epi16(_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero)));
+}
+
+/* The same as sum_first and sum_second for blocks of sixteen columns. */
+ROT_AVX2 static inline void sum_first_avx2(const block_pair *p, block_stats *s) {
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i kept = zero;
+    __m256i equal = zero;
+    __m256i sum_a = zero;
+    __m256i sum_aa = zero;
+    for (uint32_t r = 0; r < p->height; r += 2U) {
+        bool both = r + 1U < p->height;
+        size_t oa = (size_t)r * p->a_stride;
+        size_t ob = (size_t)r * p->b_stride;
+        __m256i keep = load_keep(p, oa, ob, both);
+        __m256i va = _mm256_and_si256(load_rows(p->a + oa, p->a_stride, both), keep);
+        __m256i vb = _mm256_and_si256(load_rows(p->b + ob, p->b_stride, both), keep);
+        kept = _mm256_sub_epi8(kept, keep);
+        equal = _mm256_sub_epi8(equal, _mm256_and_si256(_mm256_cmpeq_epi8(va, vb), keep));
+        sum_a = _mm256_add_epi32(sum_a, _mm256_sad_epu8(va, zero));
+        sum_aa = _mm256_add_epi32(sum_aa, multiply_bytes(va, va));
+    }
+    s->usable = add_lanes(_mm256_sad_epu8(kept, zero));
+    s->equal = add_lanes(_mm256_sad_epu8(equal, zero));
+    s->sum_a = add_lanes(sum_a);
+    s->sum_aa = add_lanes(sum_aa);
+}
+
+ROT_AVX2 static inline void sum_second_avx2(const block_pair *p, block_stats *s) {
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i sum_b = zero;
+    __m256i sum_bb = zero;
+    __m256i sum_ab = zero;
+    for (uint32_t r = 0; r < p->height; r += 2U) {
+        bool both = r + 1U < p->height;
+        size_t oa = (size_t)r * p->a_stride;
+        size_t ob = (size_t)r * p->b_stride;
+        __m256i keep = load_keep(p, oa, ob, both);
+        __m256i va = load_rows(p->a + oa, p->a_stride, both);
+        __m256i vb = _mm256_and_si256(load_rows(p->b + ob, p->b_stride, both), keep);
+        sum_b = _mm256_add_epi32(sum_b, _mm256_sad_epu8(vb, zero));
+        sum_bb = _mm256_add_epi32(sum_bb, multiply_bytes(vb, vb));
+        sum_ab = _mm256_add_epi32(sum_ab, multiply_bytes(va, vb));
+    }
+    s->sum_b = add_lanes(sum_b);
+    s->sum_bb = add_lanes(sum_bb);
+    s->sum_ab = add_lanes(sum_ab);
+}
+#endif
+
+typedef void (*block_sum)(const block_pair *p, block_stats *s);
+
+/* Counts one block. Whether blocks that differ are alike is only found out if with_alike is set. */
+ROT_ALWAYS_INLINE void compare_block(rot_agreement *agg, const block_pair *p, bool with_alike, block_sum first,
+                                     block_sum second) {
+    block_stats s = {0};
+    first(p, &s);
     agg->overlap += s.usable;
     if (s.usable < ROT_BLOCK_MIN_USABLE) {
         return;
@@ -236,16 +397,22 @@ ROT_ALWAYS_INLINE void score_block(rot_agreement *agg, block_stats s) {
     uint64_t n = s.usable;
     uint64_t threshold = (uint64_t)ROT_DETAIL_VAR_THRESHOLD * n * n;
     uint64_t va = n * (uint64_t)s.sum_aa - (uint64_t)s.sum_a * (uint64_t)s.sum_a;
+    bool detail_a = va > threshold;
     if (s.equal == s.usable) {
-        if (va > threshold) {
+        if (detail_a) {
             agg->textured++;
             agg->equal++;
             agg->alike++;
         }
         return;
     }
+    bool equal = s.equal * 16U >= s.usable * 15U;
+    if (detail_a && !equal && !with_alike) {
+        agg->textured++;
+        return;
+    }
+    second(p, &s);
     uint64_t vb = n * (uint64_t)s.sum_bb - (uint64_t)s.sum_b * (uint64_t)s.sum_b;
-    bool detail_a = va > threshold;
     bool detail_b = vb > threshold;
     if (!detail_a && !detail_b) {
         return;
@@ -254,7 +421,7 @@ ROT_ALWAYS_INLINE void score_block(rot_agreement *agg, block_stats s) {
     if (!detail_a || !detail_b) {
         return;
     }
-    if (s.equal * 16U >= s.usable * 15U) {
+    if (equal) {
         agg->equal++;
     }
     int64_t cab = (int64_t)(n * (uint64_t)s.sum_ab) - (int64_t)((uint64_t)s.sum_a * (uint64_t)s.sum_b);
@@ -268,231 +435,118 @@ ROT_ALWAYS_INLINE void score_block(rot_agreement *agg, block_stats s) {
     }
 }
 
-#if defined(__SSE2__)
-static inline uint32_t add_lanes(__m128i v) {
-    v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
-    return (uint32_t)_mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1))));
+/* Two placed planes, what of the first one lies on the second, and the share of equal blocks to give up below. */
+typedef struct compare_job {
+    const rot_plane *a;
+    const uint8_t *a_mask;
+    const rot_plane *b;
+    const uint8_t *b_mask;
+    uint32_t ax0;
+    uint32_t ay0;
+    uint32_t ax1;
+    uint32_t ay1;
+    int32_t dx;
+    int32_t dy;
+    double min_ratio;
+    bool with_alike;
+    uint32_t rows; /* of blocks */
+    uint32_t across; /* blocks in a row */
+    uint32_t parts;
+    /* Over the rows that are done, the blocks that are not equal in the high half and those not textured in the low. */
+    _Atomic uint64_t missed;
+    _Atomic bool hopeless;
+    _Atomic uint32_t textured;
+    _Atomic uint32_t equal;
+    _Atomic uint32_t alike;
+    _Atomic uint64_t overlap;
+} compare_job;
+
+ROT_ALWAYS_INLINE void compare_block_row(const compare_job *job, uint32_t y0, uint32_t y1, bool avx2,
+                                         rot_agreement *agg) {
+    const rot_plane *a = job->a;
+    const rot_plane *b = job->b;
+    size_t a_row = (size_t)y0 * a->width;
+    size_t b_row = (size_t)((int64_t)y0 - (int64_t)job->dy) * b->width;
+    uint32_t bx = (job->ax0 / ROT_BLOCK_SIZE) * ROT_BLOCK_SIZE;
+    uint32_t x0 = 0;
+    uint32_t x1 = 0;
+    while (rot_plane_step_block(&bx, job->ax0, job->ax1, &x0, &x1)) {
+        size_t a_off = a_row + x0;
+        size_t b_off = b_row + (size_t)((int64_t)x0 - (int64_t)job->dx);
+        const block_pair pair = {
+            .a = a->luma + a_off,
+            .a_mask = job->a_mask != NULL ? job->a_mask + a_off : NULL,
+            .b = b->luma + b_off,
+            .b_mask = job->b_mask != NULL ? job->b_mask + b_off : NULL,
+            .a_stride = a->width,
+            .b_stride = b->width,
+            .width = x1 - x0,
+            .height = y1 - y0,
+        };
+#if ROT_HAVE_X86_AVX2
+        if (avx2 && x1 - x0 == ROT_BLOCK_SIZE) {
+            compare_block(agg, &pair, job->with_alike, sum_first_avx2, sum_second_avx2);
+            continue;
+        }
+#endif
+        (void)avx2;
+        compare_block(agg, &pair, job->with_alike, sum_first, sum_second);
+    }
 }
 
-static inline __m128i load_row(const uint8_t *p, size_t offset) {
-    return _mm_loadu_si128((const __m128i *)(const void *)(p + offset));
+/* Whether the share stays below the least one even if every block to come is equal. Each row only brings it closer, so
+ * once it is true, in whatever order the rows come, it stays true. */
+static bool share_is_hopeless(compare_job *job, uint32_t equal, uint32_t textured) {
+    uint64_t row = ((uint64_t)(job->across - equal) << 32U) | (job->across - textured);
+    uint64_t missed = atomic_fetch_add_explicit(&job->missed, row, memory_order_relaxed) + row;
+    double blocks = (double)((uint64_t)job->rows * job->across);
+    double most = blocks - (double)(missed >> 32U);
+    double of = blocks - (double)(uint32_t)missed;
+    return most + 1e-6 < (job->min_ratio - 1e-9) * of;
+}
+
+ROT_ALWAYS_INLINE void compare_block_rows(compare_job *job, uint32_t part, bool avx2) {
+    rot_agreement sum = {0};
+    uint32_t first = rot_crew_share(job->rows, job->parts, part);
+    uint32_t end = rot_crew_share(job->rows, job->parts, part + 1U);
+    uint32_t top = job->ay0 / ROT_BLOCK_SIZE;
+    for (uint32_t r = first; r < end; ++r) {
+        if (atomic_load_explicit(&job->hopeless, memory_order_relaxed)) {
+            return;
+        }
+        uint32_t by = (top + r) * ROT_BLOCK_SIZE;
+        uint32_t y0 = 0;
+        uint32_t y1 = 0;
+        rot_plane_step_block(&by, job->ay0, job->ay1, &y0, &y1);
+        rot_agreement row = {0};
+        compare_block_row(job, y0, y1, avx2, &row);
+        if (job->min_ratio > 0.0 && share_is_hopeless(job, row.equal, row.textured)) {
+            atomic_store_explicit(&job->hopeless, true, memory_order_relaxed);
+            return;
+        }
+        sum.textured += row.textured;
+        sum.equal += row.equal;
+        sum.alike += row.alike;
+        sum.overlap += row.overlap;
+    }
+    atomic_fetch_add_explicit(&job->textured, sum.textured, memory_order_relaxed);
+    atomic_fetch_add_explicit(&job->equal, sum.equal, memory_order_relaxed);
+    atomic_fetch_add_explicit(&job->alike, sum.alike, memory_order_relaxed);
+    atomic_fetch_add_explicit(&job->overlap, sum.overlap, memory_order_relaxed);
+}
+
+static void compare_part(void *context, uint32_t part) {
+    compare_block_rows(context, part, false);
+}
+
+#if ROT_HAVE_X86_AVX2
+ROT_AVX2 static void compare_part_avx2(void *context, uint32_t part) {
+    compare_block_rows(context, part, true);
 }
 #endif
 
-ROT_ALWAYS_INLINE block_mask_state mask_block_any(const uint8_t *mask, uint32_t stride, uint32_t bw, uint32_t bh) {
-    if (mask == NULL) {
-        return MASK_NONE;
-    }
-#if defined(__SSE2__)
-    if (bw == ROT_BLOCK_SIZE) {
-        const __m128i zero = _mm_setzero_si128();
-        __m128i any = zero;
-        __m128i usable = zero;
-        for (uint32_t r = 0; r < bh; ++r) {
-            __m128i row = load_row(mask, (size_t)r * stride);
-            any = _mm_or_si128(any, row);
-            usable = _mm_or_si128(usable, _mm_cmpeq_epi8(row, zero));
-        }
-        if (_mm_movemask_epi8(usable) == 0) {
-            return MASK_ALL;
-        }
-        return _mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF ? MASK_NONE : MASK_PARTIAL;
-    }
-#endif
-    bool any_nz = false;
-    bool any_z = false;
-    for (uint32_t r = 0; r < bh; ++r) {
-        const uint8_t *row = mask + (size_t)r * stride;
-        for (uint32_t c = 0; c < bw; ++c) {
-            if (row[c] != 0) {
-                any_nz = true;
-            } else {
-                any_z = true;
-            }
-            if (any_nz && any_z) {
-                return MASK_PARTIAL;
-            }
-        }
-    }
-    return any_nz ? MASK_ALL : MASK_NONE;
-}
-
-ROT_ALWAYS_INLINE block_stats sum_block_masked(const uint8_t *pa, const uint8_t *ma, uint32_t a_stride,
-                                               const uint8_t *pb, const uint8_t *mb, uint32_t b_stride, uint32_t bw,
-                                               uint32_t bh) {
-    uint32_t usable = 0;
-    uint32_t sa = 0;
-    uint32_t sb = 0;
-    uint32_t saa = 0;
-    uint32_t sbb = 0;
-    uint32_t sab = 0;
-    uint32_t eq = 0;
-    for (uint32_t r = 0; r < bh; ++r) {
-        const uint8_t *ra = pa + (size_t)r * a_stride;
-        const uint8_t *rb = pb + (size_t)r * b_stride;
-        const uint8_t *rma = ma != NULL ? ma + (size_t)r * a_stride : NULL;
-        const uint8_t *rmb = mb != NULL ? mb + (size_t)r * b_stride : NULL;
-        for (uint32_t c = 0; c < bw; ++c) {
-            uint32_t masked = (rma != NULL ? (uint32_t)rma[c] : 0U) | (rmb != NULL ? (uint32_t)rmb[c] : 0U);
-            uint32_t keep = (uint32_t)(masked == 0U);
-            uint32_t va = keep ? (uint32_t)ra[c] : 0U;
-            uint32_t vb = keep ? (uint32_t)rb[c] : 0U;
-            usable += keep;
-            sa += va;
-            sb += vb;
-            saa += va * va;
-            sbb += vb * vb;
-            sab += va * vb;
-            eq += keep & (uint32_t)(ra[c] == rb[c]);
-        }
-    }
-    return (block_stats){
-        .usable = usable,
-        .equal = eq,
-        .sum_a = sa,
-        .sum_b = sb,
-        .sum_aa = saa,
-        .sum_bb = sbb,
-        .sum_ab = sab,
-    };
-}
-
-#if defined(__SSE2__)
-/* What sum_block_masked returns for a block sixteen pixels wide. */
-ROT_ALWAYS_INLINE block_stats sum_block_wide(const uint8_t *pa, const uint8_t *ma, uint32_t a_stride, const uint8_t *pb,
-                                             const uint8_t *mb, uint32_t b_stride, uint32_t bh) {
-    const __m128i zero = _mm_setzero_si128();
-    __m128i dropped = zero;
-    __m128i equal = zero;
-    __m128i sa = zero;
-    __m128i sb = zero;
-    __m128i saa = zero;
-    __m128i sbb = zero;
-    __m128i sab = zero;
-    for (uint32_t r = 0; r < bh; ++r) {
-        size_t oa = (size_t)r * a_stride;
-        size_t ob = (size_t)r * b_stride;
-        __m128i va = load_row(pa, oa);
-        __m128i vb = load_row(pb, ob);
-        __m128i same = _mm_cmpeq_epi8(va, vb);
-        if (ma != NULL || mb != NULL) {
-            __m128i mask = _mm_or_si128(ma != NULL ? load_row(ma, oa) : zero, mb != NULL ? load_row(mb, ob) : zero);
-            __m128i keep = _mm_cmpeq_epi8(mask, zero);
-            va = _mm_and_si128(va, keep);
-            vb = _mm_and_si128(vb, keep);
-            same = _mm_and_si128(same, keep);
-            dropped = _mm_add_epi8(dropped, _mm_andnot_si128(keep, _mm_set1_epi8(1)));
-        }
-        equal = _mm_sub_epi8(equal, same);
-        sa = _mm_add_epi32(sa, _mm_sad_epu8(va, zero));
-        sb = _mm_add_epi32(sb, _mm_sad_epu8(vb, zero));
-        __m128i al = _mm_unpacklo_epi8(va, zero);
-        __m128i ah = _mm_unpackhi_epi8(va, zero);
-        __m128i bl = _mm_unpacklo_epi8(vb, zero);
-        __m128i bh16 = _mm_unpackhi_epi8(vb, zero);
-        saa = _mm_add_epi32(saa, _mm_add_epi32(_mm_madd_epi16(al, al), _mm_madd_epi16(ah, ah)));
-        sbb = _mm_add_epi32(sbb, _mm_add_epi32(_mm_madd_epi16(bl, bl), _mm_madd_epi16(bh16, bh16)));
-        sab = _mm_add_epi32(sab, _mm_add_epi32(_mm_madd_epi16(al, bl), _mm_madd_epi16(ah, bh16)));
-    }
-    return (block_stats){
-        .usable = ROT_BLOCK_SIZE * bh - add_lanes(_mm_sad_epu8(dropped, zero)),
-        .equal = add_lanes(_mm_sad_epu8(equal, zero)),
-        .sum_a = add_lanes(sa),
-        .sum_b = add_lanes(sb),
-        .sum_aa = add_lanes(saa),
-        .sum_bb = add_lanes(sbb),
-        .sum_ab = add_lanes(sab),
-    };
-}
-#endif
-
-ROT_ALWAYS_INLINE void compare_block(rot_agreement *agg, const uint8_t *pa, const uint8_t *ma, uint32_t a_stride,
-                                     const uint8_t *pb, const uint8_t *mb, uint32_t b_stride, uint32_t bw,
-                                     uint32_t bh) {
-#if defined(__SSE2__)
-    if (bw == ROT_BLOCK_SIZE) {
-        score_block(agg, sum_block_wide(pa, ma, a_stride, pb, mb, b_stride, bh));
-        return;
-    }
-#endif
-    score_block(agg, sum_block_masked(pa, ma, a_stride, pb, mb, b_stride, bw, bh));
-}
-
-ROT_ALWAYS_INLINE rot_agreement compare_blocks(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                                               const uint8_t *b_mask, uint32_t ax0, uint32_t ay0, uint32_t ax1,
-                                               uint32_t ay1, int32_t dx, int32_t dy, double min_ratio, bool has_mask) {
-    rot_agreement agg = {0};
-    const uint32_t blocks_across = (ax1 - 1U) / ROT_BLOCK_SIZE - ax0 / ROT_BLOCK_SIZE + 1U;
-    uint32_t by = (ay0 / ROT_BLOCK_SIZE) * ROT_BLOCK_SIZE;
-    uint32_t y0 = 0;
-    uint32_t y1 = 0;
-
-    while (rot_plane_step_block(&by, ay0, ay1, &y0, &y1)) {
-        uint32_t bh = y1 - y0;
-        uint32_t by_off = (uint32_t)((int64_t)y0 - (int64_t)dy);
-        uint32_t bx = (ax0 / ROT_BLOCK_SIZE) * ROT_BLOCK_SIZE;
-        uint32_t x0 = 0;
-        uint32_t x1 = 0;
-
-        while (rot_plane_step_block(&bx, ax0, ax1, &x0, &x1)) {
-            uint32_t bw = x1 - x0;
-            uint32_t bx_off = (uint32_t)((int64_t)x0 - (int64_t)dx);
-            size_t a_off = (size_t)y0 * a->width + x0;
-            size_t b_off = (size_t)by_off * b->width + bx_off;
-            const uint8_t *pa = a->luma + a_off;
-            const uint8_t *pb = b->luma + b_off;
-
-            if (!has_mask) {
-                compare_block(&agg, pa, NULL, a->width, pb, NULL, b->width, bw, bh);
-                continue;
-            }
-            const uint8_t *ma = a_mask != NULL ? a_mask + a_off : NULL;
-            const uint8_t *mb = b_mask != NULL ? b_mask + b_off : NULL;
-            block_mask_state sa = mask_block_any(ma, a->width, bw, bh);
-            if (sa == MASK_ALL) {
-                continue;
-            }
-            block_mask_state sb = mask_block_any(mb, b->width, bw, bh);
-            if (sb == MASK_ALL) {
-                continue;
-            }
-            if (sa == MASK_NONE && sb == MASK_NONE) {
-                compare_block(&agg, pa, NULL, a->width, pb, NULL, b->width, bw, bh);
-            } else {
-                const uint8_t *eff_ma = sa == MASK_NONE ? NULL : ma;
-                const uint8_t *eff_mb = sb == MASK_NONE ? NULL : mb;
-                compare_block(&agg, pa, eff_ma, a->width, pb, eff_mb, b->width, bw, bh);
-            }
-        }
-        /* Even if every block to come were equal, the share could not reach min_ratio. */
-        double left = (double)((ay1 - y1 + ROT_BLOCK_SIZE - 1U) / ROT_BLOCK_SIZE) * blocks_across;
-        if ((double)agg.equal + left < (min_ratio - 1e-9) * ((double)agg.textured + left)) {
-            return (rot_agreement){0};
-        }
-    }
-    return agg;
-}
-
-ROT_AVX2_CLONES
-static rot_agreement compare_unmasked(const rot_plane *a, const rot_plane *b, uint32_t ax0, uint32_t ay0, uint32_t ax1,
-                                      uint32_t ay1, int32_t dx, int32_t dy, double min_ratio) {
-    return compare_blocks(a, NULL, b, NULL, ax0, ay0, ax1, ay1, dx, dy, min_ratio, false);
-}
-
-ROT_AVX2_CLONES
-static rot_agreement compare_masked(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                                    const uint8_t *b_mask, uint32_t ax0, uint32_t ay0, uint32_t ax1, uint32_t ay1,
-                                    int32_t dx, int32_t dy, double min_ratio) {
-    return compare_blocks(a, a_mask, b, b_mask, ax0, ay0, ax1, ay1, dx, dy, min_ratio, true);
-}
-
-rot_agreement rot_plane_compare(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
-                                int32_t dx, int32_t dy) {
-    return rot_plane_compare_above(a, a_mask, b, b_mask, dx, dy, 0.0);
-}
-
-rot_agreement rot_plane_compare_above(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
-                                      const uint8_t *b_mask, int32_t dx, int32_t dy, double min_ratio) {
+static rot_agreement compare_planes(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
+                                    const uint8_t *b_mask, int32_t dx, int32_t dy, double min_ratio, bool with_alike) {
     if (a == NULL || b == NULL || a->luma == NULL || b->luma == NULL || a->width == 0 || a->height == 0 ||
         b->width == 0 || b->height == 0) {
         return (rot_agreement){0};
@@ -509,9 +563,48 @@ rot_agreement rot_plane_compare_above(const rot_plane *a, const uint8_t *a_mask,
         return (rot_agreement){0};
     }
 
-    if (a_mask == NULL && b_mask == NULL) {
-        return compare_unmasked(a, b, (uint32_t)ax0, (uint32_t)ay0, (uint32_t)ax1, (uint32_t)ay1, dx, dy, min_ratio);
+    compare_job job = {
+        .a = a,
+        .a_mask = a_mask,
+        .b = b,
+        .b_mask = b_mask,
+        .ax0 = (uint32_t)ax0,
+        .ay0 = (uint32_t)ay0,
+        .ax1 = (uint32_t)ax1,
+        .ay1 = (uint32_t)ay1,
+        .dx = dx,
+        .dy = dy,
+        .min_ratio = min_ratio,
+        .with_alike = with_alike,
+        .rows = (uint32_t)((ay1 - 1) / ROT_BLOCK_SIZE - ay0 / ROT_BLOCK_SIZE + 1),
+        .across = (uint32_t)((ax1 - 1) / ROT_BLOCK_SIZE - ax0 / ROT_BLOCK_SIZE + 1),
+    };
+    job.parts = rot_crew_parts((uint64_t)(ax1 - ax0) * (uint64_t)(ay1 - ay0), job.rows);
+    rot_crew_part work = compare_part;
+#if ROT_HAVE_X86_AVX2
+    if (__builtin_cpu_supports("avx2") != 0) {
+        work = compare_part_avx2;
     }
-    return compare_masked(a, a_mask, b, b_mask, (uint32_t)ax0, (uint32_t)ay0, (uint32_t)ax1, (uint32_t)ay1, dx, dy,
-                          min_ratio);
+#endif
+    rot_crew_run(job.parts, work, &job);
+    rot_agreement all = {
+        .textured = atomic_load(&job.textured),
+        .equal = atomic_load(&job.equal),
+        .alike = atomic_load(&job.alike),
+        .overlap = atomic_load(&job.overlap),
+    };
+    if (atomic_load(&job.hopeless) || (double)all.equal < (min_ratio - 1e-9) * (double)all.textured) {
+        return (rot_agreement){0};
+    }
+    return all;
+}
+
+rot_agreement rot_plane_compare(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
+                                int32_t dx, int32_t dy) {
+    return compare_planes(a, a_mask, b, b_mask, dx, dy, 0.0, true);
+}
+
+rot_agreement rot_plane_compare_above(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b,
+                                      const uint8_t *b_mask, int32_t dx, int32_t dy, double min_ratio) {
+    return compare_planes(a, a_mask, b, b_mask, dx, dy, min_ratio, false);
 }

@@ -4,6 +4,8 @@
 #endif
 
 #include "engine/canvas.h"
+
+#include "engine/crew.h"
 #include "engine/plane.h"
 
 #include <assert.h>
@@ -33,6 +35,7 @@ enum {
     INITIAL_HASH_CAP = 64,
     INITIAL_TILE_CAP = 32,
     FREE_SLOT_SPLIT_MIN = 4096,
+    SPILL_BATCH = 16, /* tiles that are compressed together */
 };
 
 #define TILE_NONE UINT32_MAX
@@ -589,28 +592,24 @@ static uint32_t find_clean_victim(const rot_canvas *c) {
     return TILE_NONE;
 }
 
-static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
-    if (!t->dirty && t->has_spill) {
-        return ROT_OK;
-    }
-    rot_status st = ensure_compress_buf(c);
-    if (st != ROT_OK) {
-        return st;
-    }
-    int csize =
-        LZ4_compress_default((const char *)t->pixels, (char *)c->compress_buf, TILE_BYTES, (int)c->compress_cap);
-    if (csize <= 0) {
+/* The size of a tile compressed into out, which holds the most that a tile can take, or 0. */
+static uint32_t tile_compress(const canvas_tile *t, uint8_t *out) {
+    int size = LZ4_compress_default((const char *)t->pixels, (char *)out, TILE_BYTES, LZ4_compressBound(TILE_BYTES));
+    return size > 0 ? (uint32_t)size : 0U;
+}
+
+/* Writes what a tile was compressed to, after which the tile is no longer dirty. */
+static rot_status tile_spill_store(rot_canvas *c, canvas_tile *t, const uint8_t *compressed, uint32_t needed) {
+    if (needed == 0U) {
         return ROT_ERR_IO;
     }
-    uint32_t needed = (uint32_t)csize;
-
-    st = spill_open_file(c);
+    rot_status st = spill_open_file(c);
     if (st != ROT_OK) {
         return st;
     }
 
     if (t->has_spill && needed <= t->spill_cap) {
-        st = pwrite_all(c->spill_fd, c->compress_buf, needed, t->spill_offset);
+        st = pwrite_all(c->spill_fd, compressed, needed, t->spill_offset);
         if (st != ROT_OK) {
             return st;
         }
@@ -634,7 +633,7 @@ static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
     bool split = best != SIZE_MAX && (slot_cap - (uint64_t)needed >= (uint64_t)FREE_SLOT_SPLIT_MIN);
     uint32_t new_cap = split ? needed : (uint32_t)slot_cap;
 
-    st = pwrite_all(c->spill_fd, c->compress_buf, needed, new_off);
+    st = pwrite_all(c->spill_fd, compressed, needed, new_off);
     if (st != ROT_OK) {
         if (best == SIZE_MAX) {
             ftruncate_retry(c->spill_fd, c->spill_file_size);
@@ -668,6 +667,55 @@ static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
         spill_free_insert(c, old_off, (uint64_t)old_cap);
     }
     return ROT_OK;
+}
+
+static rot_status tile_spill_write(rot_canvas *c, canvas_tile *t) {
+    if (!t->dirty && t->has_spill) {
+        return ROT_OK;
+    }
+    rot_status st = ensure_compress_buf(c);
+    return st == ROT_OK ? tile_spill_store(c, t, c->compress_buf, tile_compress(t, c->compress_buf)) : st;
+}
+
+typedef struct spill_job {
+    rot_canvas *canvas;
+    uint8_t *room;
+    size_t each;
+    uint32_t count;
+    uint32_t tiles[SPILL_BATCH];
+    uint32_t sizes[SPILL_BATCH];
+} spill_job;
+
+static void compress_part(void *context, uint32_t part) {
+    spill_job *job = context;
+    job->sizes[part] = tile_compress(&job->canvas->tiles[job->tiles[part]], job->room + part * job->each);
+}
+
+/* Writes the tiles that count new ones are about to push out of memory, so that several are compressed at a time. */
+static rot_status write_next_victims(rot_canvas *c, size_t count) {
+    size_t room = c->max_resident > c->resident_count ? c->max_resident - c->resident_count : 0U;
+    size_t wanted = count > room ? count - room : 0U;
+    spill_job job = {.canvas = c, .each = (size_t)LZ4_compressBound(TILE_BYTES)};
+    uint32_t idx = c->lru_tail;
+    for (size_t i = 0U; i < wanted && i < SPILL_BATCH && idx != TILE_NONE; ++i, idx = c->tiles[idx].lru_prev) {
+        if (c->tiles[idx].dirty) {
+            job.tiles[job.count++] = idx;
+        }
+    }
+    if (job.count < 2U) {
+        return ROT_OK;
+    }
+    job.room = malloc(job.count * job.each);
+    if (job.room == NULL) {
+        return ROT_ERR_NO_MEMORY;
+    }
+    rot_crew_run(job.count, compress_part, &job);
+    rot_status st = ROT_OK;
+    for (uint32_t i = 0U; i < job.count && st == ROT_OK; ++i) {
+        st = tile_spill_store(c, &c->tiles[job.tiles[i]], job.room + i * job.each, job.sizes[i]);
+    }
+    free(job.room);
+    return st;
 }
 
 static rot_status evict_excess_tiles(rot_canvas *c, size_t target_max) {
@@ -941,7 +989,13 @@ static rot_status tile_read_pixels(rot_canvas *c, uint32_t idx, const uint8_t **
     return ROT_OK;
 }
 
-static rot_status tile_create(rot_canvas *c, int32_t tx, int32_t ty, bool zero_init, uint32_t *out_idx) {
+static void tile_clear(canvas_tile *t) {
+    memset(t->pixels, 0, TILE_BYTES);
+    memset(t->row_min, 0, ROT_CANVAS_TILE);
+}
+
+/* The memory of the tile holds anything. */
+static rot_status tile_create(rot_canvas *c, int32_t tx, int32_t ty, uint32_t *out_idx) {
     rot_status st = tile_array_reserve(c, c->tile_count + 1U);
     if (st != ROT_OK) {
         return st;
@@ -960,11 +1014,6 @@ static rot_status tile_create(rot_canvas *c, int32_t tx, int32_t ty, bool zero_i
     if (st != ROT_OK) {
         return st;
     }
-    if (zero_init) {
-        memset(buf, 0, TILE_BYTES);
-        memset(rmq, 0, ROT_CANVAS_TILE);
-    }
-
     uint32_t idx = (uint32_t)c->tile_count++;
     c->tiles[idx] = (canvas_tile){
         .tx = tx,
@@ -1049,15 +1098,20 @@ static void tile_return_slot(canvas_tile *t, const kept_tile *k) {
     t->kept = false;
 }
 
-/* Goes after tile_keep when the tile did not change. */
+/* Goes after tile_keep when the tile did not change, before any tile is evicted. */
 static void tile_unkeep(rot_canvas *c, uint32_t idx) {
     canvas_tile *t = &c->tiles[idx];
     if (!t->kept || t->dirty || t->has_spill) {
         return;
     }
+    size_t at = c->kept_count - 1U;
+    while (c->kept[at].idx != idx) {
+        assert(at > 0U);
+        at -= 1U;
+    }
+    tile_return_slot(t, &c->kept[at]);
     c->kept_count -= 1U;
-    assert(c->kept[c->kept_count].idx == idx);
-    tile_return_slot(t, &c->kept[c->kept_count]);
+    c->kept[at] = c->kept[c->kept_count];
 }
 
 static void tile_forget(rot_canvas *c, uint32_t idx) {
@@ -1129,15 +1183,70 @@ typedef struct tile_change {
     const void *job;
     /* Whether the tile, which may be TILE_NONE, has to be looked at. out_covers: all of its pixels will be written. */
     bool (*wanted)(const rot_canvas *c, const void *job, const tile_area *a, uint32_t idx, bool *out_covers);
-    /* Changes a resident tile and the bounds. */
-    void (*apply)(rot_canvas *c, const void *job, const tile_area *a, uint32_t idx);
+    /* Changes the pixels of a resident tile. Tiles are changed side by side, so nothing else of the canvas may change.
+     * Returns whether there was a change and what it adds to the bounds. */
+    bool (*apply)(canvas_tile *t, const void *job, const tile_area *a, rot_box *out_grown);
 } tile_change;
 
-static rot_status change_one_tile(rot_canvas *c, const tile_change *change, const tile_area *a, uint32_t idx,
-                                  bool covers) {
+enum {
+    TILE_BATCH = 128,
+};
+
+typedef struct pending_tile {
+    tile_area area;
+    uint32_t idx;
+    bool blank; /* its memory is still to be cleared */
+    bool changed;
+    rot_box grown;
+} pending_tile;
+
+/* Resident tiles that wait to be changed together. */
+typedef struct tile_batch {
+    rot_canvas *canvas;
+    const tile_change *change;
+    uint32_t count;
+    pending_tile tiles[TILE_BATCH];
+} tile_batch;
+
+static void apply_to_tile(void *context, uint32_t part) {
+    tile_batch *batch = context;
+    pending_tile *p = &batch->tiles[part];
+    if (p->blank) {
+        tile_clear(&batch->canvas->tiles[p->idx]);
+    }
+    p->changed = batch->change->apply(&batch->canvas->tiles[p->idx], batch->change->job, &p->area, &p->grown);
+}
+
+/* Goes before any tile is evicted, since one that waits could be it. */
+static void change_pending(tile_batch *batch) {
+    rot_canvas *c = batch->canvas;
+    rot_crew_run(batch->count, apply_to_tile, batch);
+    for (uint32_t i = 0U; i < batch->count; ++i) {
+        const pending_tile *p = &batch->tiles[i];
+        if (p->changed) {
+            c->tiles[p->idx].dirty = true;
+            read_scratch_invalidate_tile(c, p->area.tx, p->area.ty);
+            bounds_include(c, p->grown.x0, p->grown.y0, p->grown.x1, p->grown.y1);
+        }
+        tile_unkeep(c, p->idx);
+    }
+    batch->count = 0U;
+}
+
+/* Whether giving this tile, which may be TILE_NONE, a place in memory takes it from another one. */
+static bool tile_needs_place(const rot_canvas *c, uint32_t idx) {
+    return (idx == TILE_NONE || c->tiles[idx].pixels == NULL) && c->resident_count >= c->max_resident;
+}
+
+static rot_status change_one_tile(tile_batch *batch, const tile_area *a, uint32_t idx, bool covers) {
+    rot_canvas *c = batch->canvas;
+    if (batch->count == TILE_BATCH || tile_needs_place(c, idx)) {
+        change_pending(batch);
+    }
     rot_status st = ROT_OK;
+    bool blank = idx == TILE_NONE && !covers;
     if (idx == TILE_NONE) {
-        st = tile_create(c, a->tx, a->ty, !covers, &idx);
+        st = tile_create(c, a->tx, a->ty, &idx);
     } else {
         st = tile_ensure_resident(c, idx);
         if (st == ROT_OK) {
@@ -1147,10 +1256,25 @@ static rot_status change_one_tile(rot_canvas *c, const tile_change *change, cons
     if (st != ROT_OK) {
         return st;
     }
-    change->apply(c, change->job, a, idx);
-    tile_unkeep(c, idx);
+    batch->tiles[batch->count++] = (pending_tile){.area = *a, .idx = idx, .blank = blank};
     c->tiles[idx].op = c->op;
-    return c->max_resident == 0 ? evict_excess_tiles(c, 0) : ROT_OK;
+    if (c->max_resident == 0) {
+        change_pending(batch);
+        return evict_excess_tiles(c, 0);
+    }
+    return ROT_OK;
+}
+
+/* How many tiles of a range are not in memory. */
+static size_t count_absent_tiles(const rot_canvas *c, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) {
+    size_t absent = 0U;
+    for (int32_t ty = ty0; ty <= ty1; ++ty) {
+        for (int32_t tx = tx0; tx <= tx1; ++tx) {
+            uint32_t idx = tile_lookup(c, tx, ty);
+            absent += idx == TILE_NONE || c->tiles[idx].pixels == NULL ? 1U : 0U;
+        }
+    }
+    return absent;
 }
 
 /* Changes the tiles under a box, all or none. A tile that is only in memory waits until every other one is done: then
@@ -1163,9 +1287,17 @@ static rot_status change_tiles(rot_canvas *c, int64_t x0, int64_t y0, int64_t x1
     int32_t ty1 = floor_div_tile(y1 - 1);
     bool own = !c->changing;
     if (own) {
+        rot_status st = write_next_victims(c, count_absent_tiles(c, tx0, ty0, tx1, ty1));
+        if (st != ROT_OK) {
+            return st;
+        }
         changes_open(c);
     }
     c->op += 1U;
+    tile_batch batch;
+    batch.canvas = c;
+    batch.change = change;
+    batch.count = 0U;
 
     rot_status st = ROT_OK;
     bool waiting = true;
@@ -1194,12 +1326,13 @@ static rot_status change_tiles(rot_canvas *c, int64_t x0, int64_t y0, int64_t x1
                 } else if (!last && idx != TILE_NONE && tile_only_in_memory(c, idx)) {
                     waiting = true;
                 } else {
-                    st = change_one_tile(c, change, &a, idx, covers);
+                    st = change_one_tile(&batch, &a, idx, covers);
                 }
             }
         }
         last = c->evictions == evictions;
     }
+    change_pending(&batch);
     if (own) {
         changes_close(c, st == ROT_OK);
     }
@@ -1558,11 +1691,10 @@ static bool paint_wanted(const rot_canvas *c, const void *context, const tile_ar
     return true;
 }
 
-static void paint_apply(rot_canvas *c, const void *context, const tile_area *a, uint32_t idx) {
+static bool paint_apply(canvas_tile *t, const void *context, const tile_area *a, rot_box *out_grown) {
     const view_job *job = context;
     const rot_view_quality *quality = job->quality;
     paint_tile_span sp = paint_span(job, a);
-    canvas_tile *t = &c->tiles[idx];
     ensure_row_min_q(t);
     size_t min_ry = sp.rows;
     size_t max_ry = 0;
@@ -1570,16 +1702,15 @@ static void paint_apply(rot_canvas *c, const void *context, const tile_area *a, 
                             ? paint_tile_blank(t, job->view, quality, &sp, job->cell_cols, &min_ry, &max_ry)
                             : paint_tile_existing(t, job->view, quality, &sp, job->cell_cols, &min_ry, &max_ry);
     if (!tile_changed) {
-        return;
+        return false;
     }
-    t->dirty = true;
     t->tile_min_q = scan_bytes_min(t->row_min, ROT_CANVAS_TILE);
-    read_scratch_invalidate_tile(c, a->tx, a->ty);
     size_t min_rx = 0;
     size_t max_rx = 0;
     find_nonzero_span(quality->column + sp.vx0, sp.cols, &min_rx, &max_rx);
-    bounds_include(c, (int32_t)(a->x0 + (int64_t)min_rx), (int32_t)(a->y0 + (int64_t)min_ry),
-                   (int32_t)(a->x0 + (int64_t)max_rx), (int32_t)(a->y0 + (int64_t)max_ry));
+    *out_grown = (rot_box){(int32_t)(a->x0 + (int64_t)min_rx), (int32_t)(a->y0 + (int64_t)min_ry),
+                           (int32_t)(a->x0 + (int64_t)max_rx), (int32_t)(a->y0 + (int64_t)max_ry)};
+    return true;
 }
 
 static inline void catmull_rom_weights(double t, float w[4]) {
@@ -1725,7 +1856,7 @@ static bool blend_wanted(const rot_canvas *c, const void *context, const tile_ar
            scan_bytes_max(quality->row + (size_t)(a->y0 - job->at.y) + job->q_dy, a->rows) != 0;
 }
 
-static void blend_apply(rot_canvas *c, const void *context, const tile_area *a, uint32_t idx) {
+static bool blend_apply(canvas_tile *t, const void *context, const tile_area *a, rot_box *out_grown) {
     const blend_job *job = context;
     const rot_frame *view = job->at.view;
     const rot_view_quality *quality = job->at.quality;
@@ -1733,7 +1864,6 @@ static void blend_apply(rot_canvas *c, const void *context, const tile_area *a, 
     const size_t rows = a->rows;
     size_t ix0 = (size_t)(a->x0 - job->at.x);
     size_t iy0 = (size_t)(a->y0 - job->at.y);
-    canvas_tile *t = &c->tiles[idx];
     ensure_row_min_q(t);
     uint8_t *rmq = t->row_min;
     size_t lx0 = (size_t)(a->x0 - (int64_t)a->tx * ROT_CANVAS_TILE);
@@ -1778,16 +1908,15 @@ static void blend_apply(rot_canvas *c, const void *context, const tile_area *a, 
     }
 
     if (!tile_changed) {
-        return;
+        return false;
     }
-    t->dirty = true;
     t->tile_min_q = scan_bytes_min(rmq, ROT_CANVAS_TILE);
-    read_scratch_invalidate_tile(c, a->tx, a->ty);
     size_t min_rx = 0;
     size_t max_rx = 0;
     find_nonzero_span(quality->column + ix0 + job->q_dx, cols, &min_rx, &max_rx);
-    bounds_include(c, (int32_t)(a->x0 + (int64_t)min_rx), (int32_t)(a->y0 + (int64_t)min_ry),
-                   (int32_t)(a->x0 + (int64_t)max_rx), (int32_t)(a->y0 + (int64_t)max_ry));
+    *out_grown = (rot_box){(int32_t)(a->x0 + (int64_t)min_rx), (int32_t)(a->y0 + (int64_t)min_ry),
+                           (int32_t)(a->x0 + (int64_t)max_rx), (int32_t)(a->y0 + (int64_t)max_ry)};
+    return true;
 }
 
 static bool subrect_has_seen(const uint8_t *src_pixels, uint8_t src_min_q, size_t slx0, size_t sly0, size_t cols,
@@ -1815,7 +1944,10 @@ static rot_status merge_tile_overlap(rot_canvas *dst, const uint8_t *src_pixels,
     uint32_t didx = tile_lookup(dst, dtx, dty);
     rot_status status = ROT_OK;
     if (didx == TILE_NONE) {
-        status = tile_create(dst, dtx, dty, true, &didx);
+        status = tile_create(dst, dtx, dty, &didx);
+        if (status == ROT_OK) {
+            tile_clear(&dst->tiles[didx]);
+        }
     } else {
         status = tile_ensure_resident(dst, didx);
         if (status == ROT_OK) {
@@ -2336,6 +2468,46 @@ rot_status rot_canvas_read(rot_canvas *canvas, rot_box box, uint8_t *rgba, size_
     return ROT_OK;
 }
 
+/* What one tile gives to a view. */
+typedef struct luma_read {
+    const uint8_t *src; /* NULL where the page was never seen */
+    uint8_t *luma;
+    uint8_t *quality; /* or NULL */
+    size_t cols;
+    size_t rows;
+} luma_read;
+
+typedef struct luma_batch {
+    size_t stride;
+    uint32_t count;
+    luma_read reads[TILE_BATCH];
+} luma_batch;
+
+static void read_tile_luma(void *context, uint32_t part) {
+    const luma_batch *batch = context;
+    const luma_read *read = &batch->reads[part];
+    for (size_t r = 0; r < read->rows; ++r) {
+        const uint8_t *src = read->src != NULL ? read->src + r * ROT_CANVAS_TILE * 4U : NULL;
+        uint8_t *luma = read->luma + r * batch->stride;
+        uint8_t *quality = read->quality != NULL ? read->quality + r * batch->stride : NULL;
+        if (src == NULL) {
+            memset(luma, 0, read->cols);
+            if (quality != NULL) {
+                memset(quality, 0, read->cols);
+            }
+        } else if (quality != NULL) {
+            read_row_luma_qual(luma, quality, src, read->cols);
+        } else {
+            read_row_luma_only(luma, src, read->cols);
+        }
+    }
+}
+
+static void read_pending(luma_batch *batch) {
+    rot_crew_run(batch->count, read_tile_luma, batch);
+    batch->count = 0U;
+}
+
 rot_status rot_canvas_read_luma(rot_canvas *canvas, rot_box box, uint8_t *luma, uint8_t *quality, size_t stride) {
     if (canvas == NULL || box.x1 < box.x0 || box.y1 < box.y0) {
         return ROT_ERR_INVALID_ARG;
@@ -2356,6 +2528,9 @@ rot_status rot_canvas_read_luma(rot_canvas *canvas, rot_box box, uint8_t *luma, 
     int32_t tx1 = floor_div_tile(x1 - 1);
     int32_t ty0 = floor_div_tile(y0);
     int32_t ty1 = floor_div_tile(y1 - 1);
+    luma_batch batch;
+    batch.stride = stride;
+    batch.count = 0U;
 
     for (int32_t ty = ty0; ty <= ty1; ++ty) {
         int64_t tile_y0 = (int64_t)ty * ROT_CANVAS_TILE;
@@ -2374,32 +2549,30 @@ rot_status rot_canvas_read_luma(rot_canvas *canvas, rot_box box, uint8_t *luma, 
             size_t dx0 = (size_t)(ox0 - x0);
 
             uint32_t idx = tile_lookup(canvas, tx, ty);
-            if (idx == TILE_NONE) {
-                for (size_t r = 0; r < rows; ++r) {
-                    memset(luma + (dy0 + r) * stride + dx0, 0, cols);
-                    if (quality != NULL) {
-                        memset(quality + (dy0 + r) * stride + dx0, 0, cols);
-                    }
-                }
-                continue;
+            bool resident = idx == TILE_NONE || canvas->tiles[idx].pixels != NULL;
+            /* Reading a tile from disk may take the memory of one that waits. */
+            if (batch.count == TILE_BATCH || !resident) {
+                read_pending(&batch);
             }
             const uint8_t *pixels = NULL;
             const uint8_t *rmq = NULL;
-            rot_status st = tile_read_pixels(canvas, idx, &pixels, &rmq);
+            rot_status st = idx != TILE_NONE ? tile_read_pixels(canvas, idx, &pixels, &rmq) : ROT_OK;
             if (st != ROT_OK) {
                 return st;
             }
-            (void)rmq;
-            for (size_t r = 0; r < rows; ++r) {
-                const uint8_t *src = pixels + ((ly0 + r) * ROT_CANVAS_TILE + lx0) * 4U;
-                uint8_t *dl = luma + (dy0 + r) * stride + dx0;
-                if (quality != NULL) {
-                    read_row_luma_qual(dl, quality + (dy0 + r) * stride + dx0, src, cols);
-                } else {
-                    read_row_luma_only(dl, src, cols);
-                }
+            size_t at = dy0 * stride + dx0;
+            batch.reads[batch.count++] = (luma_read){
+                .src = pixels != NULL ? pixels + (ly0 * ROT_CANVAS_TILE + lx0) * 4U : NULL,
+                .luma = luma + at,
+                .quality = quality != NULL ? quality + at : NULL,
+                .cols = cols,
+                .rows = rows,
+            };
+            if (!resident) {
+                read_pending(&batch);
             }
         }
     }
+    read_pending(&batch);
     return ROT_OK;
 }

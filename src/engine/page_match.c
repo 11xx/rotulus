@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,7 +44,8 @@ static uint64_t min_overlap_pixels(uint32_t width, uint32_t height, uint64_t div
     return scaled > 256U ? scaled : 256U;
 }
 
-static uint32_t count_interior_textured(const rot_plane *plane, const uint8_t *mask) {
+/* Whether so many blocks that do not touch the edge of a view have detail. */
+static bool has_interior_detail(const rot_plane *plane, const uint8_t *mask, uint32_t enough) {
     uint32_t w = plane->width;
     uint32_t h = plane->height;
     uint32_t textured = 0U;
@@ -71,24 +73,23 @@ static uint32_t count_interior_textured(const rot_plane *plane, const uint8_t *m
                 uint64_t var = nn * (uint64_t)sum2 - (uint64_t)sum * (uint64_t)sum;
                 if (var > UINT64_C(9) * nn * nn) {
                     textured++;
+                    if (textured >= enough) {
+                        return true;
+                    }
                 }
             }
         }
     }
-    return textured;
+    return textured >= enough;
 }
 
 static bool plane_is_blank(const rot_plane *plane, const uint8_t *mask) {
-    rot_agreement self = rot_plane_compare(plane, mask, plane, mask, 0, 0);
     uint32_t min_tex = min_textured_blocks(plane->width, plane->height, 4U);
-    if (self.textured < min_tex) {
-        return true;
-    }
     /* Ignore a 16-pixel perimeter strip so a scrollbar on an otherwise blank page proves nothing. */
-    if (plane->width >= 80U && plane->height >= 80U && count_interior_textured(plane, mask) < min_tex) {
-        return true;
+    if (plane->width >= 80U && plane->height >= 80U) {
+        return !has_interior_detail(plane, mask, min_tex);
     }
-    return false;
+    return rot_plane_compare(plane, mask, plane, mask, 0, 0).textured < min_tex;
 }
 
 bool rot_page_curr_is_blank(rot_page *page, const uint8_t *curr_mask) {
@@ -183,10 +184,28 @@ static bool qual_to_mask_inplace(uint8_t *buf, size_t count) {
     return any != 0U;
 }
 
+typedef struct mask_job {
+    rot_page *page;
+    size_t pixels;
+    uint32_t parts;
+    _Atomic bool any;
+} mask_job;
+
+static void mask_ref_part(void *context, uint32_t part) {
+    mask_job *job = context;
+    size_t from = job->pixels / job->parts * part;
+    size_t end = part + 1U < job->parts ? job->pixels / job->parts * (part + 1U) : job->pixels;
+    if (qual_to_mask(job->page->ref_qual + from, job->page->ref_mask + from, end - from)) {
+        atomic_store(&job->any, true);
+    }
+}
+
 static const uint8_t *get_ref_mask(rot_page *page) {
     if (!page->ref_mask_valid) {
-        size_t pixels = (size_t)page->width * (size_t)page->height;
-        page->ref_any_masked = qual_to_mask(page->ref_qual, page->ref_mask, pixels);
+        mask_job job = {.page = page, .pixels = (size_t)page->width * (size_t)page->height};
+        job.parts = rot_crew_parts(job.pixels / 4U, 16U);
+        rot_crew_run(job.parts, mask_ref_part, &job);
+        page->ref_any_masked = atomic_load(&job.any);
         page->ref_mask_valid = true;
     }
     return page->ref_any_masked ? page->ref_mask : NULL;
@@ -439,17 +458,59 @@ static inline uint32_t step_size(uint32_t a, uint32_t b) {
     return a > b ? a - b : b - a;
 }
 
-/* Sums how far two profiles differ from themselves lag further on, at every step-th place. */
+/* Sums how far two profiles differ from two others. */
 ROT_AVX2_CLONES
-static uint64_t lag_error(const uint32_t *s1, const uint32_t *s2, uint32_t n, uint32_t lag, uint32_t step) {
+static uint64_t profile_error(const uint32_t *restrict a1, const uint32_t *restrict b1, const uint32_t *restrict a2,
+                              const uint32_t *restrict b2, uint32_t n) {
     uint64_t err = 0U;
-    for (uint32_t i = 0U; i < n; i += step) {
-        err += step_size(s1[i], s1[i + lag]) + step_size(s2[i], s2[i + lag]);
+    for (uint32_t i = 0U; i < n; ++i) {
+        err += step_size(a1[i], b1[i]) + step_size(a2[i], b2[i]);
     }
     return err;
 }
 
-static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t len, uint32_t out_lags[4],
+enum {
+    LAG_FIRST = 4,
+    LAG_PARTS = 16,
+    PERIOD_PARTS = 8,
+};
+
+/* The mean step between two profiles and themselves some places further on, for every lag from LAG_FIRST to last. Of a
+ * long profile only every other place counts, so its even places come first and the odd ones from middle on. */
+typedef struct lag_job {
+    const uint32_t *s1;
+    const uint32_t *s2;
+    uint32_t len;
+    uint32_t step;
+    uint32_t middle;
+    uint32_t last;
+    double *scores;
+} lag_job;
+
+static void score_lags(void *context, uint32_t part) {
+    const lag_job *job = context;
+    uint32_t step = job->step;
+    /* Neighbours go to different parts, since a short lag takes longer. */
+    for (uint32_t lag = LAG_FIRST + part; lag <= job->last; lag += LAG_PARTS) {
+        uint32_t n = job->len - lag;
+        uint32_t cnt = (n + step - 1U) / step;
+        uint32_t to = lag / step + (lag % step) * job->middle;
+        uint64_t err = profile_error(job->s1, job->s1 + to, job->s2, job->s2 + to, cnt);
+        job->scores[lag] = cnt > 0U ? (double)err / (double)cnt : 1e30;
+    }
+}
+
+/* Puts the even places of a profile before the odd ones. */
+static void split_profile(uint32_t *restrict profile, uint32_t *restrict scratch, uint32_t len) {
+    uint32_t middle = (len + 1U) / 2U;
+    for (uint32_t i = 0U; i < len; ++i) {
+        scratch[i / 2U + (i % 2U) * middle] = profile[i];
+    }
+    memcpy(profile, scratch, len * sizeof *profile);
+}
+
+/* scores is scratch for len values. The profiles are in another order afterwards. */
+static void find_1d_min_lags(uint32_t *s1, uint32_t *s2, uint32_t len, double *scores, uint32_t out_lags[4],
                              size_t *out_count) {
     *out_count = 0U;
     if (len < 16U) {
@@ -463,12 +524,16 @@ static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t le
     double best_err[4] = {1e30, 1e30, 1e30, 1e30};
     size_t found = 0U;
 
-    uint32_t step = len > 512U ? 2U : 1U;
-    for (uint32_t lag = 4U; lag <= max_lag; ++lag) {
-        uint32_t n = len - lag;
-        uint32_t cnt = (n + step - 1U) / step;
-        uint64_t err = lag_error(s1, s2, n, lag, step);
-        double score = cnt > 0U ? (double)err / (double)cnt : 1e30;
+    lag_job job = {.s1 = s1, .s2 = s2, .len = len, .step = 1U, .last = max_lag, .scores = scores};
+    if (len > 512U) {
+        job.step = 2U;
+        job.middle = (len + 1U) / 2U;
+        split_profile(s1, (uint32_t *)(void *)scores, len);
+        split_profile(s2, (uint32_t *)(void *)scores, len);
+    }
+    rot_crew_run(LAG_PARTS, score_lags, &job);
+    for (uint32_t lag = LAG_FIRST; lag <= max_lag; ++lag) {
+        double score = scores[lag];
         /* Keep well-separated minima (>= 4 px apart) so a wide flat valley does not consume all slots. */
         bool merged = false;
         for (size_t k = 0U; k < found; ++k) {
@@ -521,30 +586,47 @@ static void find_1d_min_lags(const uint32_t *s1, const uint32_t *s2, uint32_t le
     *out_count = found;
 }
 
+enum {
+    PERIOD_ROWS = 256, /* of bytes that a sum of sixteen bits holds */
+};
+
+/* Of every column the brightness and the steps down it, over up to PERIOD_ROWS rows. */
 typedef struct period_sums {
-    uint32_t *level; /* brightness of every column */
-    uint32_t *change; /* brightness steps down every column */
+    uint16_t *level;
+    uint16_t *change;
     uint32_t row_level;
     uint32_t row_change;
 } period_sums;
 
 /* Adds usable pixels x0 to x1 of a row. before is the last usable brightness to their left. */
 ROT_AVX2_CLONES
-static void add_period_run(period_sums *sums, const uint8_t *row, const uint8_t *up, uint32_t x0, uint32_t x1,
-                           uint32_t before) {
-    uint32_t *restrict level = sums->level;
-    uint32_t *restrict change = sums->change;
+static void add_period_run(period_sums *sums, const uint8_t *restrict row, const uint8_t *restrict up, uint32_t x0,
+                           uint32_t x1, uint32_t before) {
+    uint16_t *restrict level = sums->level;
+    uint16_t *restrict change = sums->change;
     uint32_t row_level = 0U;
     uint32_t row_change = step_size(row[x0], before);
     for (uint32_t x = x0; x < x1; ++x) {
-        row_level += row[x];
-        level[x] += row[x];
-    }
-    for (uint32_t x = x0 + 1U; x < x1; ++x) {
-        row_change += step_size(row[x], row[x - 1U]);
+        level[x] = (uint16_t)(level[x] + row[x]);
     }
     for (uint32_t x = x0; up != NULL && x < x1; ++x) {
-        change[x] += step_size(row[x], up[x]);
+        uint8_t step = row[x] > up[x] ? (uint8_t)(row[x] - up[x]) : (uint8_t)(up[x] - row[x]);
+        change[x] = (uint16_t)(change[x] + step);
+    }
+    /* Pieces short enough for sums of sixteen bits, which take half the room. */
+    for (uint32_t from = x0; from < x1; from += PERIOD_ROWS) {
+        uint32_t end = x1 - from < PERIOD_ROWS ? x1 : from + PERIOD_ROWS;
+        uint16_t piece_level = 0U;
+        uint16_t piece_change = 0U;
+        for (uint32_t x = from; x < end; ++x) {
+            piece_level = (uint16_t)(piece_level + row[x]);
+        }
+        for (uint32_t x = from > x0 ? from : x0 + 1U; x < end; ++x) {
+            uint8_t step = row[x] > row[x - 1U] ? (uint8_t)(row[x] - row[x - 1U]) : (uint8_t)(row[x - 1U] - row[x]);
+            piece_change = (uint16_t)(piece_change + step);
+        }
+        row_level += piece_level;
+        row_change += piece_change;
     }
     sums->row_level += row_level;
     sums->row_change += row_change;
@@ -565,46 +647,100 @@ static uint32_t usable_run_end(const uint8_t *mask, uint32_t x, uint32_t width) 
     return x;
 }
 
-static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
-    if (page->curr_periods_valid) {
-        return ROT_OK;
-    }
-    uint32_t w = page->width;
-    uint32_t h = page->height;
-    size_t scratch_elems = ((size_t)w + (size_t)h) * 2U;
-    if (page->period_scratch == NULL) {
-        page->period_scratch = malloc(scratch_elems * sizeof *page->period_scratch);
-        if (page->period_scratch == NULL) {
-            return ROT_ERR_NO_MEMORY;
-        }
-    }
-    memset(page->period_scratch, 0, scratch_elems * sizeof *page->period_scratch);
-    uint32_t *rs1 = page->period_scratch;
-    uint32_t *rs2 = rs1 + h;
-    uint32_t *cs1 = rs2 + h;
-    uint32_t *cs2 = cs1 + w;
+/* Profiles of the brightness of a view and of its steps. Every part sums the columns of its own rows. */
+typedef struct period_job {
+    const rot_plane *view;
+    const uint8_t *mask;
+    uint32_t *row_level;
+    uint32_t *row_change;
+    uint32_t *columns; /* for every part the level and then the change of each column */
+    uint16_t *partial; /* the same for its latest rows */
+    uint32_t parts;
+} period_job;
 
-    for (uint32_t y = 0U; y < h; ++y) {
-        const uint8_t *row = page->curr_plane.luma + (size_t)y * w;
-        const uint8_t *mrow = mask != NULL ? mask + (size_t)y * w : NULL;
+ROT_AVX2_CLONES
+static void move_partial_sums(uint32_t *restrict to, uint16_t *restrict from, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        to[i] += from[i];
+    }
+    memset(from, 0, count * sizeof *from);
+}
+
+static void sum_period_rows(void *context, uint32_t part) {
+    const period_job *job = context;
+    uint32_t w = job->view->width;
+    uint32_t first = rot_crew_share(job->view->height, job->parts, part);
+    uint32_t end = rot_crew_share(job->view->height, job->parts, part + 1U);
+    uint32_t *columns = job->columns + (size_t)part * 2U * w;
+    period_sums sums = {.level = job->partial + (size_t)part * 2U * w};
+    sums.change = sums.level + w;
+    memset(columns, 0, (size_t)w * 2U * sizeof *columns);
+    memset(sums.level, 0, (size_t)w * 2U * sizeof *sums.level);
+    for (uint32_t y = first; y < end; ++y) {
+        if (y > first && (y - first) % PERIOD_ROWS == 0U) {
+            move_partial_sums(columns, sums.level, (size_t)w * 2U);
+        }
+        const uint8_t *row = job->view->luma + (size_t)y * w;
+        const uint8_t *mrow = job->mask != NULL ? job->mask + (size_t)y * w : NULL;
         const uint8_t *up = y > 0U ? row - w : NULL;
-        period_sums sums = {.level = cs1, .change = cs2};
+        sums.row_level = 0U;
+        sums.row_change = 0U;
         uint32_t before = row[0];
         for (uint32_t x = 0U; x < w;) {
             if (mrow != NULL && mrow[x] != 0U) {
                 ++x;
                 continue;
             }
-            uint32_t end = mrow != NULL ? usable_run_end(mrow, x, w) : w;
-            add_period_run(&sums, row, up, x, end, before);
-            before = row[end - 1U];
-            x = end;
+            uint32_t run_end = mrow != NULL ? usable_run_end(mrow, x, w) : w;
+            add_period_run(&sums, row, up, x, run_end, before);
+            before = row[run_end - 1U];
+            x = run_end;
         }
-        rs1[y] = sums.row_level;
-        rs2[y] = sums.row_change;
+        job->row_level[y] = sums.row_level;
+        job->row_change[y] = sums.row_change;
     }
-    find_1d_min_lags(rs1, rs2, h, page->curr_ylags, &page->curr_yn);
-    find_1d_min_lags(cs1, cs2, w, page->curr_xlags, &page->curr_xn);
+    move_partial_sums(columns, sums.level, (size_t)w * 2U);
+}
+
+size_t rot_page_period_scratch_bytes(const rot_page *page) {
+    size_t w = page->width;
+    size_t h = page->height;
+    return (w > h ? w : h) * sizeof(double) + (h + PERIOD_PARTS * w) * 2U * sizeof(uint32_t) +
+           PERIOD_PARTS * w * 2U * sizeof(uint16_t);
+}
+
+static rot_status ensure_curr_periods(rot_page *page, const uint8_t *mask) {
+    if (page->curr_periods_valid) {
+        return ROT_OK;
+    }
+    uint32_t w = page->width;
+    uint32_t h = page->height;
+    if (page->period_scratch == NULL) {
+        page->period_scratch = malloc(rot_page_period_scratch_bytes(page));
+        if (page->period_scratch == NULL) {
+            return ROT_ERR_NO_MEMORY;
+        }
+    }
+    double *scores = page->period_scratch;
+    uint32_t *rows = (uint32_t *)(void *)(scores + (w > h ? w : h));
+    period_job job = {
+        .view = &page->curr_plane,
+        .mask = mask,
+        .row_level = rows,
+        .row_change = rows + h,
+        .columns = rows + (size_t)h * 2U,
+        .partial = (uint16_t *)(void *)(rows + ((size_t)h + (size_t)PERIOD_PARTS * w) * 2U),
+        .parts = rot_crew_parts((uint64_t)w * h, h < PERIOD_PARTS ? h : PERIOD_PARTS),
+    };
+    rot_crew_run(job.parts, sum_period_rows, &job);
+    for (uint32_t part = 1U; part < job.parts; ++part) {
+        const uint32_t *more = job.columns + (size_t)part * 2U * w;
+        for (size_t i = 0U; i < (size_t)w * 2U; ++i) {
+            job.columns[i] += more[i];
+        }
+    }
+    find_1d_min_lags(job.row_level, job.row_change, h, scores, page->curr_ylags, &page->curr_yn);
+    find_1d_min_lags(job.columns, job.columns + w, w, scores, page->curr_xlags, &page->curr_xn);
     page->curr_periods_valid = true;
     page->curr_grid_known = false;
     return ROT_OK;
@@ -682,43 +818,62 @@ static bool weighs_enough(const rot_agreement *rival, uint32_t support) {
     return (uint64_t)rival->equal * 2U >= support;
 }
 
-static void probe_rival_shift(const rot_page *page, const uint8_t *ref_mask, const uint8_t *curr_mask, double tie_eq,
-                              double floor_eq, uint32_t support, int32_t dx, int32_t dy, periodic_lag_set *out,
-                              bool *io_floor_reached) {
-    if (out->count >= sizeof out->dx / sizeof *out->dx) {
-        return;
-    }
-    for (size_t i = 0U; i < out->count; ++i) {
-        if (same_spot(out->dx[i], out->dy[i], dx, dy)) {
-            return;
-        }
-    }
+enum {
+    RIVAL_PROBES = 32, /* both ways along each axis for four lags, and every way across for two by two */
+};
+
+/* Shifts at which the current view may agree with the page as well as where it was matched. */
+typedef struct rival_job {
+    const rot_page *page;
+    const uint8_t *ref_mask;
+    const uint8_t *curr_mask;
+    double least; /* the share of equal blocks that matters */
+    uint32_t support;
+    uint32_t count;
+    int32_t dx[RIVAL_PROBES];
+    int32_t dy[RIVAL_PROBES];
+    double eq[RIVAL_PROBES]; /* 0 where it is below that */
+} rival_job;
+
+static void add_rival_probe(rival_job *job, int32_t dx, int32_t dy) {
+    assert(job->count < RIVAL_PROBES);
+    job->dx[job->count] = dx;
+    job->dy[job->count] = dy;
+    job->count++;
+}
+
+static void probe_rival_shift(void *context, uint32_t part) {
+    rival_job *job = context;
+    const rot_page *page = job->page;
+    int32_t dx = job->dx[part];
+    int32_t dy = job->dy[part];
     uint32_t min_tex = min_textured_blocks(page->width, page->height, 4U);
     uint64_t min_ov = min_overlap_pixels(page->width, page->height, 16U);
-    double least = fmin(tie_eq, floor_eq);
     double eq = 0.0;
     rot_agreement agr =
-        rot_plane_compare_above(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, dx, dy, least);
-    if (agr.overlap >= min_ov && agr.textured >= min_tex && weighs_enough(&agr, support)) {
+        rot_plane_compare_above(&page->ref_plane, job->ref_mask, &page->curr_plane, job->curr_mask, dx, dy, job->least);
+    if (agr.overlap >= min_ov && agr.textured >= min_tex && weighs_enough(&agr, job->support)) {
         eq = (double)agr.equal / (double)agr.textured;
     }
     /* Strong self-periodicity (>= 0.90) of curr_plane exposes periodic aliases even at canvas edges. */
-    rot_agreement sagr =
-        rot_plane_compare_above(&page->curr_plane, curr_mask, &page->curr_plane, curr_mask, dx, dy, fmax(least, 0.90));
-    if (sagr.overlap >= min_ov && sagr.textured >= min_tex && weighs_enough(&sagr, support)) {
+    rot_agreement sagr = rot_plane_compare_above(&page->curr_plane, job->curr_mask, &page->curr_plane, job->curr_mask,
+                                                 dx, dy, fmax(job->least, 0.90));
+    if (sagr.overlap >= min_ov && sagr.textured >= min_tex && weighs_enough(&sagr, job->support)) {
         double seq = (double)sagr.equal / (double)sagr.textured;
         if (seq >= 0.90 && seq > eq) {
             eq = seq;
         }
     }
-    if (eq >= floor_eq) {
-        *io_floor_reached = true;
+    job->eq[part] = eq;
+}
+
+static bool is_known_lag(const periodic_lag_set *set, int32_t dx, int32_t dy) {
+    for (size_t i = 0U; i < set->count; ++i) {
+        if (same_spot(set->dx[i], set->dy[i], dx, dy)) {
+            return true;
+        }
     }
-    if (eq > 0.0 && eq >= tie_eq) {
-        out->dx[out->count] = dx;
-        out->dy[out->count] = dy;
-        out->count++;
-    }
+    return false;
 }
 
 static const double ROT_NO_FLOOR = 2.0; /* above every share */
@@ -735,24 +890,47 @@ static rot_status find_exact_rivals(rot_page *page, const uint8_t *ref_mask, con
         return st;
     }
     double tie_eq = base_eq - 0.015;
+    rival_job job = {
+        .page = page,
+        .ref_mask = ref_mask,
+        .curr_mask = curr_mask,
+        .least = fmin(tie_eq, floor_eq),
+        .support = support,
+    };
     for (size_t i = 0U; i < page->curr_yn; ++i) {
         int32_t d = (int32_t)page->curr_ylags[i];
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, 0, d, out, out_floor_reached);
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, 0, -d, out, out_floor_reached);
+        add_rival_probe(&job, 0, d);
+        add_rival_probe(&job, 0, -d);
     }
     for (size_t i = 0U; i < page->curr_xn; ++i) {
         int32_t d = (int32_t)page->curr_xlags[i];
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, d, 0, out, out_floor_reached);
-        probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -d, 0, out, out_floor_reached);
+        add_rival_probe(&job, d, 0);
+        add_rival_probe(&job, -d, 0);
     }
     for (size_t ix = 0U; ix < page->curr_xn && ix < 2U; ++ix) {
         for (size_t iy = 0U; iy < page->curr_yn && iy < 2U; ++iy) {
             int32_t dx = (int32_t)page->curr_xlags[ix];
             int32_t dy = (int32_t)page->curr_ylags[iy];
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, dx, dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, dx, -dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -dx, dy, out, out_floor_reached);
-            probe_rival_shift(page, ref_mask, curr_mask, tie_eq, floor_eq, support, -dx, -dy, out, out_floor_reached);
+            add_rival_probe(&job, dx, dy);
+            add_rival_probe(&job, dx, -dy);
+            add_rival_probe(&job, -dx, dy);
+            add_rival_probe(&job, -dx, -dy);
+        }
+    }
+    rot_crew_run(job.count, probe_rival_shift, &job);
+
+    /* In the order of the probes, since each shift that ties stands for those beside it. */
+    for (uint32_t i = 0U; i < job.count && out->count < sizeof out->dx / sizeof *out->dx; ++i) {
+        if (is_known_lag(out, job.dx[i], job.dy[i])) {
+            continue;
+        }
+        if (job.eq[i] >= floor_eq) {
+            *out_floor_reached = true;
+        }
+        if (job.eq[i] > 0.0 && job.eq[i] >= tie_eq) {
+            out->dx[out->count] = job.dx[i];
+            out->dy[out->count] = job.dy[i];
+            out->count++;
         }
     }
     return ROT_OK;
@@ -1574,7 +1752,13 @@ enum {
     DIFF_FAR = DIFF_BINS, /* the bin of a usable pixel that differs by more */
     DIFF_MASKED,
     DIFF_CHUNK = 224, /* pixels, few enough for a count to fit one byte */
-    DIFF_CHECK_ROWS = 4,
+    DIFF_CHECK_ROWS = 64,
+    DIFF_PARTS = 16,
+    DIFF_STRONG = 16, /* the step of brightness that makes a strong edge */
+    DIFF_CLOSE_PCT = 95, /* the share of pixels that has to be close */
+    DIFF_EDGE_ROWS = 96,
+    DIFF_EDGES = 32, /* strong edges that are enough to go by */
+    DIFF_SHIFT = 4, /* the largest shift of brightness that whole planes are weighed at */
 };
 
 /* One row of two placed planes; the masks may be NULL. */
@@ -1671,7 +1855,7 @@ static void weigh_diff_row(const diff_row *row, uint32_t from, uint32_t len, uin
             uint16_t ax = (uint16_t)(gx < 0 ? -gx : gx);
             uint16_t ay = (uint16_t)(gy < 0 ? -gy : gy);
             uint16_t step = ax > ay ? ax : ay;
-            uint16_t is_strong = step >= 16U ? keep : 0U;
+            uint16_t is_strong = step >= DIFF_STRONG ? keep : 0U;
             uint16_t is_soft = step >= 6U ? (uint16_t)(keep & ~is_strong) : 0U;
             uint16_t is_close = far <= tol ? 1U : 0U;
             sum += far;
@@ -1685,6 +1869,37 @@ static void weigh_diff_row(const diff_row *row, uint32_t from, uint32_t len, uin
         total->sum_abs += sum;
         *strong = (diff_score){strong->usable + strong_n, strong->close + strong_close, strong->sum_abs + strong_sum};
         *soft = (diff_score){soft->usable + soft_n, soft->close + soft_close, soft->sum_abs + soft_sum};
+    }
+}
+
+/* Counts the pixels on a strong edge of the first plane, and those of them that differ by more than reach. There is a
+ * row above, and a pixel to the left of the first one. */
+ROT_AVX2_CLONES
+static void count_edge_row(const diff_row *row, uint32_t len, uint32_t stride, uint8_t reach, uint64_t *out_edges,
+                           uint64_t *out_off) {
+    static const uint8_t none[DIFF_CHUNK] = {0};
+    for (uint32_t x = 0U; x < len; x += DIFF_CHUNK) {
+        const uint32_t n = len - x < DIFF_CHUNK ? len - x : DIFF_CHUNK;
+        const uint8_t *restrict a = row->a + x;
+        const uint8_t *restrict b = row->b + x;
+        const uint8_t *restrict left = a - 1;
+        const uint8_t *restrict up = a - stride;
+        const uint8_t *restrict ma = row->a_mask != NULL ? row->a_mask + x : none;
+        const uint8_t *restrict mb = row->b_mask != NULL ? row->b_mask + x : none;
+        uint8_t edges = 0U;
+        uint8_t off = 0U;
+        for (uint32_t i = 0U; i < n; ++i) {
+            uint8_t across = a[i] > left[i] ? (uint8_t)(a[i] - left[i]) : (uint8_t)(left[i] - a[i]);
+            uint8_t down = a[i] > up[i] ? (uint8_t)(a[i] - up[i]) : (uint8_t)(up[i] - a[i]);
+            uint8_t gap = a[i] > b[i] ? (uint8_t)(a[i] - b[i]) : (uint8_t)(b[i] - a[i]);
+            uint8_t step = across > down ? across : down;
+            uint8_t edge = step >= DIFF_STRONG ? 1U : 0U;
+            edge &= (uint8_t)(ma[i] | mb[i]) == 0U ? 1U : 0U;
+            edges = (uint8_t)(edges + edge);
+            off = (uint8_t)(off + (edge & (gap > reach ? 1U : 0U)));
+        }
+        *out_edges += edges;
+        *out_off += off;
     }
 }
 
@@ -1715,7 +1930,7 @@ static int best_diff_shift(const diff_counts *counts, double mean, uint32_t tol,
 }
 
 static bool diff_score_passes(const diff_score *score, double *out_l1) {
-    if (score->usable == 0U || score->close * 100U < score->usable * 95U) {
+    if (score->usable == 0U || score->close * 100U < score->usable * DIFF_CLOSE_PCT) {
         return false;
     }
     *out_l1 = (double)score->sum_abs / (double)score->usable;
@@ -1754,29 +1969,67 @@ static diff_row diff_row_at(const rot_plane *a, const uint8_t *a_mask, const rot
     };
 }
 
+/* Two planes with one placed on the other, whose rows are weighed side by side. */
+typedef struct diff_job {
+    const rot_plane *a;
+    const uint8_t *a_mask;
+    const rot_plane *b;
+    const uint8_t *b_mask;
+    diff_overlap over;
+    int32_t ox;
+    int32_t oy;
+    uint32_t tol;
+    uint32_t y_step;
+    int shift; /* of brightness */
+    uint32_t first; /* the row that part 0 begins with, counted in steps */
+    uint32_t rows;
+    diff_counts counts[DIFF_PARTS];
+    diff_score total[DIFF_PARTS];
+    diff_score strong[DIFF_PARTS];
+    diff_score soft[DIFF_PARTS];
+} diff_job;
+
+static diff_row diff_job_row(const diff_job *job, uint32_t r) {
+    return diff_row_at(job->a, job->a_mask, job->b, job->b_mask, &job->over, job->ox, job->oy, r);
+}
+
+static void count_diff_part(void *context, uint32_t part) {
+    diff_job *job = context;
+    diff_counts counts = {0};
+    uint32_t end = rot_crew_share(job->rows, DIFF_PARTS, part + 1U);
+    for (uint32_t r = rot_crew_share(job->rows, DIFF_PARTS, part); r < end; ++r) {
+        diff_row row = diff_job_row(job, (job->first + r) * job->y_step);
+        count_diff_row(&row, job->over.width, &counts);
+    }
+    job->counts[part] = counts;
+}
+
 /* Finds the shift of brightness that brings at least min_pct of the pixels of every y_step-th row within tol. */
-static bool find_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
-                               const diff_overlap *over, int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step,
-                               uint32_t min_pct, int *out_shift, uint64_t *out_usable) {
-    const int max_shift = y_step > 1U ? 5 : 4;
-    const uint32_t rows = (over->height + y_step - 1U) / y_step;
+static bool find_flicker_shift(diff_job *job, uint32_t min_pct, uint64_t *out_usable) {
+    const int max_shift = job->y_step > 1U ? 5 : DIFF_SHIFT;
+    const uint32_t rows = (job->over.height + job->y_step - 1U) / job->y_step;
     diff_counts counts = {0};
     uint64_t close = 0U;
-    for (uint32_t r = 0U; r < rows; ++r) {
-        diff_row row = diff_row_at(a, a_mask, b, b_mask, over, ox, oy, r * y_step);
-        count_diff_row(&row, over->width, &counts);
-        if (r % DIFF_CHECK_ROWS == DIFF_CHECK_ROWS - 1U) {
-            /* Too many pixels are already off, even if every one to come were close. */
-            (void)best_diff_shift(&counts, 0.0, tol, max_shift, &close);
-            uint64_t most = counts.usable + (uint64_t)(rows - 1U - r) * over->width;
-            if ((counts.usable - close) * 100U > most * (100U - min_pct)) {
-                return false;
+    for (job->first = 0U; job->first < rows; job->first += job->rows) {
+        job->rows = rows - job->first < DIFF_CHECK_ROWS ? rows - job->first : DIFF_CHECK_ROWS;
+        rot_crew_run(DIFF_PARTS, count_diff_part, job);
+        for (uint32_t i = 0U; i < DIFF_PARTS; ++i) {
+            counts.usable += job->counts[i].usable;
+            counts.sum += job->counts[i].sum;
+            for (uint32_t k = 0U; k < DIFF_BINS; ++k) {
+                counts.near[k] += job->counts[i].near[k];
             }
         }
+        /* Too many pixels may already be off, even if every one to come were close. */
+        (void)best_diff_shift(&counts, 0.0, job->tol, max_shift, &close);
+        uint64_t most = counts.usable + (uint64_t)(rows - job->first - job->rows) * job->over.width;
+        if ((counts.usable - close) * 100U > most * (100U - min_pct)) {
+            return false;
+        }
     }
-    uint64_t min_ov = min_overlap_pixels(a->width, a->height, 16U);
-    if (y_step > 1U) {
-        min_ov = (min_ov + y_step - 1U) / y_step;
+    uint64_t min_ov = min_overlap_pixels(job->a->width, job->a->height, 16U);
+    if (job->y_step > 1U) {
+        min_ov = (min_ov + job->y_step - 1U) / job->y_step;
     }
     if (counts.usable < min_ov || counts.usable == 0U) {
         return false;
@@ -1785,19 +2038,108 @@ static bool find_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const 
     if (mean < -(double)max_shift - 0.5 || mean > (double)max_shift + 0.5) {
         return false;
     }
-    *out_shift = best_diff_shift(&counts, mean, tol, max_shift, &close);
+    job->shift = best_diff_shift(&counts, mean, job->tol, max_shift, &close);
     *out_usable = counts.usable;
     return close * 100U >= counts.usable * min_pct;
 }
 
-static bool eval_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
-                               int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step, double *out_edge_l1,
-                               double *out_total_l1) {
-    diff_overlap over = {0};
-    int shift = 0;
+static void weigh_diff_part(void *context, uint32_t part) {
+    diff_job *job = context;
+    const diff_overlap *over = &job->over;
     diff_score total = {0};
-    if (!find_diff_overlap(a, ox, oy, &over) || !find_flicker_shift(a, a_mask, b, b_mask, &over, ox, oy, tol, y_step,
-                                                                    y_step > 1U ? 80U : 95U, &shift, &total.usable)) {
+    diff_score strong = {0};
+    diff_score soft = {0};
+    uint32_t end = rot_crew_share(over->height, DIFF_PARTS, part + 1U);
+    for (uint32_t r = rot_crew_share(over->height, DIFF_PARTS, part); r < end; ++r) {
+        diff_row row = diff_job_row(job, r);
+        const bool has_up = (int64_t)over->y0 + r + job->oy > 0;
+        const bool has_left = (int64_t)over->x0 + job->ox > 0;
+        const uint32_t plain = !has_up ? over->width : has_left ? 0U : 1U;
+        const uint32_t stride = job->a->width;
+        weigh_diff_row(&row, 0U, plain, stride, job->shift, job->tol, false, &total, &strong, &soft);
+        weigh_diff_row(&row, plain, over->width, stride, job->shift, job->tol, true, &total, &strong, &soft);
+    }
+    job->total[part] = total;
+    job->strong[part] = strong;
+    job->soft[part] = soft;
+}
+
+static void add_diff_score(diff_score *sum, const diff_score *more) {
+    sum->usable += more->usable;
+    sum->close += more->close;
+    sum->sum_abs += more->sum_abs;
+}
+
+static void count_edge_part(void *context, uint32_t part) {
+    diff_job *job = context;
+    uint64_t edges = 0U;
+    uint64_t off = 0U;
+    uint32_t end = rot_crew_share(job->rows, DIFF_PARTS, part + 1U);
+    for (uint32_t r = rot_crew_share(job->rows, DIFF_PARTS, part); r < end; ++r) {
+        /* The first row and column may have no neighbour, so they are left to weigh_diff_row. */
+        diff_row row = diff_job_row(job, job->first + r + 1U);
+        row.a += 1;
+        row.b += 1;
+        row.a_mask = row.a_mask != NULL ? row.a_mask + 1 : NULL;
+        row.b_mask = row.b_mask != NULL ? row.b_mask + 1 : NULL;
+        count_edge_row(&row, job->over.width - 1U, job->a->width, (uint8_t)(DIFF_SHIFT + job->tol), &edges, &off);
+    }
+    job->strong[part] = (diff_score){.usable = edges, .close = edges - off};
+}
+
+/* Counts strong edges and those of them that are close at any shift of brightness, until so many are off that no more
+ * than most edges can make up for them. Returns whether that happened. */
+static bool edges_are_off(diff_job *job, uint64_t most, diff_score *out) {
+    *out = (diff_score){0};
+    const uint32_t rows = job->over.height - 1U;
+    for (job->first = 0U; job->first < rows; job->first += job->rows) {
+        job->rows = rows - job->first < DIFF_EDGE_ROWS ? rows - job->first : DIFF_EDGE_ROWS;
+        rot_crew_run(DIFF_PARTS, count_edge_part, job);
+        for (uint32_t i = 0U; i < DIFF_PARTS; ++i) {
+            add_diff_score(out, &job->strong[i]);
+        }
+        if (out->usable >= DIFF_EDGES && (out->usable - out->close) * 100U > most * (100U - DIFF_CLOSE_PCT)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The most strong edges that a plane can have wherever another one is laid on it. */
+static uint64_t count_strong_edges(const rot_plane *plane, const uint8_t *mask) {
+    diff_job job;
+    job.a = plane;
+    job.a_mask = mask;
+    job.b = plane;
+    job.b_mask = NULL;
+    job.ox = 0;
+    job.oy = 0;
+    job.tol = 0U;
+    job.y_step = 1U;
+    diff_score all = {0};
+    if (find_diff_overlap(plane, 0, 0, &job.over)) {
+        (void)edges_are_off(&job, UINT64_MAX / 100U, &all);
+    }
+    /* As if every pixel of the first row and column were on one. */
+    return all.usable + plane->width + plane->height;
+}
+
+static bool eval_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const rot_plane *b, const uint8_t *b_mask,
+                               int32_t ox, int32_t oy, uint32_t tol, uint32_t y_step, uint64_t most_edges,
+                               double *out_edge_l1, double *out_total_l1) {
+    diff_job job;
+    job.a = a;
+    job.a_mask = a_mask;
+    job.b = b;
+    job.b_mask = b_mask;
+    job.ox = ox;
+    job.oy = oy;
+    job.tol = tol;
+    job.y_step = y_step;
+    diff_score total = {0};
+    diff_score edges = {0};
+    if (!find_diff_overlap(a, ox, oy, &job.over) || (y_step == 1U && edges_are_off(&job, most_edges, &edges)) ||
+        !find_flicker_shift(&job, y_step > 1U ? 80U : DIFF_CLOSE_PCT, &total.usable)) {
         return false;
     }
     if (y_step > 1U) {
@@ -1805,17 +2147,15 @@ static bool eval_flicker_shift(const rot_plane *a, const uint8_t *a_mask, const 
     }
     diff_score strong = {0};
     diff_score soft = {0};
-    for (uint32_t r = 0U; r < over.height; ++r) {
-        diff_row row = diff_row_at(a, a_mask, b, b_mask, &over, ox, oy, r);
-        const bool has_up = (int64_t)over.y0 + r + oy > 0;
-        const bool has_left = (int64_t)over.x0 + ox > 0;
-        const uint32_t plain = !has_up ? over.width : has_left ? 0U : 1U;
-        weigh_diff_row(&row, 0U, plain, a->width, shift, tol, false, &total, &strong, &soft);
-        weigh_diff_row(&row, plain, over.width, a->width, shift, tol, true, &total, &strong, &soft);
+    rot_crew_run(DIFF_PARTS, weigh_diff_part, &job);
+    for (uint32_t i = 0U; i < DIFF_PARTS; ++i) {
+        add_diff_score(&total, &job.total[i]);
+        add_diff_score(&strong, &job.strong[i]);
+        add_diff_score(&soft, &job.soft[i]);
     }
     *out_total_l1 = (double)total.sum_abs / (double)total.usable;
     /* Never bypass the edge guard; fall back to >= 6 gradient pixels when strong edges are sparse. */
-    if (strong.usable < 32U) {
+    if (strong.usable < DIFF_EDGES) {
         strong = (diff_score){strong.usable + soft.usable, strong.close + soft.close, strong.sum_abs + soft.sum_abs};
     }
     return diff_score_passes(&strong, out_edge_l1);
@@ -1844,7 +2184,7 @@ static bool try_upgrade_integer_or_flicker(rot_page *page, rot_canvas *canvas, i
     bool maybe_flicker = false;
     for (size_t i = 0U; i < 5U; ++i) {
         if (eval_flicker_shift(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, PRE_X[i], PRE_Y[i], 2U,
-                               pre_step, NULL, NULL)) {
+                               pre_step, 0U, NULL, NULL)) {
             maybe_flicker = true;
             break;
         }
@@ -1858,6 +2198,7 @@ static bool try_upgrade_integer_or_flicker(rot_page *page, rot_canvas *canvas, i
     int32_t best_oy = 0;
     double best_edge_l1 = 1e30;
     double best_total_l1 = 1e30;
+    const uint64_t most_edges = count_strong_edges(&page->ref_plane, ref_mask);
     for (int32_t oy = -1; oy <= 1; ++oy) {
         for (int32_t ox = -1; ox <= 1; ++ox) {
             if (!coords_in_bounds((int64_t)ix + ox, (int64_t)iy + oy)) {
@@ -1865,8 +2206,8 @@ static bool try_upgrade_integer_or_flicker(rot_page *page, rot_canvas *canvas, i
             }
             double edge_l1 = 0.0;
             double total_l1 = 0.0;
-            if (!eval_flicker_shift(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, ox, oy, 2U, 1U, &edge_l1,
-                                    &total_l1)) {
+            if (!eval_flicker_shift(&page->ref_plane, ref_mask, &page->curr_plane, curr_mask, ox, oy, 2U, 1U,
+                                    most_edges, &edge_l1, &total_l1)) {
                 continue;
             }
             if (!found || edge_l1 < best_edge_l1 - 1e-6 ||

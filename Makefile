@@ -92,8 +92,8 @@ SCENES_OBJS := $(patsubst %.c,build/obj/%.o,$(SCENES_CORE_SRCS)) $(ENGINE_OBJS)
 
 LIB_BASE_SRCS = src/image.c
 LIB_IO_SRCS = src/engine/writer.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
-LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
-	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
+LIB_PAGE_SRCS = src/engine/crew.c src/engine/plane.c src/engine/anchors.c src/engine/canvas.c \
+	src/engine/motion.c src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
 	src/engine/page_match.c
 LIB_STREAM_SRCS = src/wayland_capture.c src/wayland_windows.c src/screen_stream.c src/screen_stream_fmt.c
 LIB_SRCS = $(LIB_BASE_SRCS) $(LIB_IO_SRCS) $(LIB_PAGE_SRCS) $(LIB_STREAM_SRCS)

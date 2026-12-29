@@ -1,47 +1,12 @@
 #define _GNU_SOURCE
 
 #include "../work_count.h"
-#include "rotulus/page.h"
+#include "moving_view.h"
 #include "rotulus/writer.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-
-enum {
-    VIEW_WIDTH = 1280,
-    VIEW_HEIGHT = 720,
-    STEP = 48,
-    FRAMES = 12,
-    HEADER_ROWS = 56,
-    PAGE_HEIGHT = VIEW_HEIGHT + STEP * FRAMES + 1,
-};
-
-static uint32_t mix(uint32_t v) {
-    v = (v ^ (v >> 15U)) * 0x2C1B3C6DU;
-    v = (v ^ (v >> 12U)) * 0x297A2D39U;
-    return v ^ (v >> 15U);
-}
-
-/* Lines of dark marks of changing width on a light ground. */
-static uint32_t *draw_page(void) {
-    uint32_t *page = malloc((size_t)VIEW_WIDTH * PAGE_HEIGHT * sizeof *page);
-    assert(page != NULL);
-    for (uint32_t y = 0; y < PAGE_HEIGHT; ++y) {
-        for (uint32_t x = 0; x < VIEW_WIDTH; ++x) {
-            uint32_t word = mix(y / 20U * 977U + x / 40U);
-            bool ink = y % 20U >= 6U && x % 40U < word % 40U && (mix(word + x / 3U * 31U + y % 20U / 3U) & 1U) != 0U;
-            page[(size_t)y * VIEW_WIDTH + x] = ink ? 0xFF202428U : 0xFFF4F4F0U;
-        }
-    }
-    return page;
-}
-
-typedef enum view_kind {
-    VIEW_PLAIN = 0,
-    VIEW_HEADER, /* the first rows stay in place */
-    VIEW_BETWEEN, /* every other frame lies between two rows of pixels */
-} view_kind;
 
 /* The mean instructions for one pixel of one frame after the first few. */
 static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step, view_kind kind) {
@@ -52,22 +17,7 @@ static double frame_work(int counter, const uint32_t *page_pixels, uint32_t step
     double work = 0.0;
     enum { WARM = 4 };
     for (uint32_t i = 0; i < FRAMES; ++i) {
-        memcpy(view, page_pixels + (size_t)i * step * VIEW_WIDTH, (size_t)VIEW_WIDTH * VIEW_HEIGHT * sizeof *view);
-        if (kind == VIEW_HEADER) {
-            memcpy(view, page_pixels, (size_t)VIEW_WIDTH * HEADER_ROWS * sizeof *view);
-        }
-        for (size_t k = 0; kind == VIEW_BETWEEN && i % 2U == 1U && k < (size_t)VIEW_WIDTH * VIEW_HEIGHT; ++k) {
-            const uint32_t *from = page_pixels + (size_t)i * step * VIEW_WIDTH + k;
-            uint32_t below = from[VIEW_WIDTH];
-            view[k] = ((from[0] >> 1U) & 0x7F7F7F7FU) + ((below >> 1U) & 0x7F7F7F7FU);
-        }
-        rot_frame frame = {
-            .width = VIEW_WIDTH,
-            .height = VIEW_HEIGHT,
-            .stride = VIEW_WIDTH * 4U,
-            .pixels = (const uint8_t *)view,
-            .bgr = true,
-        };
+        rot_frame frame = moving_view(page_pixels, i, step, kind, view);
         rot_page_step got = {0};
         work_start(counter);
         rot_status st = rot_page_add(page, &frame, &got);
@@ -105,6 +55,9 @@ static double png_work(int counter, uint32_t *page_pixels) {
 }
 
 int main(void) {
+    /* Only the instructions of this thread are counted. */
+    cpu_set_t before;
+    use_one_processor(&before);
     int counter = work_counter_open();
     uint32_t *page = draw_page();
     double still = frame_work(counter, page, 0U, VIEW_PLAIN);
@@ -117,9 +70,9 @@ int main(void) {
     fflush(stdout);
     /* Each limit is a fifth to a half above what it takes. */
     assert(still <= 5.5);
-    assert(moving <= 50.0);
-    assert(header <= 170.0);
-    assert(between <= 230.0);
+    assert(moving <= 45.0);
+    assert(header <= 110.0);
+    assert(between <= 200.0);
     assert(png <= 40.0);
     free(page);
     if (counter >= 0) {

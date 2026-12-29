@@ -99,6 +99,7 @@ void rot_page_record_recent(rot_part_rec *part, int32_t x, int32_t y) {
 
 enum {
     CELL_PIXELS = ROT_FIXED_CELL * ROT_FIXED_CELL,
+    CELL_CORE = 24, /* pixels that stood still, from which a cell counts as fixed when the match is not exact */
 };
 
 typedef struct corr_accum {
@@ -751,31 +752,68 @@ static bool plane_pair_is_edge_fade(const rot_page *page, const uint8_t *a_luma,
         page_bg, a_between, b_between);
 }
 
-static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, uint32_t cx, uint32_t cy, bool exact,
-                                        bool on_edge, uint8_t page_bg, const cell_metrics *m, bool *out_fwd_true_fade,
-                                        bool *out_curr_faded, bool *out_curr_is_bg) {
+/* What a changed cell of a view at rest calls for. */
+typedef enum cell_change {
+    CELL_SAME = 0,
+    CELL_NEW, /* it is what the page shows now */
+    CELL_UNSURE, /* it may be back to what it was in the next frame */
+    CELL_COVERED, /* the same, over a part of the page that was seen well */
+} cell_change;
+
+/* What there is to know of a cell before deciding on it. It does not depend on what is decided on other cells, except
+ * that find_bwd_shift looks at where the fixed ones are. */
+typedef struct cell_look {
+    uint32_t cx;
+    cell_metrics m;
+    moved_cell_stats moved; /* where has_moved is set */
+    bool has_moved;
+    cell_change change; /* of a view at rest */
+    bool fwd_true_fade;
+    bool curr_faded;
+    bool curr_is_bg;
+    bool bwd_fade;
+} cell_look;
+
+/* fwd is the view against the page. */
+static void judge_view_fades(const rot_page *page, uint32_t cy, uint8_t page_bg, const corr_accum *fwd,
+                             cell_look *look) {
+    const uint8_t *curr = page->curr_plane.luma;
+    const uint8_t *ref = page->ref_plane.luma;
+    look->fwd_true_fade = corr_is_fade(fwd, true) || plane_pair_is_edge_fade(page, curr, ref, page->ref_qual, 0, 0,
+                                                                             look->cx, cy, fwd, page_bg, true);
+    look->curr_faded = corr_is_fade(fwd, false) || plane_pair_is_edge_fade(page, curr, ref, page->ref_qual, 0, 0,
+                                                                           look->cx, cy, fwd, page_bg, false);
+    look->curr_is_bg = corr_is_blank_bg(fwd, page_bg);
+}
+
+static void judge_fades(const rot_page *page, uint32_t cx, uint32_t cy, uint8_t page_bg, cell_look *look) {
+    const cell_metrics *m = &look->m;
+    const uint8_t *curr = page->curr_plane.luma;
+    judge_view_fades(page, cy, page_bg, &m->fwd, look);
+    look->bwd_fade = corr_is_fade(&m->bwd, false) || corr_is_blank_bg(&m->bwd, page_bg) ||
+                     (m->use_bwd && plane_pair_is_edge_fade(page, page->prev_plane.luma, curr, NULL, -m->bdx, -m->bdy,
+                                                            cx, cy, &m->bwd, page_bg, false));
+}
+
+/* Whether a cell shows what the page has there, or nearly so. */
+static bool cell_agrees(const cell_metrics *m) {
+    return m->valid_fwd >= 16U && m->fwd_contra_px < 4U && m->sum_fwd_diff <= m->valid_fwd * 4U;
+}
+
+static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, uint32_t cy, bool exact, bool on_edge,
+                                        uint8_t page_bg, const cell_look *look) {
+    const cell_metrics *m = &look->m;
+    uint32_t cx = look->cx;
     size_t idx = (size_t)cy * page->cells_w + cx;
     rot_cell_state *cs = &page->cells[idx];
-    uint32_t min_core = exact ? 16U : 24U;
+    uint32_t min_core = exact ? 16U : CELL_CORE;
     uint32_t static_contra = m->static_fwd_px > m->static_bwd_px ? m->static_fwd_px : m->static_bwd_px;
     uint32_t static_range = m->static_max >= m->static_min ? (uint32_t)(m->static_max - m->static_min) : 0U;
     bool mostly_same =
         m->pixels > 0U && (m->same_px * 4U >= m->pixels * 3U) && (exact || m->sum_view_diff <= m->pixels * 5U);
     bool near_fixed = exact && !on_edge && cell_has_fixed_neighbour(page, cx, cy);
-    bool fwd_true_fade =
-        corr_is_fade(&m->fwd, true) || plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
-                                                               page->ref_qual, 0, 0, cx, cy, &m->fwd, page_bg, true);
-    bool curr_faded =
-        corr_is_fade(&m->fwd, false) || plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
-                                                                page->ref_qual, 0, 0, cx, cy, &m->fwd, page_bg, false);
-    bool curr_is_bg = corr_is_blank_bg(&m->fwd, page_bg);
-    *out_fwd_true_fade = fwd_true_fade;
-    *out_curr_faded = curr_faded;
-    *out_curr_is_bg = curr_is_bg;
-    bool fwd_fade = fwd_true_fade || curr_is_bg;
-    bool bwd_fade = corr_is_fade(&m->bwd, false) || corr_is_blank_bg(&m->bwd, page_bg) ||
-                    (m->use_bwd && plane_pair_is_edge_fade(page, page->prev_plane.luma, page->curr_plane.luma, NULL,
-                                                           -m->bdx, -m->bdy, cx, cy, &m->bwd, page_bg, false));
+    bool fwd_fade = look->fwd_true_fade || look->curr_is_bg;
+    bool bwd_fade = look->bwd_fade;
     bool corr_fade = (m->static_bwd_px > m->static_fwd_px) ? bwd_fade : fwd_fade;
     int bg_dmin = (int)m->static_min - (int)page_bg;
     int bg_dmax = (int)m->static_max - (int)page_bg;
@@ -799,7 +837,7 @@ static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, uint
         has_contra = false;
     }
 
-    bool agrees_canvas = m->valid_fwd >= 16U && m->fwd_contra_px < 4U && m->sum_fwd_diff <= m->valid_fwd * 4U;
+    bool agrees_canvas = cell_agrees(m);
     bool holds_glass = (cs->flags & ROT_CELL_FLAG_FIXED) != 0U && exact && !corr_fade && m->valid_fwd >= 16U &&
                        m->fwd_contra_px * 2U >= m->valid_fwd && m->sum_view_diff < m->sum_fwd_diff;
 
@@ -850,9 +888,7 @@ static rot_status update_one_fixed_cell(rot_page *page, rot_part_rec *part, uint
     return ROT_OK;
 }
 
-static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, uint32_t cx,
-                                          uint32_t cy, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
-                                          bool *io_shielded) {
+static cell_change judge_changed_cell(const rot_page *page, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     uint8_t rmin = 255U;
     uint8_t rmax = 0U;
     uint8_t cmin = 255U;
@@ -908,7 +944,7 @@ static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, in
         }
     }
     if (valid < 16U || diff_ref == 0U) {
-        return ROT_OK;
+        return CELL_SAME;
     }
     uint32_t c_range = (uint32_t)(cmax - cmin);
     uint32_t r_range = (uint32_t)(rmax - rmin);
@@ -916,20 +952,18 @@ static rot_status upgrade_stationary_cell(rot_page *page, rot_part_rec *part, in
                    (mono_fade * 4U >= diff_ref * 3U && c_range >= r_range);
     bool confirmed = agree_prev == diff_ref && c_range >= r_range;
     if (fade_in || confirmed) {
-        rot_page_invalidate_ref_cache(page);
-        rot_box box = {x + (int32_t)x0, y + (int32_t)y0, x + (int32_t)x1, y + (int32_t)y1};
-        return rot_canvas_distrust(part->canvas, box);
+        return CELL_NEW;
     }
-    page->unconfirmed_change = true;
-    /* Shield clean background against unconfirmed 1-frame stationary occluders. */
-    if (min_diff_q >= 16U) {
-        if (!*io_shielded) {
-            memcpy(page->refresh_fixed, page->fixed_cells, page->cell_count);
-            *io_shielded = true;
-        }
-        page->refresh_fixed[(size_t)cy * page->cells_w + cx] = 1U;
+    return min_diff_q >= 16U ? CELL_COVERED : CELL_UNSURE;
+}
+
+/* Keeps a cell of the page as it is in this frame. */
+static void shield_cell(rot_page *page, size_t idx, bool *io_shielded) {
+    if (!*io_shielded) {
+        memcpy(page->refresh_fixed, page->fixed_cells, page->cell_count);
+        *io_shielded = true;
     }
-    return ROT_OK;
+    page->refresh_fixed[idx] = 1U;
 }
 
 static bool row_diff_stats(const rot_page *page, uint32_t y, uint32_t *out_valid, uint32_t *out_diff,
@@ -1105,11 +1139,7 @@ static rot_status apply_moved_cell_policy(rot_page *page, rot_part_rec *part, in
     bool cell_fade = fwd_true_fade && !(s->same_non_bg >= 4U && s->large_diff_px >= 4U);
     if (!cell_fade &&
         ((!flicker_cell && s->min_diff_q >= 16U) || (flicker_cell && s->strong_diff > 0U && s->min_strong_q >= 16U))) {
-        if (!*io_shielded) {
-            memcpy(page->refresh_fixed, page->fixed_cells, page->cell_count);
-            *io_shielded = true;
-        }
-        page->refresh_fixed[idx] = 1U;
+        shield_cell(page, idx, io_shielded);
     }
     return ROT_OK;
 }
@@ -1172,6 +1202,18 @@ static void scan_cell_row(const rot_page *page, uint32_t cy, uint32_t cells, int
     }
 }
 
+static bool cell_shows_page(const rot_page *page, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (x1 - x0 != ROT_FIXED_CELL) {
+        return false;
+    }
+    uint64_t differs = 0U;
+    for (uint32_t y = y0; y < y1; ++y) {
+        size_t at = (size_t)y * page->width + x0;
+        differs |= cell_row(page->curr_plane.luma + at) ^ cell_row(page->ref_plane.luma + at);
+    }
+    return differs == 0U;
+}
+
 static bool cell_shows_last_frame(const rot_page *page, uint32_t x0, uint32_t y0, int32_t dx, int32_t dy) {
     for (uint32_t y = y0; y < y0 + ROT_FIXED_CELL; ++y) {
         const uint8_t *prev = page->prev_plane.luma + (size_t)y * page->width + x0;
@@ -1184,10 +1226,11 @@ static bool cell_shows_last_frame(const rot_page *page, uint32_t x0, uint32_t y0
     return true;
 }
 
-static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t px, int32_t py, uint32_t cx,
-                               uint32_t cy, int32_t dx, int32_t dy) {
-    size_t idx = (size_t)cy * page->cells_w + cx;
-    rot_cell_state *cs = &page->cells[idx];
+/* Whether a cell has nothing to tell: it shows what the page has there, or on an exact match the page has nothing there,
+ * and the last frame shows it where it was then. */
+static bool cell_can_skip(const rot_page *page, const rot_part_rec *part, const uint64_t *row_scan, int32_t px,
+                          int32_t py, uint32_t cx, uint32_t cy, int32_t dx, int32_t dy, bool exact) {
+    const rot_cell_state *cs = &page->cells[(size_t)cy * page->cells_w + cx];
     if ((cs->flags & ROT_CELL_FLAG_FIXED) != 0U) {
         return false;
     }
@@ -1200,34 +1243,251 @@ static bool cell_try_fast_skip(rot_page *page, const rot_part_rec *part, int32_t
     uint32_t y1 = y0 + ROT_FIXED_CELL;
 
     const uint32_t cells = page->width / ROT_FIXED_CELL;
-    const uint64_t *scan = page->cell_scan + cx;
+    const uint64_t *scan = row_scan + cx;
     bool all_seen = scan[0] == ~BYTE_LOW_BITS;
     bool all_unseen = scan[cells] == 0U;
     if ((!all_seen && !all_unseen) || (all_seen && scan[(size_t)cells * 2U] != 0U)) {
         return false;
     }
-    if (all_unseen && cs->contra_count != 0U) {
+    if (all_unseen && (!exact || cs->contra_count != 0U)) {
         return false;
     }
 
     int32_t bdx = dx;
     int32_t bdy = dy;
     if (find_bwd_shift(page, part, px, py, x0, y0, x1, y1, dx, dy, &bdx, &bdy)) {
-        bool same =
-            (bdx == dx && bdy == dy) ? scan[(size_t)cells * 3U] == 0U : cell_shows_last_frame(page, x0, y0, bdx, bdy);
-        if (!same) {
-            return false;
+        return (bdx == dx && bdy == dy) ? scan[(size_t)cells * 3U] == 0U
+                                        : cell_shows_last_frame(page, x0, y0, bdx, bdy);
+    }
+    return true;
+}
+
+/* One pass over the cells of a view that moved. A few rows of cells at a time are looked at side by side, and then
+ * decided on one after the other. */
+typedef struct cell_pass {
+    rot_page *page;
+    rot_part_rec *part;
+    int32_t x;
+    int32_t y;
+    int32_t dx;
+    int32_t dy;
+    bool exact;
+    uint8_t page_bg;
+    bool *shielded;
+    uint32_t cy0; /* the rows that are looked at now */
+    uint32_t rows;
+    uint32_t parts;
+    uint32_t look_count[ROT_CELL_ROWS]; /* in each row */
+} cell_pass;
+
+/* Looks at a cell. Returns false where there is nothing to decide, just as in cell_can_skip. */
+static bool look_at_cell(const cell_pass *pass, uint32_t cx, uint32_t cy, cell_look *look) {
+    const rot_page *page = pass->page;
+    look->cx = cx;
+    look->has_moved = false;
+    look->m = measure_cell(page, pass->part, pass->x, pass->y, cx, cy, pass->dx, pass->dy, pass->exact);
+    bool fixed = page->fixed_cells[(size_t)cy * page->cells_w + cx] != 0U;
+    if (!pass->exact && !fixed && cell_agrees(&look->m) && look->m.static_fwd_px < CELL_CORE &&
+        look->m.static_bwd_px < CELL_CORE) {
+        return false;
+    }
+    judge_fades(page, cx, cy, pass->page_bg, look);
+    return true;
+}
+
+/* Returns the view against the page. */
+static corr_accum look_at_move(const cell_pass *pass, uint32_t cy, cell_look *look) {
+    const rot_page *page = pass->page;
+    uint32_t x0 = look->cx * ROT_FIXED_CELL;
+    uint32_t y0 = cy * ROT_FIXED_CELL;
+    uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+    uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+    corr_accum fwd = {0};
+    look->moved = scan_moved_cell(page, x0, y0, x1, y1, pass->dx, pass->dy, pass->page_bg, &fwd);
+    look->has_moved = true;
+    return fwd;
+}
+
+/* Scans a row for cell_can_skip. Returns whether any of its cells can be skipped. */
+static bool scan_row(const cell_pass *pass, uint32_t cy, uint64_t *scan) {
+    const rot_page *page = pass->page;
+    if ((cy + 1U) * ROT_FIXED_CELL > page->height) {
+        return false;
+    }
+    scan_cell_row(page, cy, page->width / ROT_FIXED_CELL, pass->dx, pass->dy, scan);
+    return true;
+}
+
+static void look_at_rows(void *context, uint32_t part) {
+    cell_pass *pass = context;
+    const rot_page *page = pass->page;
+    uint64_t *scan = page->cell_scan + (size_t)part * page->cells_w * ROT_CELL_SCAN_WORDS;
+    uint32_t end = rot_crew_share(pass->rows, pass->parts, part + 1U);
+    for (uint32_t r = rot_crew_share(pass->rows, pass->parts, part); r < end; ++r) {
+        uint32_t cy = pass->cy0 + r;
+        uint8_t *skipped = page->cell_skipped + (size_t)r * page->cells_w;
+        cell_look *looks = page->cell_looks + (size_t)r * page->cells_w;
+        uint32_t count = 0U;
+        bool can_skip = scan_row(pass, cy, scan);
+        for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
+            skipped[cx] = can_skip && cell_can_skip(page, pass->part, scan, pass->x, pass->y, cx, cy, pass->dx,
+                                                    pass->dy, pass->exact)
+                              ? 1U
+                              : 0U;
+            if (skipped[cx] != 0U) {
+                continue;
+            }
+            if (!look_at_cell(pass, cx, cy, &looks[count])) {
+                skipped[cx] = 1U;
+                continue;
+            }
+            if (pass->exact && page->fixed_cells[(size_t)cy * page->cells_w + cx] == 0U) {
+                (void)look_at_move(pass, cy, &looks[count]);
+            }
+            count++;
+        }
+        pass->look_count[r] = count;
+    }
+}
+
+static void forget_streaks(rot_cell_state *restrict cells, const uint8_t *restrict skipped, uint32_t count) {
+    for (uint32_t i = 0U; i < count; ++i) {
+        uint8_t keep = skipped[i] != 0U ? 0U : UINT8_MAX;
+        cells[i].same_streak &= keep;
+        cells[i].contra_count &= keep;
+        cells[i].diff_streak &= keep;
+    }
+}
+
+static rot_status decide_on_cell(const cell_pass *pass, uint32_t cy, cell_look *look, bool *io_row_has_fixed) {
+    rot_page *page = pass->page;
+    uint32_t cx = look->cx;
+    size_t idx = (size_t)cy * page->cells_w + cx;
+    bool on_edge = cy == 0U || cy + 1U == page->cells_h || cx == 0U || cx + 1U == page->cells_w;
+    rot_status st = update_one_fixed_cell(page, pass->part, cy, pass->exact, on_edge, pass->page_bg, look);
+    if (st != ROT_OK) {
+        return st;
+    }
+    if (*pass->shielded) {
+        page->refresh_fixed[idx] = page->fixed_cells[idx];
+    }
+    if (page->fixed_cells[idx] != 0U) {
+        *io_row_has_fixed = true;
+        return ROT_OK;
+    }
+    if (!pass->exact) {
+        return ROT_OK;
+    }
+    if (!look->has_moved) {
+        (void)look_at_move(pass, cy, look);
+    }
+    uint32_t x0 = cx * ROT_FIXED_CELL;
+    uint32_t y0 = cy * ROT_FIXED_CELL;
+    uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+    uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+    return apply_moved_cell_policy(page, pass->part, pass->x, pass->y, cx, cy, x0, y0, x1, y1, pass->dx, pass->dy,
+                                   &look->moved, look->fwd_true_fade, look->curr_faded, look->curr_is_bg,
+                                   *io_row_has_fixed, pass->shielded);
+}
+
+/* Looks at the cells of a row from first on and decides on each before looking at the next. */
+static rot_status finish_cell_row(const cell_pass *pass, uint32_t cy, uint32_t first, bool row_has_fixed) {
+    rot_page *page = pass->page;
+    uint64_t *scan = page->cell_scan;
+    bool can_skip = scan_row(pass, cy, scan);
+    for (uint32_t cx = first; cx < page->cells_w; ++cx) {
+        uint8_t skipped = 1U;
+        if (can_skip &&
+            cell_can_skip(page, pass->part, scan, pass->x, pass->y, cx, cy, pass->dx, pass->dy, pass->exact)) {
+            forget_streaks(&page->cells[(size_t)cy * page->cells_w + cx], &skipped, 1U);
+            continue;
+        }
+        cell_look look;
+        if (!look_at_cell(pass, cx, cy, &look)) {
+            forget_streaks(&page->cells[(size_t)cy * page->cells_w + cx], &skipped, 1U);
+            continue;
+        }
+        rot_status st = decide_on_cell(pass, cy, &look, &row_has_fixed);
+        if (st != ROT_OK) {
+            return st;
         }
     }
+    return ROT_OK;
+}
 
-    cs->same_streak = 0U;
-    cs->contra_count = 0U;
-    cs->diff_streak = 0U;
-    return true;
+/* Decides on the rows that were looked at. Once a cell becomes fixed or ceases to be, what was seen of those after it
+ * may not hold, so they are looked at again. */
+static rot_status decide_on_rows(const cell_pass *pass) {
+    rot_page *page = pass->page;
+    bool stale = false;
+    for (uint32_t r = 0U; r < pass->rows; ++r) {
+        uint32_t cy = pass->cy0 + r;
+        bool row_has_fixed = cell_row_has_fixed(page, cy);
+        uint32_t settled = stale ? 0U : page->cells_w;
+        cell_look *looks = page->cell_looks + (size_t)r * page->cells_w;
+        for (uint32_t i = 0U; !stale && i < pass->look_count[r]; ++i) {
+            size_t idx = (size_t)cy * page->cells_w + looks[i].cx;
+            uint8_t was_fixed = page->fixed_cells[idx];
+            rot_status st = decide_on_cell(pass, cy, &looks[i], &row_has_fixed);
+            if (st != ROT_OK) {
+                return st;
+            }
+            if (page->fixed_cells[idx] != was_fixed) {
+                stale = true;
+                settled = looks[i].cx + 1U;
+            }
+        }
+        forget_streaks(page->cells + (size_t)cy * page->cells_w, page->cell_skipped + (size_t)r * page->cells_w,
+                       settled);
+        rot_status st = settled < page->cells_w ? finish_cell_row(pass, cy, settled, row_has_fixed) : ROT_OK;
+        if (st != ROT_OK) {
+            return st;
+        }
+    }
+    return ROT_OK;
+}
+
+size_t rot_page_cell_scratch_bytes(const rot_page *page) {
+    size_t looks = ROT_CELL_ROWS * (sizeof *page->cell_looks + sizeof *page->cell_skipped);
+    return page->cells_w * (looks + ROT_CELL_PARTS * ROT_CELL_SCAN_WORDS * sizeof *page->cell_scan);
+}
+
+static rot_status prepare_cell_scratch(rot_page *page) {
+    size_t cells = (size_t)page->cells_w * ROT_CELL_ROWS;
+    if (page->cell_looks == NULL) {
+        page->cell_looks = malloc(cells * sizeof *page->cell_looks);
+    }
+    if (page->cell_skipped == NULL) {
+        page->cell_skipped = malloc(cells);
+    }
+    if (page->cell_scan == NULL) {
+        page->cell_scan = malloc((size_t)page->cells_w * ROT_CELL_PARTS * ROT_CELL_SCAN_WORDS * sizeof(uint64_t));
+    }
+    return page->cell_looks != NULL && page->cell_skipped != NULL && page->cell_scan != NULL ? ROT_OK
+                                                                                             : ROT_ERR_NO_MEMORY;
+}
+
+/* Goes through the view a few rows of cells at a time. */
+static rot_status run_cell_rounds(cell_pass *pass, rot_crew_part look, rot_status (*decide)(const cell_pass *)) {
+    const rot_page *page = pass->page;
+    rot_status st = ROT_OK;
+    for (; st == ROT_OK && pass->cy0 < page->cells_h; pass->cy0 += pass->rows) {
+        uint32_t left = page->cells_h - pass->cy0;
+        pass->rows = left < ROT_CELL_ROWS ? left : ROT_CELL_ROWS;
+        uint32_t most = pass->rows < ROT_CELL_PARTS ? pass->rows : ROT_CELL_PARTS;
+        pass->parts = rot_crew_parts((uint64_t)pass->rows * page->width * 4U * ROT_FIXED_CELL, most);
+        rot_crew_run(pass->parts, look, pass);
+        st = decide(pass);
+    }
+    return st;
 }
 
 static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, int32_t x, int32_t y, int32_t dx,
                                             int32_t dy, bool exact, bool *io_shielded) {
+    rot_status st = prepare_cell_scratch(page);
+    if (st != ROT_OK) {
+        return st;
+    }
     /* Snapshot previously confirmed fixed cells into bit 1 before scanning this frame. */
     for (size_t i = 0U; i < page->cell_count; ++i) {
         if ((page->cells[i].flags & ROT_CELL_FLAG_FIXED) != 0U) {
@@ -1236,46 +1496,85 @@ static rot_status run_fused_fixed_and_paint(rot_page *page, rot_part_rec *part, 
             page->cells[i].flags &= (uint8_t)~ROT_CELL_FLAG_PREV_FIXED;
         }
     }
+    cell_pass pass = {
+        .page = page,
+        .part = part,
+        .x = x,
+        .y = y,
+        .dx = dx,
+        .dy = dy,
+        .exact = exact,
+        .page_bg = rot_page_estimate_bg(page),
+        .shielded = io_shielded,
+    };
+    return run_cell_rounds(&pass, look_at_rows, decide_on_rows);
+}
 
-    uint8_t page_bg = rot_page_estimate_bg(page);
-    for (uint32_t cy = 0U; cy < page->cells_h; ++cy) {
-        bool edge_y = (cy == 0U || cy + 1U == page->cells_h);
-        bool row_has_fixed = cell_row_has_fixed(page, cy);
+/* Looks at the cells that are not fixed and do not show what the page has there. */
+static void look_at_changes(void *context, uint32_t part) {
+    cell_pass *pass = context;
+    const rot_page *page = pass->page;
+    bool at_rest = pass->dx == 0 && pass->dy == 0;
+    uint32_t end = rot_crew_share(pass->rows, pass->parts, part + 1U);
+    for (uint32_t r = rot_crew_share(pass->rows, pass->parts, part); r < end; ++r) {
+        uint32_t cy = pass->cy0 + r;
         uint32_t y0 = cy * ROT_FIXED_CELL;
         uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
-        if (exact && y0 + ROT_FIXED_CELL <= page->height) {
-            scan_cell_row(page, cy, page->width / ROT_FIXED_CELL, dx, dy, page->cell_scan);
-        }
+        cell_look *looks = page->cell_looks + (size_t)r * page->cells_w;
+        uint32_t count = 0U;
         for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
-            if (exact && cell_try_fast_skip(page, part, x, y, cx, cy, dx, dy)) {
+            uint32_t x0 = cx * ROT_FIXED_CELL;
+            uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+            if (page->fixed_cells[(size_t)cy * page->cells_w + cx] != 0U || cell_shows_page(page, x0, y0, x1, y1)) {
                 continue;
             }
-            bool on_edge = edge_y || cx == 0U || cx + 1U == page->cells_w;
-            cell_metrics m = measure_cell(page, part, x, y, cx, cy, dx, dy, exact);
-            bool fwd_true_fade = false;
-            bool curr_faded = false;
-            bool curr_is_bg = false;
-            rot_status st = update_one_fixed_cell(page, part, cx, cy, exact, on_edge, page_bg, &m, &fwd_true_fade,
-                                                  &curr_faded, &curr_is_bg);
+            cell_look *look = &looks[count];
+            look->cx = cx;
+            if (at_rest) {
+                look->change = judge_changed_cell(page, x0, y0, x1, y1);
+                count += look->change != CELL_SAME ? 1U : 0U;
+            } else {
+                corr_accum fwd = look_at_move(pass, cy, look);
+                judge_view_fades(page, cy, pass->page_bg, &fwd, look);
+                count++;
+            }
+        }
+        pass->look_count[r] = count;
+    }
+}
+
+static rot_status decide_on_changes(const cell_pass *pass) {
+    rot_page *page = pass->page;
+    bool at_rest = pass->dx == 0 && pass->dy == 0;
+    for (uint32_t r = 0U; r < pass->rows; ++r) {
+        uint32_t cy = pass->cy0 + r;
+        uint32_t y0 = cy * ROT_FIXED_CELL;
+        uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
+        bool row_has_fixed = cell_row_has_fixed(page, cy);
+        const cell_look *looks = page->cell_looks + (size_t)r * page->cells_w;
+        for (uint32_t i = 0U; i < pass->look_count[r]; ++i) {
+            const cell_look *look = &looks[i];
+            uint32_t x0 = look->cx * ROT_FIXED_CELL;
+            uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
+            rot_status st = ROT_OK;
+            if (!at_rest) {
+                st = apply_moved_cell_policy(page, pass->part, pass->x, pass->y, look->cx, cy, x0, y0, x1, y1, pass->dx,
+                                             pass->dy, &look->moved, look->fwd_true_fade, look->curr_faded,
+                                             look->curr_is_bg, row_has_fixed, pass->shielded);
+            } else if (look->change == CELL_NEW) {
+                rot_page_invalidate_ref_cache(page);
+                rot_box box = {pass->x + (int32_t)x0, pass->y + (int32_t)y0, pass->x + (int32_t)x1,
+                               pass->y + (int32_t)y1};
+                st = rot_canvas_distrust(pass->part->canvas, box);
+            } else {
+                page->unconfirmed_change = true;
+                /* Shield clean background against unconfirmed 1-frame stationary occluders. */
+                if (look->change == CELL_COVERED) {
+                    shield_cell(page, (size_t)cy * page->cells_w + look->cx, pass->shielded);
+                }
+            }
             if (st != ROT_OK) {
                 return st;
-            }
-            size_t idx = (size_t)cy * page->cells_w + cx;
-            if (*io_shielded) {
-                page->refresh_fixed[idx] = page->fixed_cells[idx];
-            }
-            if (page->fixed_cells[idx] != 0U) {
-                row_has_fixed = true;
-            } else if (exact) {
-                uint32_t x0 = cx * ROT_FIXED_CELL;
-                uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
-                corr_accum fwd = {0};
-                moved_cell_stats s = scan_moved_cell(page, x0, y0, x1, y1, dx, dy, page_bg, &fwd);
-                st = apply_moved_cell_policy(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &s, fwd_true_fade,
-                                             curr_faded, curr_is_bg, row_has_fixed, io_shielded);
-                if (st != ROT_OK) {
-                    return st;
-                }
             }
         }
     }
@@ -1319,36 +1618,22 @@ rot_status rot_page_update_and_prepare_fixed(rot_page *page, rot_part_rec *part,
             return st;
         }
     } else if (run_exact_paint) {
-        uint8_t page_bg = stationary ? 0U : rot_page_estimate_bg(page);
-        for (uint32_t cy = 0U; cy < page->cells_h; ++cy) {
-            uint32_t y0 = cy * ROT_FIXED_CELL;
-            uint32_t y1 = y0 + ROT_FIXED_CELL < page->height ? y0 + ROT_FIXED_CELL : page->height;
-            for (uint32_t cx = 0U; cx < page->cells_w; ++cx) {
-                size_t idx = (size_t)cy * page->cells_w + cx;
-                if (page->fixed_cells[idx] != 0U) {
-                    continue;
-                }
-                uint32_t x0 = cx * ROT_FIXED_CELL;
-                uint32_t x1 = x0 + ROT_FIXED_CELL < page->width ? x0 + ROT_FIXED_CELL : page->width;
-                if (stationary) {
-                    st = upgrade_stationary_cell(page, part, x, y, cx, cy, x0, y0, x1, y1, &shielded_any);
-                } else {
-                    corr_accum fwd = {0};
-                    moved_cell_stats s = scan_moved_cell(page, x0, y0, x1, y1, dx, dy, page_bg, &fwd);
-                    bool fwd_true_fade = corr_is_fade(&fwd, true) ||
-                                         plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
-                                                                 page->ref_qual, 0, 0, cx, cy, &fwd, page_bg, true);
-                    bool curr_faded = corr_is_fade(&fwd, false) ||
-                                      plane_pair_is_edge_fade(page, page->curr_plane.luma, page->ref_plane.luma,
-                                                              page->ref_qual, 0, 0, cx, cy, &fwd, page_bg, false);
-                    bool curr_is_bg = corr_is_blank_bg(&fwd, page_bg);
-                    st = apply_moved_cell_policy(page, part, x, y, cx, cy, x0, y0, x1, y1, dx, dy, &s, fwd_true_fade,
-                                                 curr_faded, curr_is_bg, cell_row_has_fixed(page, cy), &shielded_any);
-                }
-                if (st != ROT_OK) {
-                    return st;
-                }
-            }
+        st = prepare_cell_scratch(page);
+        cell_pass pass = {
+            .page = page,
+            .part = part,
+            .x = x,
+            .y = y,
+            .dx = dx,
+            .dy = dy,
+            .page_bg = stationary ? 0U : rot_page_estimate_bg(page),
+            .shielded = &shielded_any,
+        };
+        if (st == ROT_OK) {
+            st = run_cell_rounds(&pass, look_at_changes, decide_on_changes);
+        }
+        if (st != ROT_OK) {
+            return st;
         }
     }
     if (shielded_any) {

@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    CREW_PIXELS = 512 * 1024, /* from which a view is worth more than one thread */
+};
+
 static char *dup_cstr(const char *s) {
     size_t len = strlen(s) + 1U;
     char *copy = malloc(len);
@@ -76,7 +80,10 @@ static size_t estimate_page_memory(const rot_page *page, uint64_t *out_spilled) 
         mem += plane_sz;
     }
     if (page->period_scratch != NULL) {
-        mem += ((size_t)page->width + (size_t)page->height) * 2U * sizeof *page->period_scratch;
+        mem += rot_page_period_scratch_bytes(page);
+    }
+    if (page->cell_looks != NULL) {
+        mem += rot_page_cell_scratch_bytes(page);
     }
     if (page->cells != NULL) {
         mem += page->cell_count * (sizeof *page->cells + 2U);
@@ -209,6 +216,9 @@ static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height)
         return ROT_ERR_OVERFLOW;
     }
     compute_budgets(page, width, height);
+    if (pixels >= CREW_PIXELS) {
+        page->crew = rot_crew_open();
+    }
 
     rot_status st = rot_plane_alloc(width, height, &page->curr_plane);
     if (st == ROT_OK) {
@@ -230,10 +240,9 @@ static rot_status init_geometry(rot_page *page, uint32_t width, uint32_t height)
     page->cells = calloc(page->cell_count, sizeof *page->cells);
     page->fixed_cells = calloc(page->cell_count, 1U);
     page->refresh_fixed = malloc(page->cell_count);
-    page->cell_scan = malloc((size_t)page->cells_w * ROT_CELL_SCAN_WORDS * sizeof *page->cell_scan);
     if (page->ref_qual == NULL || page->ref_mask == NULL || page->qual_row == NULL || page->qual_col == NULL ||
         page->qual_two_row == NULL || page->qual_two_col == NULL || page->cells == NULL || page->fixed_cells == NULL ||
-        page->refresh_fixed == NULL || page->cell_scan == NULL) {
+        page->refresh_fixed == NULL) {
         return ROT_ERR_NO_MEMORY;
     }
     rot_page_build_ramps(page);
@@ -1028,6 +1037,10 @@ static void free_capture_scratch(rot_page *page) {
     page->refresh_fixed = NULL;
     free(page->cell_scan);
     page->cell_scan = NULL;
+    free(page->cell_skipped);
+    page->cell_skipped = NULL;
+    free(page->cell_looks);
+    page->cell_looks = NULL;
     rot_anchors_free(&page->curr_anchors);
     rot_anchor_index_close(page->index);
     page->index = NULL;
@@ -1036,6 +1049,8 @@ static void free_capture_scratch(rot_page *page) {
     page->motion_target_prepared = false;
     page->curr_periods_valid = false;
     page->curr_blank_valid = false;
+    rot_crew_close(page->crew);
+    page->crew = NULL;
 }
 
 void rot_page_close(rot_page *page) {
@@ -1131,7 +1146,9 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
     }
     /* A failure can come between two changes that belong together, so the page ends with what it has. */
     if (page->failed == ROT_OK) {
+        rot_crew *before = rot_crew_enter(page->crew);
         page->failed = add_frame(page, frame, out);
+        rot_crew_enter(before);
     }
     return page->failed;
 }
@@ -1143,6 +1160,7 @@ rot_status rot_page_confirm(rot_page *page, const rot_frame *frame) {
     if (page->failed != ROT_OK || !page->unconfirmed_change) {
         return page->failed;
     }
+    rot_crew *before = rot_crew_enter(page->crew);
     page->curr_periods_valid = false;
     page->curr_blank_valid = false;
     uint64_t ha = 0U;
@@ -1151,6 +1169,7 @@ rot_status rot_page_confirm(rot_page *page, const rot_frame *frame) {
     if (page->failed == ROT_OK && shows_last_view(page, ha, hb)) {
         page->failed = confirm_resting_view(page, frame);
     }
+    rot_crew_enter(before);
     return page->failed;
 }
 
