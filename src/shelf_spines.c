@@ -34,7 +34,8 @@ static size_t focus(const rot_shelf_layout *l, const rot_shelf_model *m) {
 
 static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
     rot_shelf_box b = l->cards[l->selected - l->first];
-    int total = (int)l->actions * 50;
+    int n = (int)l->actions, room = (l->left ? l->width - b.x : b.x + b.w) - 150;
+    int zone = room < 50 * n ? room / n : 50, total = zone * n;
     l->bar = beside(b, l->left, 0, total);
     if (m->terms && *m->terms) {
         /* Clear of the neighbouring cards, whose stripes reach further out. */
@@ -57,17 +58,17 @@ static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
     motion->next = elapsed < 112 ? m->now + (elapsed > 96 ? 112 - elapsed : 16) : 0;
     int x = 0;
     for (size_t i = 0; i < l->actions; i++) {
-        int zone = (int)(i + 1) * 50;
+        int far = (int)(i + 1) * zone;
         int end = i < l->wide ? (int)(i + 1) * 31 : total - (int)(l->actions - i - 1) * 31;
         if (motion->next) {
             end += (motion->origin[i] - end) * (112 - (int)elapsed) / 112;
             /* Even a reversal mid-glide must expose the entire pointed zone. */
-            if (i < l->wide ? end > zone : end < zone) {
-                end = zone;
+            if (i < l->wide ? end > far : end < far) {
+                end = far;
             }
         }
         motion->edge[i] = end;
-        l->controls[i].box = beside(b, l->left, zone - 50, 50);
+        l->controls[i].box = beside(b, l->left, far - zone, zone);
         l->controls[i].stripe = beside(b, l->left, x, end - x);
         x = end;
     }
@@ -183,12 +184,12 @@ static void stripes(rot_canvas *c, uint32_t colour) {
         rot_put(c, b, UMBER_FILL, rot_paint(shade), 0);
         b.y += c->m->pressed == a.action ? 2 : 0;
         if (i == l->wide) {
-            rot_icon(c, a.action, b.x + 19, b.y + 21, ink);
+            rot_icon(c, a.icon, b.x + 19, b.y + 21, ink);
             rot_label(c, rot_area(b.x + 8, b.y + b.h - 40, b.w - 16, 32), a.label, 21, 600, 0, ink);
             umber_command *word = &c->commands[c->count - 1];
             word->x = fminf(word->x, roundf((float)(b.x + 14) * c->scale));
         } else {
-            rot_icon(c, a.action, b.x + b.w / 2, b.y + b.h - 24, ink);
+            rot_icon(c, a.icon, b.x + b.w / 2, b.y + b.h - 24, ink);
         }
     }
 }

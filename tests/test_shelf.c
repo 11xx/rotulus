@@ -259,9 +259,14 @@ static void results(void) {
         {.action = ROT_SHELF_SAVE, .label = "Could not save"},
         {.action = ROT_SHELF_REMOVE, .success = true},
         {.action = ROT_SHELF_REMOVE, .label = "Could not remove"},
+        {.action = ROT_SHELF_PROGRAM, .success = true},
+        {.action = ROT_SHELF_LAST_PROGRAM, .label = "Did not work"},
     };
     json_t *record = json_pack("{s:i,s:i,s:s}", "width", 640, "height", 360, "kind", "snip");
     rot_item items[] = {{.id = "a", .record = record}, {.id = "b", .record = record}};
+    json_t *programs = json_pack("{s:{s:s},s:{s:s}}", "a", "name", "Read aloud", "b", "name", "Send");
+    rot_config cfg = rot_config_default();
+    snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "a,b");
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         rot_shelf_result result = {.action = cases[i].action, .id = "a"};
         rot_shelf_finish(&result, cases[i].success, 100);
@@ -270,7 +275,13 @@ static void results(void) {
             continue;
         }
         assert(result.expires == 1600 && !strcmp(result.label, cases[i].label));
-        rot_shelf_model model = {.items = items, .count = 2, .expanded = true, .text = "Copy text", .result = &result};
+        rot_shelf_model model = {.items = items,
+                                 .count = 2,
+                                 .expanded = true,
+                                 .text = "Copy text",
+                                 .result = &result,
+                                 .programs = programs,
+                                 .shown = &cfg};
         for (size_t j = 0; j < 2; j++) {
             model.selected = j;
             rot_shelf_layout l;
@@ -287,6 +298,7 @@ static void results(void) {
         }
     }
     json_decref(record);
+    json_decref(programs);
 }
 
 static void hint_clock(void) {
@@ -355,7 +367,7 @@ static void geometry(const rot_shelf_layout *l, const rot_shelf_model *m) {
     }
     assert(l->first <= m->first && m->first < l->first + l->rows);
     assert(l->selected == m->selected);
-    assert(l->actions == (rot_item_can_scroll(&m->items[m->selected]) ? 5 : 4));
+    assert(l->actions == (rot_item_can_scroll(&m->items[m->selected]) ? 5U : 4U) + (m->programs ? 2 : 0));
     check_box(l, l->close, ROT_SHELF_CLOSE, 0);
     check_box(l, l->settings, ROT_SHELF_SETTINGS, 0);
     assert(apart(l->settings, l->close) && apart(l->settings, l->hint) && apart(l->settings, l->terms));
@@ -395,10 +407,15 @@ static void bounds(const rot_skin *skin, rot_item *items) {
                          .expanded = true,
                          .text = "Enable text",
                          .terms = "Needs a one-time 39 MB download"};
+    json_t *programs = json_pack("{s:{s:s},s:{s:s}}", "a", "name", "Read aloud", "b", "name", "WWWWWWWWWWWWWWWW");
+    rot_config cfg = rot_config_default();
+    snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "b,a");
+    m.shown = &cfg;
     for (size_t i = 0; i < 4; i++) {
         for (size_t j = 0; j < sizeof outputs / sizeof *outputs; j++) {
             int w = outputs[j][0], h = outputs[j][1];
             for (m.count = 1; m.count <= 40; m.count++) {
+                m.programs = m.count % 2 ? programs : NULL;
                 for (m.first = 0; m.first < m.count; m.first++) {
                     m.selected = m.first;
                     rot_shelf_layout l;
@@ -418,6 +435,7 @@ static void bounds(const rot_skin *skin, rot_item *items) {
             }
         }
     }
+    json_decref(programs);
 }
 
 static void sizes(const rot_skin *skin, rot_item *items) {
@@ -768,19 +786,32 @@ static void zones(void) {
     rot_item item = {0};
     rot_shelf_motion motion = {0};
     rot_shelf_model m = {.items = &item, .count = 1, .expanded = true, .motion = &motion};
+    json_t *programs =
+        json_pack("{s:{s:s,s:s},s:{s:s}}", "a", "name", "Read aloud", "icon", "sound", "b", "name", "Send");
+    rot_config cfg = rot_config_default();
+    m.programs = programs;
+    m.shown = &cfg;
     const char *corners[] = {"top-left", "bottom-right"};
     for (size_t side = 0; side < 2; side++) {
-        for (size_t n = 3; n <= 5; n++) {
-            item.record = json_pack("{s:s}", "kind", n == 5 ? "snip" : "scroll");
+        for (size_t n = 3; n <= 7; n++) {
+            /* Seven zones do not fit a screen this narrow at their usual width. */
+            const int wide = n == 7 ? 46 : 50;
+            snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "%s", n == 7 ? "a,b" : n == 6 ? "a" : "");
+            item.record = json_pack("{s:s}", "kind", n >= 5 ? "snip" : "scroll");
             m.text = n > 3 ? "Copy text" : NULL;
             m.hover = ROT_SHELF_NONE;
             rot_shelf_layout l;
             rot_shelf_arrange(&l, &m, 500, 360, corners[side]);
-            assert(l.actions == n && !l.wide && l.bar.w == 50 * (int)n);
+            assert(l.actions == n && !l.wide && l.bar.w == wide * (int)n);
+            for (size_t j = 5; j < n; j++) {
+                assert(l.controls[j - 3].action == (rot_shelf_action)(ROT_SHELF_PROGRAM + j - 5));
+                assert(!strcmp(l.controls[j - 3].label, j == 5 ? "Read aloud" : "Send"));
+                assert(l.controls[j - 3].icon == (j == 5 ? ROT_ICON_SOUND : ROT_ICON_PLAIN));
+            }
             for (size_t j = 0; j < n; j++) {
                 rot_shelf_box zone = l.controls[j].box;
-                assert(zone.w == 50 && zone.h == 100);
-                assert(zone.x == (l.left ? l.bar.x + 50 * (int)j : l.bar.x + l.bar.w - 50 * (int)(j + 1)));
+                assert(zone.w == wide && zone.h == 100);
+                assert(zone.x == (l.left ? l.bar.x + wide * (int)j : l.bar.x + l.bar.w - wide * (int)(j + 1)));
                 for (int x = zone.x; x < zone.x + zone.w; x++) {
                     size_t index = SIZE_MAX;
                     m.hover = rot_shelf_hit(&l, x, zone.y, &index);
@@ -830,6 +861,7 @@ static void zones(void) {
             json_decref(item.record);
         }
     }
+    json_decref(programs);
 }
 
 static void swatch(rot_image img, int first, int count, uint32_t rgb) {

@@ -155,7 +155,7 @@ The file, `argv[0]` and every folder and link on the way to them must belong to 
 {"schema": "rotulus/actions-1", "actions": [{"id": "example-read", "name": "Read aloud", "program": "example", "file": "/usr/share/rotulus/actions/example-read.json", "enabled": true, "shown": true}], "refused": {}}
 ```
 
-A picture offers the first two ids of `actions.enabled` that are found, and `shown` marks them. `refused` maps each file or folder that was left out to the reason.
+A picture shows a button for the first two ids of `actions.enabled` that are found, after Copy text, and `shown` marks them. `refused` maps each file or folder that was left out to the reason.
 
 `rotulus actions run ID [PICTURE]` starts an action with a recent picture, by default the newest, whether the action is turned on or not. It exits 0 once the program has started, 1 if it failed within two seconds, and 2 if there is no such action or picture.
 

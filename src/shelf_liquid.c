@@ -115,7 +115,7 @@ static void draw(rot_canvas *c) {
         } else {
             lit(c, b, on);
         }
-        rot_worded(c, b, a.action, a.label, 14, white);
+        rot_worded(c, b, a.icon, a.label, 14, white);
     }
     if (l->terms.w) {
         smoke(c, l->terms);

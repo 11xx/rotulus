@@ -75,6 +75,8 @@ Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside 
 
 `rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. It uses the first reader that is installed. Run `rotulus text --enable` to download PP-OCR, which comes first. You can also click **Enable text** in the pile after checking the size and licence.
 
+Other programs can add a button to your pictures, for example to read a page aloud. You turn each one on once in `rotulus settings`, where it appears as soon as the program offers it. [How a program offers a button](doc/contract.md#actions-of-other-programs).
+
 The capture commands work from the pixels on screen without help from the application. They ask Wayland to omit the pointer. A cursor already drawn into those pixels can still appear.
 
 On Hyprland, `rotulus --layers exclude` leaves out bars, notifications and other overlays that lie on a window, and shows the window beneath. It works for scrolls too. To make it the default, choose **Leave out** in `rotulus settings`.

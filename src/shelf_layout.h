@@ -4,7 +4,7 @@
 #include "actions.h"
 #include "store.h"
 
-enum { ROT_SHELF_ROWS = 8 };
+enum { ROT_SHELF_ROWS = 8, ROT_SHELF_BUTTONS = 5 + ROT_ACTIONS_SHOWN };
 /* No picture is open: the pointer has not reached one. */
 #define ROT_SHELF_NO_ROW SIZE_MAX
 
@@ -37,7 +37,7 @@ typedef struct rot_shelf_box {
 
 typedef struct rot_shelf_control {
     rot_shelf_box box, stripe;
-    rot_shelf_action action;
+    rot_shelf_action action, icon;
     const char *label;
 } rot_shelf_control;
 
@@ -50,7 +50,7 @@ typedef struct rot_shelf_layout {
     bool left, top, leaving;
     rot_shelf_box pile[3], badge, close, settings, hint, bar, terms, panel;
     rot_shelf_box cards[ROT_SHELF_ROWS];
-    rot_shelf_control controls[6];
+    rot_shelf_control controls[ROT_SHELF_BUTTONS];
     size_t rows, actions, first, selected, wide;
 } rot_shelf_layout;
 
@@ -63,7 +63,7 @@ typedef struct rot_shelf_result {
 } rot_shelf_result;
 
 typedef struct rot_shelf_motion {
-    int edge[6], origin[6];
+    int edge[ROT_SHELF_BUTTONS], origin[ROT_SHELF_BUTTONS];
     size_t actions, wide;
     int64_t start, next;
 } rot_shelf_motion;

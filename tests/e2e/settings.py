@@ -516,6 +516,33 @@ def register(ident, name, body, **more):
     (folder / f"{ident}.json").write_text(json.dumps(manifest))
 
 
+def labels():
+    return Path("labels").read_text().splitlines()
+
+
+def point(p, w, h, text):
+    """Rest on a button of the newest picture. Spines show the words only of the stripe under the pointer."""
+    move(p, w - 100, h - shelf.HANDLE)
+    time.sleep(0.4)
+    move(p, w - 112, h - shelf.ROW)
+    time.sleep(0.3)
+    if SKIN != "spines":
+        move(p, *map(int, until(lambda: still(text), f"no button {text}")))
+        return
+    for x in range(w - 202, w - 500, -50):
+        move(p, x, h - shelf.ROW)
+        time.sleep(0.2)
+        if text in labels():
+            return
+    raise AssertionError(f"no stripe {text}")
+
+
+def press_here(p):
+    p.event(2, 272, 1)
+    time.sleep(0.07)
+    p.event(2, 272, 0)
+
+
 def check_programs(p, w, h):
     rot("config", "set", "shelf.skin", SKIN)
     opened("opened without programs")
@@ -537,6 +564,29 @@ def check_programs(p, w, h):
     press(p, "Close")
     until(lambda: not pid(), "the card stayed")
     print(f"{SKIN} scale {SCALE}: a program is listed and turned on and off")
+
+    register("other", "Send", "exit 1\n", icon="send")
+    rot("config", "set", "actions.enabled", "reader,other")
+    move(p, 50, 50)
+    pictures()
+    until(pid, "pile")
+    newest = Path(recent()[0]["path"]).read_bytes()
+    point(p, w, h, "Read aloud")
+    shot("offered")
+    given = Path("given")
+    assert not given.exists()
+    press_here(p)
+    until(lambda: given.exists() and given.stat().st_size == len(newest), "the program did not get the picture")
+    assert given.read_bytes() == newest and recent()[0]["keep_until"] > time.time() * 1000 + 280000
+    time.sleep(0.3)
+    assert "Did not work" not in labels()
+    point(p, w, h, "Send")
+    press_here(p)
+    until(lambda: "Did not work" in labels(), "a failure is not shown")
+    shot("failed")
+    until(lambda: "Did not work" not in labels(), "the failure stayed")
+    clear()
+    print(f"{SKIN} scale {SCALE}: a program gets the picture, and a failure is shown")
 
 
 def main():

@@ -103,10 +103,45 @@ void rot_shelf_follow(rot_shelf_model *m, const rot_item *items, size_t count) {
     m->first = first != ROT_SHELF_NO_ROW ? first : count ? count - 1 : 0;
 }
 
+static size_t programs(const rot_shelf_model *m, json_t *shown[ROT_ACTIONS_SHOWN]) {
+    return m->shown ? rot_actions_shown(m->programs, m->shown->actions_enabled, shown) : 0;
+}
+
+/* Room for words that a program chose. East Asian characters take the place of two. */
+static int program_width(const rot_skin *skin, const json_t *program) {
+    int n = 0;
+    for (const char *p = json_string_value(json_object_get(program, "name")); *p; p++) {
+        n += (*p & 0xc0) == 0x80 ? 0 : (unsigned char)*p > 0xe0 ? 2 : 1;
+    }
+    return 30 + 8 * n + (skin->widths[0] ? 12 : 0);
+}
+
+/* The rows of buttons grow by as much, whether a picture is open or not. */
+static int programs_width(const rot_skin *skin, const rot_shelf_model *m) {
+    json_t *shown[ROT_ACTIONS_SHOWN];
+    int width = 0;
+    for (size_t i = programs(m, shown); i-- > 0;) {
+        width += skin->bar_height ? program_width(skin, shown[i]) : 50;
+    }
+    return width;
+}
+
+static int add_button(rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_control c) {
+    const rot_shelf_result *r = m->result;
+    if (r && r->label && r->action == c.action && !strcmp(r->id, m->items[l->selected].id)) {
+        c.label = r->label;
+        if (r->width) {
+            c.box.w = r->width;
+        }
+    }
+    l->controls[l->actions++] = c;
+    return c.box.w;
+}
+
 static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
     const rot_skin *skin = l->skin;
     const rot_item *item = &m->items[l->selected];
-    rot_shelf_control buttons[] = {
+    const rot_shelf_control buttons[] = {
         {.action = ROT_SHELF_START_SCROLL, .label = "Scroll", .box.w = 68},
         {.action = ROT_SHELF_TEXT, .label = m->text, .box.w = 108},
         {.action = ROT_SHELF_COPY, .label = "Copy picture", .box.w = 122},
@@ -116,19 +151,18 @@ static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
     int total = 0;
     for (size_t i = rot_item_can_scroll(item) ? 0 : 1; i < sizeof buttons / sizeof *buttons; i++) {
         rot_shelf_control c = buttons[i];
-        if (!c.label) {
-            continue;
-        }
+        c.icon = c.action;
         c.box.w = skin->widths[i] ? skin->widths[i] : c.box.w;
-        const rot_shelf_result *r = m->result;
-        if (r && r->label && r->action == c.action && !strcmp(r->id, item->id)) {
-            c.label = r->label;
-            if (r->width) {
-                c.box.w = r->width;
-            }
+        total += c.label ? add_button(l, m, c) : 0;
+        json_t *shown[ROT_ACTIONS_SHOWN];
+        size_t count = c.action == ROT_SHELF_TEXT ? programs(m, shown) : 0;
+        for (size_t k = 0; k < count; k++) {
+            total += add_button(l, m,
+                                (rot_shelf_control){.action = (rot_shelf_action)(ROT_SHELF_PROGRAM + k),
+                                                    .icon = rot_shelf_program_icon(shown[k]),
+                                                    .label = json_string_value(json_object_get(shown[k], "name")),
+                                                    .box.w = program_width(skin, shown[k])});
         }
-        total += c.box.w;
-        l->controls[l->actions++] = c;
     }
     if (!skin->bar_height) {
         return;
@@ -221,7 +255,7 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         used += b.h + s->gap;
         l->rows++;
     }
-    l->width = l->rows ? s->open : s->closed;
+    l->width = l->rows ? s->open + programs_width(s, m) : s->closed;
     l->height = l->rows ? tallest(m, s, height) - s->gap + s->tail : 176;
     l->height = l->rows && m->standing > l->height ? m->standing : l->height;
     l->width = minimum(width, whole(l->width, l->size));
