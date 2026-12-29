@@ -167,7 +167,8 @@ typedef struct titellus_job {
     uint32_t height;
     bool composite_white; /* blend alpha over white instead of storing it */
     FILE *fp;
-    rot_status status; /* of the first call that failed */
+    /* titellus reads and writes in different threads at the same time, so each has a status of its own. */
+    rot_status read, written;
     rot_cancel_fn cancelled;
     void *cancel_ctx;
     pthread_mutex_t asking; /* titellus asks from any of its threads, the caller answers one at a time */
@@ -192,19 +193,19 @@ static void blend_over_white(uint8_t *rgba, size_t pixels) {
 
 static bool give_rows(void *context, uint32_t y, uint32_t rows, uint8_t *pixels, size_t stride) {
     titellus_job *job = context;
-    job->status = job->source->read(job->source->context, job->y0 + y, rows, pixels, stride);
-    for (uint32_t i = 0; job->status == ROT_OK && job->composite_white && i < rows; ++i) {
+    job->read = job->source->read(job->source->context, job->y0 + y, rows, pixels, stride);
+    for (uint32_t i = 0; job->read == ROT_OK && job->composite_white && i < rows; ++i) {
         blend_over_white(pixels + i * stride, job->source->width);
     }
-    return job->status == ROT_OK;
+    return job->read == ROT_OK;
 }
 
 static bool take_bytes(void *context, const uint8_t *data, size_t size) {
     titellus_job *job = context;
     if (fwrite(data, 1U, size, job->fp) != size) {
-        job->status = rot_writer_status_from_errno(errno);
+        job->written = rot_writer_status_from_errno(errno);
     }
-    return job->status == ROT_OK;
+    return job->written == ROT_OK;
 }
 
 typedef titellus_status (*titellus_writer)(const titellus_rows *rows, const titellus_options *options,
@@ -237,8 +238,12 @@ static rot_status write_with_titellus(titellus_job *job, titellus_writer writer)
         return ROT_ERR_NO_MEMORY;
     case TITELLUS_TOO_LARGE:
         return ROT_ERR_OVERFLOW;
+    case TITELLUS_SOURCE_FAILED:
+        return job->read;
+    case TITELLUS_SINK_FAILED:
+        return job->written;
     default:
-        return (job->status != ROT_OK) ? job->status : ROT_ERR_IO;
+        return ROT_ERR_IO;
     }
 }
 

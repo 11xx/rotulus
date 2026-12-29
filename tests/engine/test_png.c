@@ -10,6 +10,7 @@
 
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef enum pattern {
@@ -167,6 +168,10 @@ static rot_status read_until_failure(void *context, uint32_t y, uint32_t rows, u
     failing_source *f = context;
     if (f->kind == FAIL_READ && y >= f->rows) {
         return ROT_ERR_OVERFLOW;
+    }
+    /* So that rows still arrive after the file could not be written, which must not hide it. */
+    if (f->kind == FAIL_SPACE) {
+        (void)nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
     return read_rows(&f->picture, y, rows, rgba, stride);
 }
