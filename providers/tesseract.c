@@ -235,7 +235,7 @@ static bool row(transcript *t, char *line, ocr_input in, const piece *p) {
     char *word = line + n + 1;
     word[strcspn(word, "\r\n")] = 0;
     size_t len = strlen(word);
-    if (!len || t->elsewhere) {
+    if (strspn(word, " ") == len || t->elsewhere) { /* It finds blank words in pictures and margins. */
         return true;
     }
     if (t->len + len + 2 > WIRE_REPLY) {
