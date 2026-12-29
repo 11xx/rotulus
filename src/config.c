@@ -17,7 +17,6 @@
 
 rot_config rot_config_default(void) {
     return (rot_config){
-        .fps = 60.0,
         .overlay_enabled = true,
         .overlay_color_rgba = 0xF6C177FFU,
         .overlay_width = 4U,

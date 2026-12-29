@@ -424,14 +424,16 @@ static void test_subdamage_and_max_fps(rot_wl_capture *cap, client_proc *cli, do
     rot_screen_stream_close(s);
 }
 
-static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, double scale) {
+/* Pictures that change with every refresh. The caller works on each for work_ms, and then it must still be whole. */
+static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, double scale, double max_fps,
+                                         int work_ms) {
     client_draw(cli, 90U);
     settle_ms(100);
     rot_rect reg = {.x = 160, .y = 120, .width = 320, .height = 240};
     uint32_t ox = (uint32_t)llround(160.0 * scale);
     uint32_t oy = (uint32_t)llround(120.0 * scale);
     rot_screen_stream *s = NULL;
-    rot_screen_stream_config cfg = {.region = reg, .max_fps = 0.0};
+    rot_screen_stream_config cfg = {.region = reg, .max_fps = max_fps};
     rot_status st = rot_screen_stream_open(cap, &cfg, &s);
     assert(st == ROT_OK);
     rot_frame f = {0};
@@ -452,6 +454,9 @@ static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, 
             break;
         }
         assert(st == ROT_OK);
+        if (work_ms > 0) {
+            sleep_ms(work_ms);
+        }
         uint32_t id = 0U;
         bool ok = identify_pattern(&f, 90U, 159U, ox, oy, &id);
         assert(ok);
@@ -473,9 +478,10 @@ static void test_stream_60fps_and_memory(rot_wl_capture *cap, client_proc *cli, 
     long shmem = 0;
     read_mem_kb(&hwm, &rss, &anon, &shmem);
     assert(distinct >= (timed() ? 55U : 20U));
-    printf("PASS stream_60fps: %u/60 distinct exact frames in %.2f s (%.1f fps), cpu=%.2f%%, VmHWM=%ld kB VmRSS=%ld kB "
+    printf("PASS stream_60fps: limit %.0f, %d ms of work, %u/60 exact frames in %.2f s (%.1f fps), cpu=%.2f%%, "
+           "VmHWM=%ld kB VmRSS=%ld kB "
            "RssAnon=%ld kB RssShmem=%ld kB\n",
-           distinct, wall, (double)distinct / wall, cpu_pct, hwm, rss, anon, shmem);
+           max_fps, work_ms, distinct, wall, (double)distinct / wall, cpu_pct, hwm, rss, anon, shmem);
     rot_screen_stream_close(s);
 }
 
@@ -870,7 +876,9 @@ int main(int argc, char **argv) {
     test_prepare_and_cancel_poll(cap, &cli, scale);
     test_offsets_and_grab(cap, &cli, scale);
     test_subdamage_and_max_fps(cap, &cli, scale);
-    test_stream_60fps_and_memory(cap, &cli, scale);
+    test_stream_60fps_and_memory(cap, &cli, scale, 0.0, 0);
+    test_stream_60fps_and_memory(cap, &cli, scale, 60.0, 0);
+    test_stream_60fps_and_memory(cap, &cli, scale, 0.0, 10);
     test_signal_during_wait(cap, &cli, scale);
     test_full_output_memory(cap, &cli);
     test_wlr_fallback(&cli, scale);

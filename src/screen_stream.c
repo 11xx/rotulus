@@ -47,8 +47,11 @@ typedef struct output_slot {
     rot_slot_geom geom;
     rot_grab grab; /* What a buffer holds. */
 
-    shm_buf buf;
+    shm_buf buf; /* The next frame goes here. */
     bool buf_needs_full_damage;
+    shm_buf lent; /* The caller may still read it. */
+    bool buf_is_older; /* It lacks the changes that dmg tells of. */
+    uint32_t fills; /* Requests for buf since it was lent. */
     bool has_delivered;
 
     struct ext_image_capture_source_v1 *ext_src;
@@ -85,7 +88,7 @@ typedef struct output_slot {
     bool frame_y_invert;
     int32_t last_transform;
     bool last_y_invert;
-    rot_damage_rect dmg[MAX_DAMAGE_RECTS];
+    rot_damage_rect dmg[MAX_DAMAGE_RECTS]; /* Of the last frame, until the next request. */
     size_t dmg_count;
     bool dmg_overflow;
 } output_slot;
@@ -100,6 +103,7 @@ struct rot_screen_stream {
     bool windows_only;
     void *workspaces[ROT_WL_MAX_OUTPUTS]; /* What each output showed at first. */
     int64_t min_interval_ns;
+    int64_t paced_ns; /* When the last frame was due. */
     int64_t next_request_ns;
     uint64_t applied_topology_gen;
     uint64_t applied_outputs_gen;
@@ -397,8 +401,6 @@ static void reset_frame_state(output_slot *s) {
     s->fail_reason = 0U;
     s->frame_transform = 0;
     s->frame_y_invert = false;
-    s->dmg_count = 0U;
-    s->dmg_overflow = false;
     s->wlr_fmt = 0U;
     s->wlr_w = 0U;
     s->wlr_h = 0U;
@@ -412,6 +414,7 @@ static void reset_frame_state(output_slot *s) {
 static void destroy_slot(output_slot *s) {
     reset_frame_state(s);
     shm_buf_free(&s->buf);
+    shm_buf_free(&s->lent);
     if (s->ext_sess != NULL) {
         ext_image_copy_capture_session_v1_destroy(s->ext_sess);
     }
@@ -772,8 +775,15 @@ static rot_status request_wlr_frame(const rot_screen_stream *stream, output_slot
     return ROT_OK;
 }
 
+static void forget_damage(output_slot *s) {
+    s->dmg_count = 0U;
+    s->dmg_overflow = false;
+    s->buf_is_older = false;
+}
+
 static rot_status submit_slot(rot_screen_stream *stream, output_slot *s) {
     reset_frame_state(s);
+    s->fills += 1U;
     if (stream->backend == BACKEND_EXT) {
         s->ext_frm = ext_image_copy_capture_session_v1_create_frame(s->ext_sess);
         if (s->ext_frm == NULL) {
@@ -785,11 +795,17 @@ static rot_status submit_slot(rot_screen_stream *stream, output_slot *s) {
             ext_image_copy_capture_frame_v1_damage_buffer(s->ext_frm, 0, 0, (int32_t)s->buf.width,
                                                           (int32_t)s->buf.height);
         }
+        for (size_t i = 0; s->buf_is_older && !s->buf_needs_full_damage && i < s->dmg_count; ++i) {
+            const rot_damage_rect *d = &s->dmg[i];
+            ext_image_copy_capture_frame_v1_damage_buffer(s->ext_frm, d->x, d->y, d->w, d->h);
+        }
+        forget_damage(s);
         ext_image_copy_capture_frame_v1_capture(s->ext_frm);
         s->pending = true;
         return ROT_OK;
     }
 
+    forget_damage(s);
     return request_wlr_frame(stream, s);
 }
 
@@ -1006,6 +1022,48 @@ static rot_status submit_idle_slots(rot_screen_stream *stream) {
         }
     }
     return ROT_OK;
+}
+
+/* Lends the buffer of a frame to the caller, and takes the one before it for the next frame. */
+static bool swap_buffers(const rot_screen_stream *stream, output_slot *s) {
+    bool knows_changes = s->lent.buffer != NULL && s->fills == 1U && s->dmg_count > 0U && !s->dmg_overflow;
+    if (stream->backend == BACKEND_EXT && s->lent.buffer == NULL) {
+        const shm_buf *b = &s->buf;
+        if (shm_buf_alloc(stream->cap->shm, b->width, b->height, b->stride, b->wl_format, &s->lent) != ROT_OK) {
+            return false;
+        }
+    }
+    shm_buf next = s->lent;
+    s->lent = s->buf;
+    s->buf = next;
+    s->buf_is_older = true;
+    s->buf_needs_full_damage = !knows_changes;
+    s->fills = 0U;
+    return true;
+}
+
+/* Asks for the next frame before the caller works on this one, as the screen may be redrawn meanwhile. */
+static void request_ahead(rot_screen_stream *stream, const rot_frame *lent) {
+    if (stream->next_request_ns > monotonic_ns() ||
+        (lent->pixels != stream->conv_buf && !swap_buffers(stream, &stream->slots[0]))) {
+        return;
+    }
+    /* What fails here is tried again by the next poll. */
+    if (submit_idle_slots(stream) == ROT_OK) {
+        (void)wl_display_flush(stream->cap->display);
+    }
+}
+
+/* A frame comes with a redraw, which is rarely when it is due. Half an interval early or late keeps the rate. */
+static void pace_next_request(rot_screen_stream *stream, int64_t now) {
+    if (stream->min_interval_ns == 0) {
+        return;
+    }
+    const int64_t half = stream->min_interval_ns / 2;
+    const int64_t due = stream->paced_ns + stream->min_interval_ns;
+    const int64_t earliest = now - half;
+    stream->paced_ns = due > earliest ? due : earliest;
+    stream->next_request_ns = stream->paced_ns + half;
 }
 
 static rot_status rebuild_stream(rot_screen_stream *stream, bool submit) {
@@ -1389,10 +1447,13 @@ static rot_status finish_poll_step(rot_screen_stream *stream, rot_frame *out) {
         if (st != ROT_OK) {
             return st;
         }
-        stream->delivered_first = true;
         stream->first_fallback_ns = 0;
         stream->consecutive_failures = 0;
-        stream->next_request_ns = (stream->min_interval_ns > 0) ? (monotonic_ns() + stream->min_interval_ns) : 0;
+        pace_next_request(stream, monotonic_ns());
+        if (stream->delivered_first) { /* A single picture needs no second one. */
+            request_ahead(stream, out);
+        }
+        stream->delivered_first = true;
         return ROT_OK;
     }
     st = retry_failed_slots(stream);
@@ -1417,7 +1478,7 @@ static rot_status finish_poll_step(rot_screen_stream *stream, rot_frame *out) {
             stream->conv_buf_needs_all_slots = false;
             stream->first_fallback_ns = 0;
             stream->consecutive_failures = 0;
-            stream->next_request_ns = (stream->min_interval_ns > 0) ? (monotonic_ns() + stream->min_interval_ns) : 0;
+            pace_next_request(stream, monotonic_ns());
             return ROT_OK;
         }
     }

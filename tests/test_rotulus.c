@@ -204,7 +204,7 @@ static int run_rotulus_cli(const char *xdg_dir, const char *path_override, const
 
 static void test_config_defaults_and_keys(void) {
     rot_config def = rot_config_default();
-    assert(fabs(def.fps - 60.0) < 1e-6);
+    assert(fabs(def.fps - 0.0) < 1e-6);
     assert(def.marks);
     assert(!def.select_slurp);
     assert(def.overlay_enabled);
@@ -219,14 +219,14 @@ static void test_config_defaults_and_keys(void) {
     snprintf(cfg_tmp, sizeof cfg_tmp, "%s/config.toml", tmp_dir);
     snprintf(missing_cfg, sizeof missing_cfg, "%s/does-not-exist.toml", tmp_dir);
 
-    write_text_file(cfg_tmp, "[capture]\nfps = 0\nmask_cursor = false\nconfidence = 0.5\nmin_shift = 8\n"
+    write_text_file(cfg_tmp, "[capture]\nfps = 48\nmask_cursor = false\nconfidence = 0.5\nmin_shift = 8\n"
                              "[overlay]\nenabled = true\ncolor = \"#31748F80\" # accent\nwidth = 6\n"
                              "[output]\ndirectory = \"/tmp/a\\\"#b\" # keep hash inside quotes\n"
                              "marks = false\nformat = \"png\"\ncopy = \"none\"\nnotify = false\n");
     rot_config cfg = {0};
     char err_buf[128] = "";
     assert(rot_config_load(cfg_tmp, &cfg, err_buf, sizeof err_buf) == ROT_OK);
-    assert(fabs(cfg.fps - 0.0) < 1e-6);
+    assert(fabs(cfg.fps - 48.0) < 1e-6);
     assert(!cfg.marks);
     assert(cfg.format == ROT_FMT_PNG);
     assert(strcmp(cfg.output_dir, "/tmp/a\"#b") == 0);

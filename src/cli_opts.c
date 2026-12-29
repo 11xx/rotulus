@@ -178,7 +178,7 @@ void rot_cli_print_usage(void) {
          "  --foreground                 run synchronously (SIGUSR1 to finish, SIGTERM to cancel)\n"
          "  --duration SEC               capture for a fixed duration\n"
          "  --ready-file FILE            create FILE on first frame (--foreground or --duration)\n"
-         "  --fps N                      maximum frames per second (default 60, 0 for no frame-rate limit)\n"
+         "  --fps N                      maximum frames per second (default 0: every refresh of the screen)\n"
          "  --no-session                 skip global session tracking (--foreground or --duration)\n"
          "  --overlay / --no-overlay     show or hide the capture border\n"
          "  --overlay-color HEX          border colour (#RRGGBB or #RRGGBBAA)\n"
