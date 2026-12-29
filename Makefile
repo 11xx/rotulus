@@ -22,6 +22,7 @@ CFLAGS_STRICT = $(CFLAGS_BASE) $(WERROR)
 CFLAGS_FLOAT = -fno-trapping-math
 CFLAGS_LIB = $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) -ffunction-sections -fdata-sections
 CFLAGS_PROTO = -std=c11 -O2 -ffunction-sections -fdata-sections -Ibuild/proto $(PKG_WL_CFLAGS)
+CFLAGS_SANITIZED = $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 PKG_PNG_CFLAGS := $(shell pkg-config --cflags libpng)
 PKG_PNG_LIBS := $(shell pkg-config --libs libpng)
 PKG_WL_CFLAGS := $(shell pkg-config --cflags wayland-client)
@@ -79,9 +80,9 @@ SCENES_CORE_SRCS = tests/scenes/glyphs.c tests/scenes/draw_prim.c tests/scenes/c
 	tests/scenes/scenes_effects.c tests/scenes/scenes_paths.c tests/scenes/scenes.c \
 	tests/scenes/random_scene.c tests/scenes/score_png.c tests/scenes/score.c
 SCENES_HDRS := $(wildcard tests/scenes/*.h)
-SCENES_PAGE_SRCS := $(ENGINE_SRCS)
-SCENES_LIBS := $(ENGINE_LIBS)
-SCENES_CFLAGS := $(ENGINE_CFLAGS)
+# Tests link the engine's objects, which are compiled once plain and once sanitized.
+ENGINE_OBJS := $(patsubst %.c,build/obj/%.o,$(ENGINE_SRCS) src/image.c)
+SCENES_OBJS := $(patsubst %.c,build/obj/%.o,$(SCENES_CORE_SRCS)) $(ENGINE_OBJS)
 
 LIB_BASE_SRCS = src/image.c
 LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c src/engine/prefix_code.c \
@@ -147,9 +148,9 @@ all: build/rotulus build/librotulus.a build/rotulus.pc
 build/engine:
 	mkdir -p build/engine
 
-build/engine/test_scenes: tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c $(PUBLIC_HDRS) | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(SCENES_CFLAGS) -Itests/scenes tests/engine/test_scenes.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@.asan -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
+build/engine/test_scenes: TEST_CFLAGS = -Itests/scenes
+build/engine/test_scenes: TEST_OBJS = $(SCENES_OBJS)
+build/engine/test_scenes: $(SCENES_OBJS) $(SCENES_OBJS:build/obj/%=build/sanitized/%)
 
 build/engine/test_canvas_fault: TEST_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pwrite -Wl,--wrap=pread -Wl,--wrap=open -Wl,--wrap=mkostemp -Wl,--wrap=mkdir
 build/engine/test_page: TEST_LDFLAGS = -Wl,--wrap=pwrite
@@ -157,18 +158,25 @@ build/engine/test_page: TEST_LDFLAGS = -Wl,--wrap=pwrite
 build/engine/test_writer build/engine/test_jxl: TEST_LDFLAGS = $(shell pkg-config --cflags --libs libjxl)
 build/engine/test_writer: TEST_LDFLAGS += -Wl,--wrap=lstat
 
-build/engine/%: tests/engine/%.c $(ENGINE_SRCS) $(ENGINE_HDRS) $(wildcard tests/engine/*.h) tests/work_count.h src/image.c $(PUBLIC_HDRS) | build/engine
-	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(ENGINE_CFLAGS) $< $(ENGINE_SRCS) src/image.c -o $@.asan $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
+TEST_OBJS = $(ENGINE_OBJS)
+build/engine/%: tests/engine/%.c $(ENGINE_OBJS) $(ENGINE_OBJS:build/obj/%=build/sanitized/%) $(wildcard tests/engine/*.h) tests/work_count.h | build/engine
+	$(CC) $(CFLAGS_STRICT) -O3 $(CFLAGS_FLOAT) $(ENGINE_CFLAGS) $(TEST_CFLAGS) $< $(TEST_OBJS) -o $@ $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
+	$(CLANG) $(CFLAGS_SANITIZED) $(ENGINE_CFLAGS) $(TEST_CFLAGS) $< $(TEST_OBJS:build/obj/%=build/sanitized/%) -o $@.asan $(ENGINE_LIBS) -lm -lpthread $(TEST_LDFLAGS)
 
-engine-test: $(ENGINE_TESTS)
-	set -e; for t in $(ENGINE_TESTS); do echo "== $$t"; $$t; $$t.asan; done
+ENGINE_RUNS := $(ENGINE_TESTS:build/engine/%=run-%) $(ENGINE_TESTS:build/engine/%=run-%.asan)
+.PHONY: $(ENGINE_RUNS)
+$(ENGINE_RUNS:%.asan=%): run-%: build/engine/%
+	./$<
+$(filter %.asan,$(ENGINE_RUNS)): run-%.asan: build/engine/%
+	./$<.asan
+
+engine-test: $(ENGINE_RUNS)
 
 build/scenes:
 	mkdir -p build/scenes
 
-build/scenes/runner: tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) $(SCENES_HDRS) $(ENGINE_HDRS) src/image.c $(PUBLIC_HDRS) | build/scenes
-	$(CC) $(CFLAGS_STRICT) -O3 $(SCENES_CFLAGS) -Itests/scenes tests/scenes/runner.c $(SCENES_CORE_SRCS) $(SCENES_PAGE_SRCS) src/image.c -o $@ -Wl,--as-needed $(SCENES_LIBS) -lm -lpthread
+build/scenes/runner: tests/scenes/runner.c $(SCENES_OBJS) | build/scenes
+	$(CC) $(CFLAGS_STRICT) -O3 $(ENGINE_CFLAGS) -Itests/scenes $< $(SCENES_OBJS) -o $@ -Wl,--as-needed $(ENGINE_LIBS) -lm -lpthread
 
 scenes: build/scenes/runner
 	./build/scenes/runner
@@ -253,9 +261,23 @@ STREAM_CLIENT_OBJS = \
 	build/proto/viewporter.o \
 	build/proto/fractional-scale-v1.o
 
-build/obj/%.o: %.c $(PROTO_HDRS) $(ENGINE_HDRS) $(CLI_HDRS) $(PUBLIC_HDRS)
+OBJ_HDRS = $(PROTO_HDRS) $(ENGINE_HDRS) $(CLI_HDRS) $(PUBLIC_HDRS)
+build/obj/%.o: %.c $(OBJ_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_LIB) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) -c $< -o $@
+build/obj/tests/scenes/%.o build/sanitized/tests/scenes/%.o: $(SCENES_HDRS)
+
+# The command's own sources, shared by its variants and tests.
+CLI_OBJ_CFLAGS = $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS)
+CLI_OBJ_HDRS = VERSION Makefile $(OBJ_HDRS) $(SELECT_PROTO) $(USH_ARCHIVES) build/proto/shelf_fonts.h
+build/cli/%.o: %.c $(CLI_OBJ_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_STRICT) $(CLI_OBJ_CFLAGS) -c $< -o $@
+build/sanitized/%.o: %.c $(CLI_OBJ_HDRS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(CFLAGS_SANITIZED) $(CLI_OBJ_CFLAGS) -c $< -o $@
+cli_objs = $(patsubst %.c,build/cli/%.o,$(1))
+sanitized_objs = $(patsubst %.c,build/sanitized/%.o,$(1))
 
 build/lib:
 	mkdir -p build/lib
@@ -304,14 +326,11 @@ build/proto/presentation-time.o: build/proto/presentation-time-client-protocol.h
 $(SELECT_PROTO): %.o: %.c
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
-build/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a $(USH_ARCHIVES)
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) build/librotulus.a \
-		-o $@ $(CLI_LINK_LIBS)
+build/rotulus: $(call cli_objs,$(CLI_SRCS)) $(SELECT_PROTO) build/librotulus.a $(USH_ARCHIVES)
+	$(CC) $(filter %.o %librotulus.a,$^) -o $@ $(CLI_LINK_LIBS)
 
-build/rotulus.asan: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(LIB_SRCS) $(PROTO_HDRS) $(PROTO_OBJS) $(CLI_HDRS) $(ENGINE_HDRS) $(PUBLIC_HDRS) $(USH_ARCHIVES)
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) $(SELECT_PROTO) $(LIB_SRCS) $(PROTO_OBJS) \
-		-o $@ $(CLI_LINK_LIBS)
+build/rotulus.asan: $(call sanitized_objs,$(CLI_SRCS) $(LIB_SRCS)) $(SELECT_PROTO) $(PROTO_OBJS) $(USH_ARCHIVES)
+	$(CLANG) -fsanitize=address,undefined $(filter %.o,$^) -o $@ $(CLI_LINK_LIBS)
 
 build/stream:
 	mkdir -p build/stream
@@ -321,11 +340,11 @@ build/stream/pattern_client: $(STREAM_CLIENT_HDRS) $(STREAM_CLIENT_OBJS) tests/s
 
 build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overlay_geom.h tests/stream/test_fmt.c tests/work_count.h include/rotulus/rotulus.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@ -lm
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
+	$(CLANG) $(CFLAGS_SANITIZED) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
 
 POLL_TEST_SRCS = src/wayland_capture.c src/screen_stream_fmt.c src/image.c tests/stream/test_poll.c
 build/stream/test_poll: $(PROTO_HDRS) $(PROTO_OBJS) $(POLL_TEST_SRCS) src/screen_stream.c src/wayland_capture_internal.h src/screen_stream_fmt.h $(PUBLIC_HDRS) | build/stream
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) \
+	$(CLANG) $(CFLAGS_SANITIZED) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) \
 		$(POLL_TEST_SRCS) $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
 
 fmt-test: build/stream/test_fmt build/stream/test_poll
@@ -367,21 +386,17 @@ snip-e2e: build/rotulus build/e2e/scroll_client
 	NESTED_TIMEOUT=120 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/snip
 
 STORE_WRAP = -Wl,--wrap=rot_session_now_ms,--wrap=lstat,--wrap=mkdir,--wrap=rename,--wrap=renameat2,--wrap=json_dumpfd
-build/test_store: tests/test_store.c $(CLI_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a Makefile
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $< build/librotulus.a \
+build/test_store: tests/test_store.c $(call cli_objs,$(CLI_UNIT_SRCS)) $(call sanitized_objs,$(CLI_UNIT_SRCS)) build/librotulus.a
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $< $(call cli_objs,$(CLI_UNIT_SRCS)) build/librotulus.a \
 		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) $(STORE_WRAP) -lm -lpthread
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $< build/librotulus.a \
+	$(CLANG) $(CFLAGS_SANITIZED) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $< $(call sanitized_objs,$(CLI_UNIT_SRCS)) build/librotulus.a \
 		-o $@.asan $(ENGINE_LIBS) $(CLI_DEPS) $(STORE_WRAP) -lm -lpthread
 
-build/test_rotulus: $(CLI_UNIT_SRCS) $(CLI_HDRS) tests/test_rotulus.c build/librotulus.a
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) tests/test_rotulus.c build/librotulus.a \
-		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
+build/test_rotulus: tests/test_rotulus.c $(call cli_objs,$(CLI_UNIT_SRCS)) build/librotulus.a
+	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $^ -o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
 
-build/test_rotulus_asan: $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c $(CLI_HDRS) $(ENGINE_HDRS) tests/test_rotulus.c $(PUBLIC_HDRS)
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-		$(ENGINE_CFLAGS) $(CLI_CFLAGS) $(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c tests/test_rotulus.c \
-		-o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
+build/test_rotulus_asan: tests/test_rotulus.c $(call sanitized_objs,$(CLI_UNIT_SRCS) $(ENGINE_SRCS) src/image.c)
+	$(CLANG) $(CFLAGS_SANITIZED) $(ENGINE_CFLAGS) $(CLI_CFLAGS) $^ -o $@ $(ENGINE_LIBS) $(CLI_DEPS) -lm -lpthread
 
 build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) tests/corpus_runner.c build/librotulus.a \
@@ -422,7 +437,13 @@ lib-abi-test: build/librotulus.a build/rotulus.pc $(PROTO_HDRS) $(PROTO_OBJS) $(
 	./build/abi/headless_check; \
 	echo "lib-abi-test: OK"
 
-check: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sanitized engine-test lib-abi-test corpus scenes-joins
+# Every check at once, as many at a time as there are processors, each with its output in one piece.
+JOBS ?= $(shell nproc)
+check:
+	+$(MAKE) --no-print-directory -j$(JOBS) -Otarget check-all
+
+.PHONY: check-all
+check-all: build/rotulus build/librotulus.a build/rotulus.pc fmt-test core-test sanitized engine-test lib-abi-test corpus scenes-joins
 
 install: WERROR =
 install: build/rotulus build/librotulus.a build/rotulus.pc
@@ -439,7 +460,7 @@ clean:
 
 .PHONY: providers provider-check provider-test accuracy provider-install
 all: providers
-check: provider-test text-test
+check-all: provider-test text-test
 install: provider-install
 
 .PHONY: bench-text
@@ -476,16 +497,16 @@ endif
 SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
 	src/shelf_panel.c src/shelf_settings.c src/shelf_picker.c src/config.c providers/provider_client.c providers/wire.c
 SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
-build/test_shelf: $(SHELF_UNIT_SRCS) $(CLI_HDRS) build/librotulus.a $(USH_ARCHIVES) Makefile
-	$(CC) $(CFLAGS_STRICT) $(CLI_CFLAGS) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@
-	$(CLANG) $(CFLAGS_STRICT) -Wcomma -O1 -fsanitize=address,undefined -fno-omit-frame-pointer $(CLI_CFLAGS) $(PKG_USH_CFLAGS) $(SHELF_UNIT_SRCS) $(SHELF_TEST_LIBS) -o $@.asan
+build/test_shelf: $(call cli_objs,$(SHELF_UNIT_SRCS)) $(call sanitized_objs,$(SHELF_UNIT_SRCS)) build/librotulus.a $(USH_ARCHIVES)
+	$(CC) $(call cli_objs,$(SHELF_UNIT_SRCS)) $(SHELF_TEST_LIBS) -o $@
+	$(CLANG) -fsanitize=address,undefined $(call sanitized_objs,$(SHELF_UNIT_SRCS)) $(SHELF_TEST_LIBS) -o $@.asan
 
 .PHONY: shelf-test
 shelf-test: build/test_shelf
 	./build/test_shelf
 	./build/test_shelf.asan
 
-check: shelf-test
+check-all: shelf-test
 
 UMBER_SHELL_SOURCE ?= $(HOME)/code/umber-shell
 build/shelf:
@@ -494,9 +515,8 @@ build/shelf:
 build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c $(USH_ARCHIVES) | build/shelf
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 
-build/shelf/rotulus: VERSION $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/e2e/shelf_probe.c $(USH_ARCHIVES) Makefile | build/shelf
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) tests/e2e/shelf_probe.c $(SELECT_PROTO) build/librotulus.a \
-		-o $@ $(CLI_LINK_LIBS) \
+build/shelf/rotulus: $(call cli_objs,$(CLI_SRCS) tests/e2e/shelf_probe.c) $(SELECT_PROTO) build/librotulus.a $(USH_ARCHIVES) | build/shelf
+	$(CC) $(filter %.o %librotulus.a,$^) -o $@ $(CLI_LINK_LIBS) \
 		-Wl,--wrap=rot_page_add,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_frame
 
 .PHONY: shelf-e2e
@@ -554,9 +574,8 @@ bench-capture: build/bench/capture/run build/bench/capture/probe.so build/shelf/
 build/bench:
 	mkdir -p $@
 
-build/bench/rotulus: VERSION build/proto/shelf_fonts.h $(SELECT_PROTO) $(CLI_SRCS) $(CLI_HDRS) $(PUBLIC_HDRS) build/librotulus.a tests/bench/pile_probe.c $(USH_ARCHIVES) Makefile | build/bench
-	$(CC) $(CFLAGS_STRICT) $(ENGINE_CFLAGS) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) $(CLI_VERSION) $(CLI_CFLAGS) $(LAZY_CFLAGS) $(CLI_SRCS) tests/bench/pile_probe.c $(SELECT_PROTO) build/librotulus.a \
-		-o $@ $(CLI_LINK_LIBS) \
+build/bench/rotulus: $(call cli_objs,$(CLI_SRCS) tests/bench/pile_probe.c) $(SELECT_PROTO) build/librotulus.a $(USH_ARCHIVES) | build/bench
+	$(CC) $(filter %.o %librotulus.a,$^) -o $@ $(CLI_LINK_LIBS) \
 		-Wl,--wrap=poll,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_arrange
 
 .PHONY: bench-pile
