@@ -271,10 +271,13 @@ typedef enum jxl_kind {
     JXL_LOSSLESS = 0,
     JXL_LOSSY,
     JXL_LINEAR, /* lossless, in linear light */
+    JXL_ALPHA, /* lossless, half transparent */
+    JXL_MULTIPLIED, /* the same, with colours multiplied by alpha */
 } jxl_kind;
 
 static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, jxl_kind kind) {
     const bool lossless = kind != JXL_LOSSY;
+    const uint32_t channels = kind >= JXL_ALPHA ? 4U : 3U;
     JxlEncoder *enc = JxlEncoderCreate(NULL);
     assert(enc != NULL);
     JxlBasicInfo info;
@@ -284,6 +287,9 @@ static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, jxl
     info.bits_per_sample = 8;
     info.uses_original_profile = lossless;
     info.num_color_channels = 3;
+    info.num_extra_channels = channels - 3U;
+    info.alpha_bits = channels == 4U ? 8U : 0U;
+    info.alpha_premultiplied = kind == JXL_MULTIPLIED;
     assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
     JxlColorEncoding ce;
     if (kind == JXL_LINEAR) {
@@ -299,18 +305,19 @@ static void write_center_first_jxl(const char *path, uint32_t w, uint32_t h, jxl
     assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_MODULAR_GROUP_SIZE, 0) == JXL_ENC_SUCCESS);
     assert(JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_GROUP_ORDER, 1) == JXL_ENC_SUCCESS);
 
-    uint8_t *rgb = malloc((size_t)w * h * 3U);
+    uint8_t *rgb = malloc((size_t)w * h * channels);
     assert(rgb != NULL);
+    memset(rgb, 128, (size_t)w * h * channels);
     for (uint32_t y = 0; y < h; ++y) {
         for (uint32_t x = 0; x < w; ++x) {
-            size_t off = ((size_t)y * w + x) * 3U;
+            size_t off = ((size_t)y * w + x) * channels;
             rgb[off + 0U] = (uint8_t)((x + y) & 255U);
             rgb[off + 1U] = (uint8_t)((y * 3U) & 255U);
             rgb[off + 2U] = (uint8_t)((x * 5U) & 255U);
         }
     }
-    JxlPixelFormat fmt = {.num_channels = 3U, .data_type = JXL_TYPE_UINT8, .endianness = JXL_NATIVE_ENDIAN};
-    assert(JxlEncoderAddImageFrame(fs, &fmt, rgb, (size_t)w * h * 3U) == JXL_ENC_SUCCESS);
+    JxlPixelFormat fmt = {.num_channels = channels, .data_type = JXL_TYPE_UINT8, .endianness = JXL_NATIVE_ENDIAN};
+    assert(JxlEncoderAddImageFrame(fs, &fmt, rgb, (size_t)w * h * channels) == JXL_ENC_SUCCESS);
     free(rgb);
     JxlEncoderCloseInput(enc);
 
@@ -379,6 +386,13 @@ static void test_foreign_jxl(const char *dir) {
         assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
         write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_LINEAR);
         assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
+
+        write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_MULTIPLIED);
+        assert(rot_picture_open(path, &pic, &src) == ROT_ERR_UNSUPPORTED && pic == NULL);
+        write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_ALPHA);
+        assert(rot_picture_open(path, &pic, &src) == ROT_OK && src.has_unseen);
+        rot_picture_close(pic);
+        pic = NULL;
 
         write_center_first_jxl(path, sizes[i][0], sizes[i][1], JXL_LOSSLESS);
         struct stat st = {0};

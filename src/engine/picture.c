@@ -416,7 +416,7 @@ static rot_status decode_jxl(const uint8_t *file, size_t size, rot_picture *pic)
     }
     titellus_reader *reader = NULL;
     st = status_from_titellus(titellus_reader_open(file, size, NULL, &reader));
-    if (st == ROT_OK && info.has_other_colours) {
+    if (st == ROT_OK && (info.has_other_colours || info.is_multiplied)) {
         st = ROT_ERR_UNSUPPORTED; /* nothing here converts them */
     }
     if (st == ROT_OK) {
