@@ -597,7 +597,7 @@ static void within(const rot_shelf_layout *l, const rot_canvas *c, umber_cpu *cp
         bool inside = false;
         for (size_t j = 0; j < n; j++) {
             rot_shelf_box b = boxes[j];
-            float half = c->snap ? .5f / scale : 0;
+            float half = .51f / scale; /* The settings card, and all at another size, stand on whole output pixels. */
             inside |= p.x >= (float)b.x - half && p.y >= (float)b.y - half &&
                       p.x + p.width <= (float)(b.x + b.w) + half && p.y + p.height <= (float)(b.y + b.h) + half;
         }

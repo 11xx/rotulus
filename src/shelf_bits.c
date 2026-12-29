@@ -12,10 +12,9 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     for (int i = 0; i < 3 && (size_t)i < m->count; i++) {
         l->pile[i] = rot_place(l, 25 + 6 * i, 22 + 6 * i, 154, 126);
     }
-    rot_shelf_box w = l->pile[0];
-    l->close = rot_area(w.x + 10, w.y + 4, 15, 15);
-    l->settings = rot_area(w.x + w.w - 25, w.y + 4, 15, 15);
-    l->hint = rot_place(l, 206, 34, 226, 34);
+    l->close = rot_place(l, 201, 94, 30, 30);
+    l->settings = rot_place(l, 201, 58, 30, 30);
+    l->hint = rot_place(l, 243, 74, 226, 34);
 }
 
 bool rot_shelf_dither(rot_canvas *c, size_t index, rot_shelf_box b, umber_command *img) {
@@ -80,9 +79,6 @@ static void draw(rot_canvas *c) {
     for (int i = 0; i < 5; i++) {
         rot_put(c, rot_area(w.x + 5, w.y + 5 + i * 3, w.w - 10, 1), UMBER_FILL, black, 0);
     }
-    rot_put(c, rot_expand(l->close, 3), UMBER_FILL, white, 0);
-    rot_put(c, l->close, c->hover == ROT_SHELF_CLOSE ? UMBER_FILL : UMBER_BORDER, black, 0)->p[0] =
-        roundf(1.5f * c->scale);
     int tw = c->m->count >= 100 ? 94 : c->m->count >= 10 ? 76 : 64;
     rot_shelf_box title = rot_area(w.x + 83 - tw / 2, w.y + 2, tw, 20);
     rot_put(c, title, UMBER_FILL, white, 0);
@@ -92,6 +88,11 @@ static void draw(rot_canvas *c) {
     if (!l->rows) {
         return;
     }
+    rot_carry_open(c);
+    bool near = c->hover == ROT_SHELF_CLOSE;
+    rot_put(c, l->close, UMBER_FILL, near ? black : white, 0);
+    rot_put(c, l->close, UMBER_BORDER, black, 0)->p[0] = 2 * c->scale;
+    rot_icon(c, ROT_SHELF_CLOSE, l->close.x + 15, l->close.y + 15, near ? white : black);
     rot_carry_bar(c);
     if (l->terms.w) {
         plate(c, l->terms, 2);

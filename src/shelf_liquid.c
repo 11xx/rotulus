@@ -13,9 +13,9 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     int badge = m->count < 100 ? 32 : 42;
     l->badge = rot_place(l, 12, 104, badge, 32);
     if (l->rows) {
-        l->close = rot_place(l, 171, 107, 32, 32);
-        l->settings = rot_place(l, 209, 107, 32, 32);
-        l->hint = rot_place(l, 194, 51, 214, 42);
+        l->close = rot_place(l, 194, 77, 32, 32);
+        l->settings = rot_place(l, 194, 39, 32, 32);
+        l->hint = rot_place(l, 236, 53, 214, 42);
     }
     if (l->terms.w > 300) {
         l->terms = rot_area(l->left ? l->bar.x : l->bar.x + l->bar.w - 300, l->terms.y, 300, 30);

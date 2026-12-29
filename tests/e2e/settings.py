@@ -71,7 +71,7 @@ def open_pile(p, width, height, corner="bottom-right"):
 
 
 def open_card(p, width, height, skin):
-    beside = {"spines": (240, 79), "pills": (204, 136), "one-bit": (43, 137), "roll": (276, 29), "liquid-glass": (225, 123), "water": (254, 129)}
+    beside = {"spines": (240, 79), "pills": (198, 66), "one-bit": (216, 73), "roll": (276, 29), "liquid-glass": (210, 55), "water": (215, 60)}
     x, y = beside[skin]
     click(p, width - x, height - y)
     until(lambda: place("Settings"), "card did not open")
