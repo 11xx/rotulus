@@ -209,7 +209,7 @@ void rot_cli_print_usage(void) {
          "    Enable text to see its size. text --providers lists the licences.\n"
          "    Scroll starts a fresh capture of the same region. The button appears beside the region\n"
          "    for up to five seconds if there is room.\n"
-         "    Set shelf.skin to spines (default), one-bit, roll, liquid-glass or water.\n"
+         "    Set shelf.skin to spines (default), pills, one-bit, roll, liquid-glass or water.\n"
          "    In spines, shelf.colour is auto or the #RRGGBB the other colours derive from.\n"
          "    shelf.size is small, medium (default) or large.\n"
          "    Set shelf.hint to false to hide the drag tip.\n"

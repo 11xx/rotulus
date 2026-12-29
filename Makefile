@@ -504,7 +504,7 @@ provider-install:
 	$(MAKE) -C providers install PREFIX="$(PREFIX)" WERROR="$(WERROR)"
 endif
 
-SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
+SHELF_UNIT_SRCS = tests/test_shelf.c src/shelf_socket.c src/shelf_layout.c src/shelf_draw.c src/shelf_images.c src/shelf_spines.c src/shelf_pills.c src/shelf_colour.c src/shelf_bits.c src/shelf_roll.c src/shelf_liquid.c src/shelf_water.c src/shelf_ground.c src/shelf_card.c \
 	src/shelf_panel.c src/shelf_settings.c src/shelf_picker.c src/config.c src/actions.c providers/provider_client.c providers/wire.c
 SHELF_TEST_LIBS = build/librotulus.a $(CLI_DEPS) $(ENGINE_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
 build/test_shelf: $(call cli_objs,$(SHELF_UNIT_SRCS)) $(call sanitized_objs,$(SHELF_UNIT_SRCS)) build/librotulus.a $(USH_ARCHIVES)

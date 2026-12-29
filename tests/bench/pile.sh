@@ -16,7 +16,7 @@ fi
 harness=$1 out=$2 base=${3:-}
 rm -rf "$out/runs"
 running=0 status=0
-for look in ${LOOKS:-spines one-bit roll liquid-glass water}; do
+for look in ${LOOKS:-spines pills one-bit roll liquid-glass water}; do
     for scale in ${SCALES:-1 1.25 2}; do
         dir=$out/runs/$look-$scale
         mkdir -p "$dir/tests" "$dir/new"

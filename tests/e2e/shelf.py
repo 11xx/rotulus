@@ -18,6 +18,7 @@ from verify import decode_png_rgba, expected_doc_row_rgba
 
 SKIN = sys.argv[1] if len(sys.argv) > 1 else "spines"
 SPINES = SKIN == "spines"
+PILLS = SKIN == "pills"
 ROLL = SKIN == "roll"
 BITS = SKIN == "one-bit"
 LIQUID = SKIN == "liquid-glass"
@@ -26,9 +27,9 @@ GLASS = os.environ.get("GLASS") == "1"
 PW, PH = (2560, 1440) if SCALE == 2 else (1280, 720)
 W, H = int(PW / SCALE), int(PH / SCALE)
 HANDLE = 32 if ROLL else 80
-ROW = 121 if ROLL else 220 if BITS else 200
+ROW = 121 if ROLL else 222 if BITS or PILLS else 200
 GAP = 118
-CLOSE = (248, 29) if ROLL else (161, 137) if BITS else (187, 123) if LIQUID else (212, 129) if WATER else (204, 109)
+CLOSE = (248, 29) if ROLL else (168, 136) if PILLS else (161, 137) if BITS else (187, 123) if LIQUID else (212, 129) if WATER else (204, 109)
 CORNER = f"{W-320},{H-320} 320x320"
 ELSEWHERE = "40,40 320x320"
 SHOTS = Path(f"shots-{SCALE}")
@@ -61,8 +62,8 @@ def badge(width=W, height=H):
     if BITS:
         data = pixels_in(f"{width-165},{height-146} 128x16")
         return data[::3].count(0) > 24
-    if LIQUID:
-        data = pixels_in(f"{width-40},{height-132} 24x24")
+    if LIQUID or PILLS:
+        data = pixels_in(f"{width-(44 if PILLS else 40)},{height-(148 if PILLS else 132)} 24x24")
         return sum(b > 230 and r < 60 for r, b in zip(data[::3], data[2::3])) > 150
     if WATER:
         data = pixels_in(f"{width-78},{height-74} 28x28")
@@ -518,7 +519,9 @@ def check_pixels(p, client):
     print("20 overlapping snips and shot pixel exact")
     # Probe each outer edge and the clearance around the pile.
     beside = [f"{W-291},{H-200} 100x200", f"{W-191},{H-262} 191x100", f"{W-240},{H-9} 240x9"]
-    if BITS:
+    if PILLS:
+        beside = [f"{W-300},{H-200} 100x200", f"{W-191},{H-280} 191x100", f"{W-150},{H-3} 90x3"]
+    elif BITS:
         beside += [f"{W-216},{H-75} 26x32", f"{W-100},{H-18} 64x8"]
     elif ROLL:
         beside += [f"{W-252},{H-46} 28x24", f"{W-100},{H-14} 64x8"]
@@ -736,7 +739,7 @@ def check_large(p):
 
 
 def check_caption(p):
-    region = f"{W-326},{H-(50 if SPINES else 76 if ROLL else 80 if LIQUID or WATER else 60)} 80x20"
+    region = f"{W-326},{H-(50 if SPINES else 76 if ROLL else 80 if LIQUID or WATER or PILLS else 60)} 80x20"
 
     def capture():
         return plain(region)

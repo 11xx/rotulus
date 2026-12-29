@@ -54,7 +54,7 @@ typedef struct rot_skin {
     void (*caption)(rot_canvas *, float);
 } rot_skin;
 
-extern const rot_skin rot_spines, rot_bits, rot_roll, rot_liquid, rot_water;
+extern const rot_skin rot_spines, rot_pills, rot_bits, rot_roll, rot_liquid, rot_water;
 const rot_skin *rot_skin_find(const char *name);
 /* NULL past the last look. */
 const rot_skin *rot_skin_at(size_t index);
@@ -77,6 +77,8 @@ typedef struct rot_card {
     uint32_t ring; /* drawn around the card; 0 for none */
     enum { ROT_CARD_ROW, ROT_CARD_PILE, ROT_CARD_POINTED } place;
 } rot_card;
+/* The few degrees that a picture leans in a row, always the same for one picture. */
+float rot_lean(const rot_item *item);
 /* A picture with round corners, which may lean. Its pixels are prepared once and then only copied,
  * because turning or bending it in every frame costs too much. */
 void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card);

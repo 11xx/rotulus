@@ -70,7 +70,7 @@ static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
 
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
-    static const float pile[] = {-2, 5, -9}, rows[] = {-1, 2, 1, -2};
+    static const float pile[] = {-2, 5, -9};
     material(c);
     if (c->m->alone) {
         return;
@@ -89,12 +89,8 @@ static void draw(rot_canvas *c) {
     }
     for (size_t i = 0; i < l->rows; i++) {
         size_t index = l->first + i;
-        uint32_t lean = 0;
-        for (const char *id = c->m->items[index].id; *id; id++) {
-            lean = lean * 31 + (unsigned char)*id;
-        }
         rot_shadow(c, l->cards[i], 14, 3, 12, 0x73000000U);
-        rot_card card = {.radius = 14, .degrees = rows[lean % 4]};
+        rot_card card = {.radius = 14, .degrees = rot_lean(&c->m->items[index])};
         if (index == l->selected) {
             card.ring = blue;
             card.place = ROT_CARD_POINTED;

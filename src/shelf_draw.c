@@ -37,7 +37,7 @@ rot_shelf_box rot_expand(rot_shelf_box b, int d) {
 }
 
 const rot_skin *rot_skin_at(size_t index) {
-    static const rot_skin *const skins[] = {&rot_spines, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
+    static const rot_skin *const skins[] = {&rot_spines, &rot_pills, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
     static_assert(sizeof skins / sizeof *skins <= ROT_LOOKS, "names of the looks");
     return index < sizeof skins / sizeof *skins ? skins[index] : NULL;
 }

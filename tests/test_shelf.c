@@ -497,9 +497,15 @@ static void clearing(const rot_skin *skin, rot_item *items) {
     assert(!rot_shelf_overlap(&bus, &v, &l));
 }
 
+/* Words in a look without a font of its own are measured in Inter, which stands for the font of the system. */
+static umber *measuring(const rot_skin *skin, char *why, size_t cap) {
+    const rot_skin *lender = skin->fonts ? skin : &rot_liquid;
+    return umber_open(NULL, lender->faces, lender->fonts, why, cap);
+}
+
 static void labels(const rot_skin *skin, rot_item *items) {
     char why[128];
-    umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
+    umber *core = measuring(skin, why, sizeof why);
     assert(core);
     rot_shelf_images images = {0};
     rot_shelf_ground ground = {0};
@@ -603,7 +609,7 @@ static void within(const rot_shelf_layout *l, const rot_canvas *c, umber_cpu *cp
 /* Everything a frame shows, glass included, lies within the margin a capture clears. */
 static void reach(const rot_skin *skin, rot_item *items) {
     char why[128];
-    umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
+    umber *core = measuring(skin, why, sizeof why);
     umber_cpu *cpu = umber_cpu_open(skin->faces, skin->fonts, why, sizeof why);
     assert(core && cpu && umber_cpu_set_backdrop(cpu, &(umber_cpu_backdrop){0}));
     bool glass = skin == &rot_liquid || skin == &rot_water;
@@ -1016,7 +1022,7 @@ static void draw_card(umber *core, const rot_shelf_layout *l, const rot_shelf_mo
 
 static void card(const rot_skin *skin, rot_item *items) {
     char why[128];
-    umber *core = umber_open(NULL, skin->faces, skin->fonts, why, sizeof why);
+    umber *core = measuring(skin, why, sizeof why);
     assert(core);
     const char *corners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
     const char *sizes[] = {"small", "medium", "large"};
@@ -1256,20 +1262,18 @@ static void skins(void) {
         items[i].record = json_pack("{s:i,s:i,s:s,s:b}", "width", i % 2 ? 320 : 640, "height", i % 2 ? 1800 : 360,
                                     "kind", i % 3 ? "scroll" : "snip", "scrollable", i % 4 != 1);
     }
-    const rot_skin *skins[] = {&rot_spines, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
+    const rot_skin *skins[] = {&rot_spines, &rot_pills, &rot_bits, &rot_roll, &rot_liquid, &rot_water};
     for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
         assert(rot_skin_find(skins[i]->name) == skins[i]);
         bounds(skins[i], items);
         clearing(skins[i], items);
         sizes(skins[i], items);
         card(skins[i], items);
-        if (skins[i]->fonts) {
-            labels(skins[i], items);
-        }
+        labels(skins[i], items);
         reach(skins[i], items);
         assert(rot_skin_at(i) == skins[i]);
     }
-    assert(!rot_skin_find("missing") && !rot_skin_at(5));
+    assert(!rot_skin_find("missing") && !rot_skin_at(6));
     for (size_t i = 0; i < 102; i++) {
         json_decref(items[i].record);
     }

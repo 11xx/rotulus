@@ -12,7 +12,7 @@ import time
 
 COPY, SAVE, REMOVE = "action4", "action5", "action6"
 BACK, FIELD = "part5.0.0", "part7.0.0"
-SKINS = ["spines", "one-bit", "roll", "liquid-glass", "water"]
+SKINS = ["spines", "pills", "one-bit", "roll", "liquid-glass", "water"]
 FIELDS = "end wall cpu instructions faults commits damage raster pixels buffers".split()
 
 

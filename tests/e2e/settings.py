@@ -71,7 +71,7 @@ def open_pile(p, width, height, corner="bottom-right"):
 
 
 def open_card(p, width, height, skin):
-    beside = {"spines": (240, 79), "one-bit": (43, 137), "roll": (276, 29), "liquid-glass": (225, 123), "water": (254, 129)}
+    beside = {"spines": (240, 79), "pills": (204, 136), "one-bit": (43, 137), "roll": (276, 29), "liquid-glass": (225, 123), "water": (254, 129)}
     x, y = beside[skin]
     click(p, width - x, height - y)
     until(lambda: place("Settings"), "card did not open")
@@ -123,9 +123,9 @@ def check_choices(p, w, h):
     shot("open")
     open_card(p, w, h, SKIN)
     shot("card")
-    looks = [("One bit", "one-bit"), ("Roll", "roll"), ("Liquid glass", "liquid-glass"), ("Water", "water")]
+    looks = [("Pills", "pills"), ("One bit", "one-bit"), ("Roll", "roll"), ("Liquid glass", "liquid-glass"), ("Water", "water")]
     for name, value in looks + [("Spines", "spines")]:
-        press(p, name, dy=-28)
+        press(p, name)
         saved("shelf.skin", value)
         time.sleep(0.3)
         assert (place("Colour") is not None) == (value == "spines")
@@ -176,9 +176,9 @@ def check_choices(p, w, h):
         shot("corner-" + corners[i])
     press(p, "Small")
     saved("shelf.size", "small")
-    last = dict(looks[2:] if SKIN in ("liquid-glass", "water") else looks[:1])
+    last = dict(looks[3:] if SKIN in ("liquid-glass", "water") else looks[:1])
     name = next(name for name in last if last[name] == SKIN or len(last) == 1)
-    press(p, name, dy=-28)
+    press(p, name)
     saved("shelf.skin", last[name])
     press(p, "Back")
     until(lambda: not place("Settings"), "Back")

@@ -161,6 +161,15 @@ static void paint(uint8_t *pixels, int w, int h, float hx, float hy, float scale
     }
 }
 
+float rot_lean(const rot_item *item) {
+    static const float degrees[] = {-1, 2, 1, -2};
+    uint32_t sum = 0;
+    for (const char *id = item->id; *id; id++) {
+        sum = sum * 31 + (unsigned char)*id;
+    }
+    return degrees[sum % 4];
+}
+
 void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card) {
     rot_shelf_thumb *thumb = rot_shelf_find(c->images, &c->m->items[i]);
     if (!thumb || !thumb->image.rgba) {

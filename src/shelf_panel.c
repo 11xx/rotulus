@@ -9,7 +9,7 @@
 #include "shelf_colour.h"
 #include "shelf_skin.h"
 
-enum { WIDTH = 336, PAD = 12, INNER = WIDTH - 2 * PAD, HEAD = 42, EDGE = 12, TILES = 5, LINE = 24 };
+enum { WIDTH = 336, PAD = 12, INNER = WIDTH - 2 * PAD, HEAD = 42, EDGE = 12, TILES = 3, LINE = 24 };
 
 static rot_part *put(rot_shelf_settings *st, rot_part_kind kind, rot_shelf_box box, const char *label) {
     assert(st->count < sizeof st->parts / sizeof *st->parts);
@@ -38,12 +38,12 @@ static int looks(rot_shelf_settings *st, int y) {
     const rot_skin *skin;
     int i = 0;
     for (; (skin = rot_skin_at((size_t)i)); i++) {
-        rot_shelf_box b = rot_area(PAD + i % TILES * 64, y + i / TILES * 64, 56, 60);
+        rot_shelf_box b = rot_area(PAD + i % TILES * 105, y + i / TILES * 38, 102, 36);
         rot_part *part = put(st, ROT_PART_CHOICE, b, skin->name);
         part->setting = ROT_SET_SKIN;
         part->value = i;
     }
-    return y + (i + TILES - 1) / TILES * 64 + 6;
+    return y + (i + TILES - 1) / TILES * 38 + 8;
 }
 
 static int colours(rot_shelf_settings *st, int y) {
@@ -356,11 +356,11 @@ static void plate(rot_canvas *c, rot_shelf_box b, uint32_t fill, const rot_card_
 
 static void look(rot_canvas *c, const rot_part *part, bool on, const rot_card_style *style) {
     const rot_skin *skin = rot_skin_at((size_t)part->value);
-    rot_shelf_box b = part->box, sample = rot_area(b.x, b.y, b.w, 40);
+    rot_shelf_box b = part->box, sample = rot_area(b.x, b.y, 42, b.h);
     if (on) {
         rot_put(c, sample, UMBER_BORDER, rot_paint(style->ink), round_of(style, sample))->p[0] = 2 * c->scale;
     }
-    sample = rot_expand(sample, -5);
+    sample = rot_expand(sample, -4);
     if (skin->sample) {
         skin->sample(c, sample);
     } else {
@@ -377,7 +377,7 @@ static void look(rot_canvas *c, const rot_part *part, bool on, const rot_card_st
         *p = *p == '-' ? ' ' : *p;
     }
     *name = (char)toupper((unsigned char)*name);
-    words(c, rot_area(b.x - 4, b.y + 39, b.w + 8, LINE), name, style->text - 2, on ? style->ink : style->quiet, true);
+    words(c, rot_area(b.x + 43, b.y, b.w - 37, b.h), name, style->text - 2, on ? style->ink : style->quiet, false);
 }
 
 static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *style, uint32_t accent) {

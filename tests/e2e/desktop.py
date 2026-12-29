@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-LOOKS = ["spines", "one-bit", "roll", "liquid-glass", "water"]
+LOOKS = ["spines", "pills", "one-bit", "roll", "liquid-glass", "water"]
 SCALES = ["1", "1.25", "2"]
 OUT = Path("build/desktop")
 RETRIES = 4
@@ -51,7 +51,7 @@ def usual():
     yield "snip", "tests/e2e/snip.sh", "1", SELECT, []
     yield "snip-ways", "tests/e2e/snip.sh", "1", SELECT, ["ways"]
     yield shelf("water", "1.25", "settings-choices")
-    for look, scale in zip(LOOKS, ["1.25", "1", "2", "1", "1.25"]):
+    for look, scale in zip(LOOKS, ["1.25", "1.25", "1", "2", "1", "1.25"]):
         yield shelf(look, scale, "pixels")
     yield from basics("1")
     yield from basics("1.25")
@@ -61,6 +61,7 @@ def usual():
     yield shelf("one-bit", "1.25", "settings-capture")
     yield shelf("liquid-glass", "1", "settings-small")
     yield shelf("spines", "1", "settings-reader")
+    yield shelf("pills", "1", "actions")
     yield shelf("water", "1.25", "settings-alone")
     yield shelf("spines", "1.25", "settings-programs")
     yield "scroll", "tests/e2e/run.sh", "1", SELECT[:2], ["/tmp/out/rotulus", "/tmp/out/scroll_client"]
@@ -77,6 +78,7 @@ def every():
         yield shelf(look, "1", "settings-programs")
     for look, runs in {
         "spines": ["1 choices", "1 capture", "1 small", "1 reader", "1 alone", "1.25 choices", "2 choices"],
+        "pills": ["1 choices", "2 capture", "1 small", "1 alone"],
         "one-bit": ["1.25 capture", "2 capture", "1 small", "2 alone"],
         "roll": ["1 capture", "1.25 capture", "1 small", "1 alone"],
         "liquid-glass": ["1 choices", "2 capture", "1 small", "1 alone"],
