@@ -11,4 +11,4 @@ if [[ ${1:-} == selector ]]; then
     exec python3 -u tests/selector.py
 fi
 ./rotulus config set select.tool slurp
-exec python3 -u tests/snip.py
+exec python3 -u tests/snip.py "$@"

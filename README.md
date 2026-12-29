@@ -94,7 +94,7 @@ An OCR tool can start reading the pages as soon as `pages/strips.json` appears. 
 
 `rotulus --help` lists the options. The [capture contract](doc/contract.md) covers configuration, sessions and the JSON files.
 
-`make core-test` runs the CLI tests. `make check` runs the wider suite, skipping recorded sessions if the corpus is missing. Set `ROTULUS_CORPUS_REQUIRED=1` to require them. Provider tests need Python 3 and `jsonschema`. Set `ROTULUS_PROVIDERS_REQUIRED=1` to fail the build if provider dependencies are missing. [The picture script](docs/pictures/run.sh) checks the scroll captures against the original pages pixel for pixel.
+`make check` runs every test that needs no screen, skipping recorded sessions if the corpus is missing. Set `ROTULUS_CORPUS_REQUIRED=1` to require them. `make desktop` runs the command in nested Hyprland desktops that no monitor shows. Before a release, `make desktop-all` tries every look at every scale, and `make desktop-speed` checks the time limits on an otherwise idle machine. Provider tests need Python 3 and `jsonschema`. Set `ROTULUS_PROVIDERS_REQUIRED=1` to fail the build if provider dependencies are missing. [The picture script](docs/pictures/run.sh) checks the scroll captures against the original pages pixel for pixel.
 
 ## Licence
 

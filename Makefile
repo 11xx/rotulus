@@ -140,7 +140,7 @@ CLI_HDRS = $(wildcard src/shelf*.h) src/lazy.h providers/provider_client.h provi
 
 PUBLIC_HDRS := $(wildcard include/rotulus/*.h)
 
-.PHONY: all check engine-test fmt-test stream-test scenes scenes-random scenes-joins e2e core-test sanitized corpus lib-abi-test install clean
+.PHONY: all check engine-test fmt-test scenes scenes-random scenes-joins core-test sanitized corpus lib-abi-test install clean
 
 all: build/rotulus build/librotulus.a build/rotulus.pc
 
@@ -165,7 +165,7 @@ build/engine/%: tests/engine/%.c $(ENGINE_OBJS) $(ENGINE_OBJS:build/obj/%=build/
 
 ENGINE_RUNS := $(ENGINE_TESTS:build/engine/%=run-%) $(ENGINE_TESTS:build/engine/%=run-%.asan)
 .PHONY: $(ENGINE_RUNS)
-$(ENGINE_RUNS:%.asan=%): run-%: build/engine/%
+$(filter-out %.asan,$(ENGINE_RUNS)): run-%: build/engine/%
 	./$<
 $(filter %.asan,$(ENGINE_RUNS)): run-%.asan: build/engine/%
 	./$<.asan
@@ -355,35 +355,22 @@ fmt-test: build/stream/test_fmt build/stream/test_poll
 build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h src/screen_stream_fmt.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
 	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
 
-stream-test: build/stream/pattern_client build/stream/test_stream
-	$(NESTED_HYPRLAND) tests/stream/run.sh build/stream /tmp/out/pattern_client /tmp/out/test_stream
-	NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/stream/run.sh build/stream /tmp/out/pattern_client /tmp/out/test_stream
-
 build/e2e:
 	mkdir -p build/e2e
 
 build/e2e/scroll_client: $(STREAM_CLIENT_HDRS) $(STREAM_CLIENT_OBJS) tests/e2e/scroll_client.c | build/e2e
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) tests/e2e/scroll_client.c $(STREAM_CLIENT_OBJS) -o $@ $(PKG_WL_LIBS) -lm
 
-e2e: build/rotulus build/e2e/scroll_client
-	cp -f build/rotulus build/e2e/rotulus
-	$(NESTED_HYPRLAND) tests/e2e/run.sh build/e2e /tmp/out/rotulus /tmp/out/scroll_client
-	python3 tests/e2e/verify.py build/rotulus build/e2e/run
-
-.PHONY: selector-e2e
-selector-e2e: build/rotulus build/e2e/scroll_client
-	mkdir -p build/selector/tests
-	cp build/rotulus build/e2e/scroll_client build/selector/
-	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py build/selector/tests/
-	NESTED_TIMEOUT=120 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/selector selector
-	NESTED_TIMEOUT=120 NESTED_SCALE=1.25 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/selector selector
-
-.PHONY: snip-e2e
-snip-e2e: build/rotulus build/e2e/scroll_client
-	mkdir -p build/snip/tests
-	cp build/rotulus build/e2e/scroll_client build/snip/
-	cp tests/e2e/snip.py tests/e2e/verify.py build/snip/tests/
-	NESTED_TIMEOUT=120 $(NESTED_HYPRLAND) tests/e2e/snip.sh build/snip
+# The command in nested desktops that no monitor shows. ONLY names some of them.
+DESKTOP = python3 tests/e2e/desktop.py "$(NESTED_HYPRLAND)" $(ONLY)
+.PHONY: desktop desktop-all desktop-speed
+desktop desktop-all desktop-speed: build/rotulus build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client build/stream/pattern_client build/stream/test_stream
+desktop:
+	$(DESKTOP)
+desktop-all:
+	$(DESKTOP) --all
+desktop-speed:
+	$(DESKTOP) --speed
 
 STORE_WRAP = -Wl,--wrap=rot_session_now_ms,--wrap=lstat,--wrap=mkdir,--wrap=rename,--wrap=renameat2,--wrap=json_dumpfd
 build/test_store: tests/test_store.c $(call cli_objs,$(CLI_UNIT_SRCS)) $(call sanitized_objs,$(CLI_UNIT_SRCS)) build/librotulus.a
@@ -510,7 +497,7 @@ check-all: shelf-test
 
 UMBER_SHELL_SOURCE ?= $(HOME)/code/umber-shell
 build/shelf:
-	mkdir -p $@/tests
+	mkdir -p $@
 
 build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/drag/test_drag.c $(USH_ARCHIVES) | build/shelf
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) $(PKG_USH_CFLAGS) -I$(UMBER_SHELL_SOURCE) $< -o $@ $(PKG_WL_LIBS) $(PKG_USH_LIBS) -lm -ldl -lpthread
@@ -518,12 +505,6 @@ build/shelf/receiver: tests/e2e/shelf_receiver.c $(UMBER_SHELL_SOURCE)/tests/dra
 build/shelf/rotulus: $(call cli_objs,$(CLI_SRCS) tests/e2e/shelf_probe.c) $(SELECT_PROTO) build/librotulus.a $(USH_ARCHIVES) | build/shelf
 	$(CC) $(filter %.o %librotulus.a,$^) -o $@ $(CLI_LINK_LIBS) \
 		-Wl,--wrap=rot_page_add,--wrap=ush_layer_cpu_target_draw,--wrap=rot_shelf_frame
-
-.PHONY: shelf-e2e
-shelf-e2e: build/shelf/rotulus build/shelf/receiver build/e2e/scroll_client
-	cp build/e2e/scroll_client build/shelf/
-	cp tests/e2e/selector.py tests/e2e/snip.py tests/e2e/verify.py tests/e2e/shelf.py tests/e2e/settings.py tests/text_fake.py build/shelf/tests/
-	bash tests/e2e/shelf_runs.sh "$(NESTED_HYPRLAND)"
 
 # Every benchmark takes turns with the checkout that BENCH_BASE names, which has the same binaries built. BENCH_ROWS is
 # an expression that selects rows.

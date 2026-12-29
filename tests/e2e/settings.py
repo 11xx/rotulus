@@ -11,8 +11,8 @@ import time
 
 import shelf
 from selector import Drag, SCALE, ctl
-from shelf import clear, click, move, pid, shot, snip, until
-from snip import recent, rot
+from shelf import clear, click, move, picture, pid, plain, shot, snip, until
+from snip import TIMED, recent, rot
 
 SKIN = sys.argv[1] if len(sys.argv) > 1 else "spines"
 MODE = (int(1280 * SCALE), int(720 * SCALE))
@@ -40,9 +40,15 @@ def place(text):
     return None
 
 
-def press(p, text, dx=0, dy=0):
+def still(text):
+    """Its place, once the card stopped moving."""
+    before = place(text)
     time.sleep(0.12)
-    x, y = until(lambda: place(text), f"no control {text}")
+    return before if place(text) == before else None
+
+
+def press(p, text, dx=0, dy=0):
+    x, y = until(lambda: still(text), f"no control {text}")
     click(p, int(x + dx), int(y + dy))
 
 
@@ -173,14 +179,15 @@ def check_choices(p, w, h):
     saved("shelf.skin", last[name])
     press(p, "Back")
     until(lambda: not place("Settings"), "Back")
-    kept = appearance(p, w, h, "bottom-left")
+    look = lambda: appearance(p, w, h, "bottom-left")
+    kept = until(lambda: (first := look()) == look() and first, "the pile does not come to rest")
     rot("shelf", "--hide")
     os.kill(pid(), 15)
     until(lambda: not pid(), "old shelf")
     shelf_process = subprocess.Popen(["./rotulus", "shelf"])
     until(pid, "fresh shelf")
     time.sleep(0.6)
-    assert appearance(p, w, h, "bottom-left") == kept, "a fresh pile looks different"
+    until(lambda: look() == kept, "a fresh pile looks different")
     clear()
     assert shelf_process.wait(timeout=3) == 0
     print(f"scale {SCALE} every setting chosen, shown and saved, and a fresh pile looks the same")
@@ -232,12 +239,12 @@ def check_capture(p, w, h):
     snip("40,40 50x50")
     time.sleep(0.6)
     assert "Copy picture" not in Path("labels").read_text().splitlines()
-    seen = [Path(rot("shot", "--geometry", r, "--format", "png")).read_bytes() for r in beside]
-    assert Path(snip(region)["path"]).read_bytes() == clean, "the card reached the picture"
+    seen = [plain(r) for r in beside]
+    assert picture(region) == clean, ("the card reached the picture", Path("wait").read_text())
     until(lambda: place("Settings"), "card after a capture")
     press(p, "Large")
     saved("shelf.size", "large")
-    assert Path(snip(region)["path"]).read_bytes() == clean, "the large pile reached the picture"
+    assert picture(region) == clean, "the large pile reached the picture"
     press(p, "Medium")
     saved("shelf.size", "medium")
     lock = subprocess.Popen(["flock", CONFIG.parent, "cat"], stdin=subprocess.PIPE)
@@ -246,9 +253,9 @@ def check_capture(p, w, h):
     press(p, "Small")
     assert get("shelf.hint") == "true" and get("shelf.size") == "medium"
     began = time.monotonic()
-    assert Path(snip(region)["path"]).read_bytes() == clean, "capture during a save"
+    assert picture(region) == clean, "capture during a save"
     waited = int(Path("wait").read_text()) / 1e6
-    assert waited < 140, waited
+    assert waited < 140 or not TIMED, waited
     shot("saving")
     lock.communicate()
     saved("shelf.hint", "false")
@@ -280,8 +287,8 @@ def check_capture(p, w, h):
     saved("shelf.size", "large")
     rot("config", "set", "shelf.size", "medium")
     until(lambda: not pid(), "old shelf")
-    for r, picture in zip(beside, seen):
-        assert Path(rot("shot", "--geometry", r, "--format", "png")).read_bytes() == picture, r
+    for r, before in zip(beside, seen):
+        assert plain(r) == before, r
     print(f"{SKIN} scale {SCALE}: captures across, beside and under the card exact, failures shown")
 
 

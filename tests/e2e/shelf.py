@@ -13,7 +13,7 @@ import time
 from urllib.parse import unquote, urlparse
 
 from selector import Drag, SCALE, ctl
-from snip import recent, rot
+from snip import TIMED, recent, rot
 from verify import decode_png_rgba, expected_doc_row_rgba
 
 SKIN = sys.argv[1] if len(sys.argv) > 1 else "spines"
@@ -35,7 +35,7 @@ SHOTS = Path(f"shots-{SCALE}")
 SHOTS.mkdir(exist_ok=True)
 
 
-def until(test, what, seconds=3):
+def until(test, what, seconds=10):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         result = test()
@@ -77,6 +77,24 @@ def shot(name):
 
 def snip(geometry):
     return json.loads(rot("snip", "--json", "--geometry", geometry))
+
+
+def patient(take):
+    """A capture waits a short time for the pile to leave. On a busy machine it may miss that, and is taken again."""
+    for _ in range(0 if TIMED else 4):
+        picture = take()
+        if int(Path("wait").read_text()) < 140e6:
+            return picture
+        time.sleep(0.5)
+    return take()
+
+
+def plain(region):
+    return patient(lambda: Path(rot("shot", "--geometry", region, "--format", "png")).read_bytes())
+
+
+def picture(region):
+    return patient(lambda: Path(snip(region)["path"]).read_bytes())
 
 
 def clear():
@@ -191,6 +209,7 @@ def open_card(p):
     move(p, W - 100, H - HANDLE)
     time.sleep(0.3)
     if "CHECK_LABELS" in os.environ:
+        until(lambda: len(shown()) > 1, "the pile did not open")
         assert not {"Copy picture", "Save", "Remove"} & set(shown())
     move(p, W - 112, H - ROW)
 
@@ -494,8 +513,8 @@ def check_pixels(p, client):
     assert decode_png_rgba(Path(source["path"])) == (side, side, expected)
     for _ in range(20):
         until(badge, "pile before snip")
-        assert Path(snip(CORNER)["path"]).read_bytes() == reference
-    assert Path(rot("shot", "--geometry", CORNER, "--format", "png")).read_bytes() == reference
+        assert picture(CORNER) == reference
+    assert plain(CORNER) == reference
     print("20 overlapping snips and shot pixel exact")
     # Probe each outer edge and the clearance around the pile.
     beside = [f"{W-291},{H-200} 100x200", f"{W-191},{H-262} 191x100", f"{W-240},{H-9} 240x9"]
@@ -595,8 +614,8 @@ def check_failure():
     snip(ELSEWHERE)
     stalled = (time.monotonic() - start) * 1000
     waited = int(Path("wait").read_text()) / 1e6
-    assert 140 <= waited <= 153, waited
-    assert stalled < 260, stalled
+    assert 140 <= waited and (waited <= 153 or not TIMED), waited
+    assert stalled < 260 or not TIMED, stalled
     start = time.monotonic()
     app = subprocess.Popen(
         ["./rotulus", "shot", "--geometry", ELSEWHERE, "--format", "png"], stdout=subprocess.PIPE
@@ -605,7 +624,7 @@ def check_failure():
     os.kill(owner, signal.SIGKILL)
     assert app.wait(timeout=2) == 0
     killed = (time.monotonic() - start) * 1000
-    assert killed < 150, killed
+    assert killed < 150 or not TIMED, killed
     print(
         f"shelf wait {waited:.2f} ms, whole command with stopped shelf {stalled:.1f} ms, killed in flight {killed:.1f} ms"
     )
@@ -616,14 +635,18 @@ def check_idle():
     owner = until(pid, "shelf for idle")
     time.sleep(0.8)
     proc = Path(f"/proc/{owner}")
-    before = sum(map(int, (proc / "stat").read_text().split()[13:15]))
+    ticks = lambda: sum(map(int, (proc / "stat").read_text().split()[13:15]))
+    settled = time.monotonic() + 10
     usage = (proc / "smaps_rollup").read_text()
     rss = re.search(r"Rss:\s+(\d+)", usage)[1]
     private = sum(int(i) for i in re.findall(r"Private_(?:Dirty|Clean):\s+(\d+)", usage))
     switches = lambda: int(re.search(r"\nvoluntary_ctxt_switches:\s+(\d+)", (proc / "status").read_text())[1])
-    first = switches()
-    time.sleep(1)
-    after = sum(map(int, (proc / "stat").read_text().split()[13:15]))
+    while True:
+        before, first = ticks(), switches()
+        time.sleep(1)
+        if (ticks(), switches()) == (before, first) or TIMED or time.monotonic() > settled:
+            break
+    after = ticks()
     print(
         f"RSS {rss} KiB private {private} KiB, idle {after-before} ticks, {switches()-first} voluntary switches/s"
     )
@@ -716,7 +739,7 @@ def check_caption(p):
     region = f"{W-326},{H-(50 if SPINES else 76 if ROLL else 80 if LIQUID or WATER else 60)} 80x20"
 
     def capture():
-        return Path(rot("shot", "--geometry", region, "--format", "png")).read_bytes()
+        return plain(region)
 
     move(p, 50, 50)
     time.sleep(.45)
@@ -806,6 +829,13 @@ def corners(p):
     clear()
 
 
+def more_actions(p):
+    check_removal(p)
+    check_button(p)
+    if SCALE == 2:
+        corners(p)
+
+
 def main():
     clear()
     assert rot("config", "get", "shelf.enabled") == "true"
@@ -855,7 +885,15 @@ def main():
     # Loading a plugin reloads the configuration, which would undo the larger output of scale 2.
     if GLASS and SCALE != 2:
         check_glass(p)
-    if len(sys.argv) > 2 and sys.argv[2] == "pixels":
+    if sys.argv[2:3] == ["text"]:
+        check_text(p)
+        client.communicate(b"QUIT\n", timeout=3)
+        return
+    if sys.argv[2:3] == ["removal"]:
+        more_actions(p)
+        client.communicate(b"QUIT\n", timeout=3)
+        return
+    if sys.argv[2:3] == ["pixels"]:
         check_pixels(p, client)
         check_failure()
         client.communicate(b"QUIT\n", timeout=3)
@@ -865,11 +903,6 @@ def main():
     check_clear_in_drag(p)
     check_plain_shot(p)
     check_card_actions(p)
-    check_removal(p)
-    check_button(p)
-    if SCALE == 2:
-        corners(p)
-    check_text(p)
     client.communicate(b"QUIT\n", timeout=3)
 
 
