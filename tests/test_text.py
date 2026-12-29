@@ -35,6 +35,15 @@ def run(*args, code=0, **env):
     return result
 
 
+def refused(reason, code, *args, **env):
+    """The one record on standard output, and the same message on standard error."""
+    result = run("text", *args, "--json", code=code, **env)
+    record = json.loads(result.stdout)
+    assert result.stdout.count("\n") == 1 and record["schema"] == "rotulus/error-1", record
+    assert record["error"]["reason"] == reason and record["error"]["message"] in result.stderr, record
+    return record["error"]
+
+
 def test(home):
     ai = home / "ai"
     cache = home / "cache"
@@ -43,7 +52,9 @@ def test(home):
     os.environ.pop("ROTULUS_CONFIG", None)
     os.environ.update(HOME=str(home), XDG_AI_HOME=str(ai), XDG_DATA_HOME=str(home / "data"),
                       XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_DIRS=str(home / "empty"),
-                      XDG_CACHE_HOME=str(cache), PATH=str(home), WAYLAND_DISPLAY="offline")
+                      XDG_CACHE_HOME=str(cache), PATH=str(home), WAYLAND_DISPLAY="offline", LC_ALL="C",
+                      XDG_RUNTIME_DIR=str(home / "runtime"))
+    (home / "runtime").mkdir(mode=0o700)
     clipboard = home / "wl-copy"
     clipboard.write_text('#!/bin/sh\ntest "$1" = --type && test "$#" = 2 && /usr/bin/cat >"$HOME/clipboard"\n')
     clipboard.chmod(0o700)
@@ -70,10 +81,10 @@ def test(home):
     run("text", "--providers", "--copy", code=2)
     run("text", "--lang", "bad!", source, code=2)
     run("text", "--provider", "bad", source, code=2)
-    assert "no matching" in run("text", source, code=2).stderr
+    refused("no-reader", 3, source)
     add("away", [offer("net", ["ja", "ko"], "example.invalid")])
     (directory / "bad.json").write_text("{}")
-    assert "no matching" in run("text", source, code=2).stderr
+    assert "no matching" in run("text", source, code=3).stderr
     assert "requires --provider" in run("text", "--enable", "away/net", code=2).stderr
     listing = json.loads(run("text", "--providers", "--json").stdout)
     assert "schema" in listing["refused"][str(directory / "bad.json")]
@@ -83,27 +94,44 @@ def test(home):
     add("local", [offer("book", ["zh", "en"]), offer("east", ["ja", "zh", "en"])])
     report = run("text", "--providers").stdout
     assert all(part in report for part in ("bad.json", "schema", "local/book", "not-enabled", "42 bytes", "MIT"))
-    message = run("text", source, code=2).stderr
-    assert len(message.splitlines()) == 1 and "rotulus text --enable local/book" in message
+    # Without a language or a pin the first reader that is ready answers, and names the one that would come first.
+    chosen = run("text", source, "--json")
+    answer = json.loads(chosen.stdout)
+    assert answer["provider"]["variant"] == "east" and answer["requested"] == ["en"], answer
+    assert answer["suggested"] == dict(provider="local", variant="book", download_bytes=42)
+    assert "rotulus text --enable local/book downloads it (42 bytes)" not in chosen.stderr
+    run("config", "set", "text.ask_download", "true")
+    assert "rotulus text --enable local/book downloads it (42 bytes)" in run("text", source).stderr
     assert not (home / "book").exists() and "away" not in calls.read_text()
+    for name, languages in (("zh_CN.UTF-8", ["en"]), ("zh", ["en"]), ("ja_JP.UTF-8", ["ja", "en"]), ("en_GB", ["en"]),
+                            ("POSIX", ["en"]), ("jam_JM", ["en"]), ("ja@x", ["ja", "en"])):
+        asked = json.loads(run("text", source, "--json", LC_ALL=name).stdout)
+        assert asked["requested"] == languages, (name, asked["requested"])
+    pinned = refused("not-ready", 3, source, "--provider", "local/book")
+    assert (pinned["provider"], pinned["variant"], pinned["download_bytes"]) == ("local", "book", 42)
+    assert refused("unsupported-language", 3, source, "--lang", "ko,ru")["languages"] == ["ko", "ru"]
+    refused("bad-input", 2, tests / "text_fake.py")
+    refused("bad-input", 2, home / "absent.png")
     selected = lambda *more: json.loads(run("text", "--providers", "--json", *more).stdout)["selected"]
-    assert selected() == dict(provider="local", variant="book")
+    assert selected() == dict(provider="local", variant="east") and selected("--provider", "local/book") is None
     run("config", "set", "text.languages", "zh")
     assert selected() == dict(provider="local", variant="east")
     run("config", "set", "text.languages", "")
     assert selected("--provider", "local/east") == dict(provider="local", variant="east")
-    # The default stays explicit without a language. For a requested language a ready sibling can answer.
     ready = json.loads(run("text", source, "--lang", "zh", "--json").stdout)
     assert ready["provider"]["variant"] == "east" and ready["requested"] == ["zh"]
-    assert "enable local/book" in run("text", source, "--lang", "zh", "--provider", "local/book", code=2).stderr
+    assert "enable local/book" in run("text", source, "--lang", "zh", "--provider", "local/book", code=3).stderr
     run("config", "set", "text.provider", "local/book")
-    assert "enable local/book" in run("text", source, "--lang", "zh", code=2).stderr
+    assert "enable local/book" in run("text", source, "--lang", "zh", code=3).stderr
     run("config", "set", "text.provider", "")
     add("other", [offer("extra", ["zh", "en"])])
-    assert "enable local/book" in run("text", source, "--lang", "zh", code=2, TEXT_LIMIT="1").stderr
+    # A reader that lacks a language it promised is passed over, whoever made it.
+    passed = json.loads(run("text", source, "--lang", "zh", "--json", TEXT_LIMIT="1").stdout)
+    assert passed["provider"]["id"] == "other" and passed["suggested"]["variant"] == "book"
     (directory / "other.json").unlink()
     enabled = run("text", "--enable").stderr
     assert "42 bytes, MIT" in enabled.splitlines()[0] and "download 42/42" in enabled
+    assert "suggested" not in json.loads(run("text", source, "--json").stdout)
     run("config", "set", "text.languages", "zh, ja")
     full = json.loads(run("text", source, "--json").stdout)
     assert full["provider"]["variant"] == "east" and full["requested"] == ["zh", "ja"] and full["extra"]["keep"]
@@ -113,7 +141,9 @@ def test(home):
     assert calls.read_text() == "local serve\n"
     fallback = run("text", source, "--lang", "ZH,ko,en", "--json")
     assert "leaves out ko" in fallback.stderr and json.loads(fallback.stdout)["requested"] == ["ZH", "en"]
-    assert "no matching" in run("text", source, "--lang", "ko,ja", code=2).stderr
+    assert "no matching" in run("text", source, "--lang", "ko,ru", code=3).stderr
+    # Without a reader for the first language and one for all of them, the first counts.
+    assert json.loads(run("text", source, "--lang", "ja,ko", "--json").stdout)["requested"] == ["ja"]
 
     add("reader", [offer("hangul", ["ko", "en"])])
     assert json.loads(run("text", source, "--lang", "ko", "--json").stdout)["provider"]["id"] == "reader"
@@ -127,8 +157,8 @@ def test(home):
     run("config", "set", "text.provider", "")
     assert "example.invalid" in run("text", source, "--provider", "away/net").stderr
     run("config", "set", "text.languages", "")
-    run("text", source, "--provider", "local/east", "--lang", "ko", code=2)
-    run("text", source, "--provider", "local/east", TEXT_BAD="1", code=2)
+    run("text", source, "--provider", "local/east", "--lang", "ko", code=3)
+    run("text", source, "--provider", "local/east", TEXT_BAD="1", code=4)
     run("text", "last", code=2)
     ident = str(time.time_ns())
     item = cache / "rotulus/recent" / ident
@@ -162,21 +192,23 @@ def test(home):
     assert json.loads(run("text", "--json", "--provider", "local/east").stdout)["provider"]["variant"] == "east"
     assert len(list(item.glob("text-*.json"))) == 4
     # The first choice declines after the picture was replaced, and the second one has a kept answer.
-    run("text", "--lang", "en", "--provider", "local/east")
+    run("text", "--lang", "zh,en", "--provider", "local/east")
     (home / "book").unlink()
-    swapped = run("text", "--lang", "en", TEXT_SWAP="1", code=2)
+    swapped = run("text", "--lang", "zh,en", TEXT_SWAP="1", code=4)
     assert "changed while" in swapped.stderr and not swapped.stdout
     (home / "book").touch()
     for mode in ("id", "crash", "twice", "progress", "flood", "utf8"):
         add("hostile", [offer("bad", [])], tests.parent / "providers/tests/hostile.py", [mode])
-        assert not run("text", source, "--provider", "hostile/bad", code=2).stdout
+        assert not run("text", source, "--provider", "hostile/bad", code=4).stdout
+        refused("failed", 4, source, "--provider", "hostile/bad")
     for sig in (signal.SIGINT, signal.SIGTERM):
         cancel(home, source, sig)
     works = clipboard.read_text()
     clipboard.write_text('#!/bin/sh\necho $$ >"$HOME/pid"\nexec /usr/bin/sleep 120\n')
     cancel(home, source, signal.SIGTERM, ["--copy"], {}, "猫\n고양이\n")
     clipboard.write_text(works)
-    assert "changed while" in run("text", source, "--provider", "local/book", TEXT_SWAP="1", code=2).stderr
+    assert "changed while" in run("text", source, "--provider", "local/book", TEXT_SWAP="1", code=4).stderr
+    jpeg_xl(home, ident)
 
     sizes = [(0, "0 bytes"), (999, "999 bytes"), (1000, "1 kB"), (38962707, "39 MB"),
              (2100000000, "2 GB"), (2**63 - 1, "9223372037 GB")]
@@ -189,6 +221,24 @@ def test(home):
     enabled = run("text", "--enable", "sizes/v3", TEXT_LARGE="1").stderr
     assert "39 MB, MIT" in enabled.splitlines()[0] and "download 12 of 39 MB (MIT)" in enabled
     (directory / "sizes.json").unlink()
+
+
+def jpeg_xl(home, ident):
+    """The reader gets a PNG that is gone afterwards, and the answer names the file that was given."""
+    page = home / "page.jxl"
+    run("recent", "save", ident, "-o", page)
+    data = page.read_bytes()
+    assert data[:2] == b"\xff\x0a" or data[4:8] == b"JXL "
+    answer = json.loads(run("text", page, "--json", "--provider", "local/book").stdout)
+    assert answer["image"] == dict(sha256=hashlib.sha256(data).hexdigest(), width=1, height=1), answer["image"]
+    runtime = home / "runtime"
+    assert not list(runtime.iterdir())
+    cancel(home, page, signal.SIGTERM)
+    assert not list(runtime.iterdir())
+    runtime.rmdir()
+    assert run("text", page).stdout and not list((home / "cache/rotulus").glob("rotulus-text-*"))
+    page.write_bytes(data[: len(data) // 2])
+    refused("bad-input", 2, page)
 
 
 def cancel(home, source, sig, more=(), env=dict(TEXT_HANG="1"), text=""):

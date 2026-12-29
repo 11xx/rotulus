@@ -173,9 +173,15 @@ def test(home):
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
+    def gray(path, width, rows, height=0):
+        data = b"".join(b"\0" + row for row in rows)
+        path.write_bytes(b"\x89PNG\r\n\x1a\n"
+                         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height or len(rows), 8, 0, 0, 0, 0))
+                         + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
     image = home / "test.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 16, 8, 0, 0, 0, 0))
-                      + chunk(b"IDAT", zlib.compress(bytes(33 * 16))) + chunk(b"IEND", b""))
+    gray(image, 32, [bytes(32)] * 16)
     params = dict(variant="system", input=dict(path=str(image), media_type="image/png",
                   sha256=hashlib.sha256(image.read_bytes()).hexdigest()),
                   languages=["ja", "en"], require=["word-polygons", "line-polygons", "scores"])
@@ -192,6 +198,24 @@ def test(home):
     assert word["range"] == [0, 3] and word["confidence"] == .9
     assert other["range"] == [4, 7] and other["confidence"] == .75
     assert line["range"] == [0, 7] and line["polygon"] == [[2, 2], [17, 2], [17, 12], [2, 12]]
+    # A long page is read in pieces. Whatever lies at a cut is read once and in its place, with room around it or not.
+    for gap in (9, 0):
+        bars, rows, y = [], [], 0
+        while y < 12000:
+            shade = 20 + len(bars) * 37 % 200
+            bar = [b"\xff" * 4 + bytes([shade]) * 24 + b"\xff" * 4] * 21
+            bars.append((f"b{shade}", y))
+            rows += bar + [b"\xff" * 32] * gap
+            y += 21 + gap
+        params["input"].update(path=str(image), sha256=gray(image, 32, rows))
+        found = invoke("test_tesseract")["result"]
+        assert found["text"].split("\n") == [word for word, _ in bars], gap
+        words = [span["polygon"] for span in found["spans"] if span["kind"] == "word"]
+        assert words == [[[4, y], [28, y], [28, y + 21], [4, y + 21]] for _, y in bars], gap
+    # A page whose rows end early is refused, not read in part.
+    params["input"]["sha256"] = gray(image, 32, rows, 13000)
+    assert invoke("test_tesseract")["error"]["data"]["reason"] == "unsupported-input"
+    params["input"]["sha256"] = gray(image, 32, [bytes(32)] * 16)
     missing = run("test_tesseract", "enable", method, "system",
                   env=os.environ | {"NO_PACKS": "1"}, capture_output=True)
     assert "tesseract-data" in json.loads(missing.stdout)["reason"]

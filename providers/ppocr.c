@@ -316,6 +316,7 @@ static bool detect(pp_pixels img, int offset, bool last, page *p) {
 static __attribute__((noinline)) bool decode_tiles(ocr_input in, page *p, png_structp png, png_infop info, FILE *file,
                                                    unsigned char *pixels) {
     png_init_io(png, file);
+    png_set_user_limits(png, (png_uint_32)in.width, (png_uint_32)in.height);
     png_read_info(png, info);
     if (png_get_interlace_type(png, info) != PNG_INTERLACE_NONE ||
         png_get_image_width(png, info) != (unsigned)in.width ||

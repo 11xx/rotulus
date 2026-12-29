@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "serve.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,19 +50,52 @@ static bool inspect(ocr_input *in, const char *digest) {
         !wire_hash(in->path, hash) || strcmp(hash, digest)) {
         return false;
     }
-    png_image image = {.version = PNG_IMAGE_VERSION};
-    bool ok = png_image_begin_read_from_file(&image, in->path) && image.width <= 32768 && image.height <= 1000000;
-    if (ok) {
-        in->width = (int)image.width;
-        in->height = (int)image.height;
+    /* libpng refuses more than a million rows until it is told otherwise. */
+    unsigned char head[24];
+    FILE *file = fopen(in->path, "rbe");
+    bool ok =
+        file && fread(head, 1, sizeof head, file) == sizeof head && !memcmp(head, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
+    if (file) {
+        fclose(file);
     }
-    png_image_free(&image);
-    return ok;
+    uint32_t width = ok ? png_get_uint_32(head + 16) : 0, height = ok ? png_get_uint_32(head + 20) : 0;
+    in->width = (int)width;
+    in->height = (int)height;
+    return width - 1 < 32768 && height - 1 < 4000000;
 }
 
 void ocr_progress(ocr_input input, const char *stage) {
     ocr_emit(json_pack("{s:s,s:s,s:{s:O,s:s}}", "jsonrpc", "2.0", "method", "progress", "params", "id", input.id,
                        "stage", stage));
+}
+
+static size_t reply_size(json_t *result) {
+    return json_dumpb(result, NULL, 0, JSON_COMPACT);
+}
+
+/* The text of a very long page fits in an answer, and the place of each word may not. */
+static bool shorten(json_t *result) {
+    static const char *const kinds[] = {"word", "line"};
+    json_t *spans = json_object_get(result, "spans");
+    size_t limit = WIRE_REPLY - WIRE_REQUEST;
+    bool omitted = false;
+    for (size_t k = 0; k < 2 && reply_size(result) > limit; k++) {
+        json_t *kept = json_array();
+        size_t i;
+        json_t *span;
+        json_array_foreach(spans, i, span) {
+            if (strcmp(wire_string(span, "kind"), kinds[k])) {
+                json_array_append(kept, span);
+            }
+        }
+        json_object_set_new(result, "spans", kept);
+        spans = kept;
+        omitted = true;
+    }
+    if (omitted) {
+        json_array_append_new(json_object_get(result, "warnings"), json_string("positions-omitted"));
+    }
+    return reply_size(result) <= limit;
 }
 
 static json_t *process(json_t *m, json_t *req) {
@@ -101,7 +135,7 @@ static json_t *process(json_t *m, json_t *req) {
                   digest, "width", in.width, "height", in.height, "provider", "id", wire_string(m, "id"), "version",
                   "1", "variant", variant, "requested", langs, "warnings", "spans", "text", "");
     const char *error = ocr_read(in, result);
-    if (!error && json_dumpb(result, NULL, 0, JSON_COMPACT) > WIRE_REPLY - WIRE_REQUEST) {
+    if (!error && (json_array_size(require) ? reply_size(result) > WIRE_REPLY - WIRE_REQUEST : !shorten(result))) {
         error = "resource";
     }
     if (error) {

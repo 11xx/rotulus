@@ -96,36 +96,34 @@ static void tell(void *user, provider_choice choice, bool ready, json_t *missing
 }
 
 static bool probe_or_enable(const rot_config *cfg, const rot_shelf_text *text, int fd, rot_shelf_text_notice *note) {
+    rot_text_plan plan;
+    if (!rot_text_plan_make(&plan, NULL, cfg->text_languages, cfg->text_provider)) {
+        return false;
+    }
     rot_sig_install();
-    json_t *catalog = provider_discover(NULL);
-    json_t *languages = provider_languages(cfg->text_languages);
-    provider_choice choice;
     bool ok = false;
-    const char *pin = cfg->text_provider;
-    if (text->survey && catalog && languages && !text->install) {
-        rot_text_survey(catalog, languages, tell, &fd);
+    if (text->survey && !text->install) {
+        rot_text_survey(&plan, tell, &fd);
         send(fd, &(rot_shelf_text_notice){.state = ROT_TEXT_READER}, sizeof *note, MSG_NOSIGNAL);
     }
-    json_t *wanted = json_copy(languages);
-    if (catalog && languages && rot_text_choose(catalog, pin, languages, &choice)) {
-        if (rot_text_ready(catalog, pin, languages, &choice)) {
-            note->state = ROT_TEXT_READY;
-            name_reader(choice, note);
-            ok = true;
-        } else if ((cfg->text_ask_download || text->survey) && describe(choice, note)) {
-            if (!*text->pending && !text->install) {
-                note->state = ROT_TEXT_OFFER;
-            } else if (rot_shelf_same_offer(note, &text->notice)) {
-                ok = rot_text_enable(choice, update, &fd);
-            }
+    size_t first = rot_text_plan_ready(&plan);
+    if (first < plan.count) {
+        note->state = ROT_TEXT_READY;
+        name_reader(plan.items[first].choice, note);
+        ok = true;
+    } else if (plan.count && (cfg->text_ask_download || text->survey) && describe(plan.items[0].choice, note)) {
+        if (!*text->pending && !text->install) {
+            note->state = ROT_TEXT_OFFER;
+        } else if (rot_shelf_same_offer(note, &text->notice)) {
+            ok = rot_text_enable(plan.items[0].choice, update, &fd);
         }
-        json_t *missing = rot_text_missing(choice, wanted);
+    }
+    if (plan.count) {
+        json_t *missing = rot_text_missing(plan.items[first < plan.count ? first : 0].choice, plan.wanted);
         name_missing(missing, note->lacks, sizeof note->lacks);
         json_decref(missing);
     }
-    json_decref(wanted);
-    json_decref(languages);
-    json_decref(catalog);
+    rot_text_plan_free(&plan);
     rot_sig_close();
     return ok;
 }

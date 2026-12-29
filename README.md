@@ -73,7 +73,7 @@ By default, pictures stay in the pile for up to 24 hours. Above 500 MB, the olde
 
 Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside the temporary PNG. For file output alone, use `rotulus shot -o detail.png` or `rotulus shot --format jxl` for an automatically named file. A scroll that you started with `rotulus scroll` joins the pile too, and leaves the clipboard alone. To save a scroll as a lossless PNG or JPEG XL file, pass `-o page.png` or `-o page.jxl` when you start, or set `output.directory`.
 
-`rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. If PP-OCR needs a model, run `rotulus text --enable` to download it. You can also click **Enable text** in the pile after checking the size and licence.
+`rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. It uses the first reader that is installed. Run `rotulus text --enable` to download PP-OCR, which comes first. You can also click **Enable text** in the pile after checking the size and licence.
 
 The capture commands work from the pixels on screen without help from the application. They ask Wayland to omit the pointer. A cursor already drawn into those pixels can still appear.
 

@@ -440,7 +440,7 @@ def check_reader(p, w, h):
     saved("text.languages", "zh-Hant,en")
     rot("config", "set", "text.languages", "")
     rot("settings")
-    until(lambda: place("With none chosen, the reader decides."), "no languages")
+    until(lambda: place("None chosen: the system language and English."), "no languages")
     print("text reader installed from the card without reading a picture")
     for name, value, reader in [
         ("English", "en", "Installed"),

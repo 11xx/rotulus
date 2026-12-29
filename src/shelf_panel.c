@@ -136,7 +136,7 @@ static int reader(rot_shelf_settings *st, const rot_config *cfg, int y) {
     rot_settings_other_languages(cfg, others, sizeof others);
     snprintf(st->others, sizeof st->others, "Also in the file: %s", others);
     const char *order =
-        *cfg->text_languages ? "The one you chose first counts most." : "With none chosen, the reader decides.";
+        *cfg->text_languages ? "The one you chose first counts most." : "None chosen: the system language and English.";
     put(st, ROT_PART_NOTE, rot_area(PAD, y - 3, INNER, LINE), *others ? st->others : order);
     y = heading(st, PAD, y + 30, INNER, "Text reader");
     int x = word ? 84 : 0;

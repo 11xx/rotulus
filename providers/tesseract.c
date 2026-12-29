@@ -1,12 +1,17 @@
 #define _GNU_SOURCE
 #include "serve.h"
 
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <png.h>
 
 #include "provider_client.h"
 #include "wire.h"
@@ -15,43 +20,52 @@
 #define TESSERACT "/usr/bin/tesseract"
 #endif
 
+/* A long page is read in pieces, at most PIECE rows and a MARGIN each and several at a time. */
+enum { PIECE = 3000, SEARCH = 1000, MARGIN = 48, READERS = 8, FAINT = 24 };
+
+typedef struct piece {
+    pid_t pid;
+    int out;
+    int top, rows; /* The rows of the page that the program sees. */
+    int from, to; /* Lines whose middle is here belong to this piece. */
+} piece;
+
 static json_t *packs;
-static pid_t child;
-static FILE *start(const char *path, const char *languages) {
-    int fd[2];
-    if (pipe(fd)) {
-        return NULL;
-    }
-    child = fork();
-    if (!child) {
-        if (dup2(fd[1], 1) < 0) {
+
+/* IN is a picture for standard input, or -1 to give the program PATH. */
+static bool start(piece *p, const char *path, int in, const char *languages) {
+    p->out = memfd_create("text", MFD_CLOEXEC);
+    p->pid = p->out < 0 ? -1 : fork();
+    if (p->pid == 0) {
+        int quiet = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (dup2(in < 0 ? quiet : in, 0) < 0 || dup2(p->out, 1) < 0 || dup2(quiet, 2) < 0 ||
+            setenv("OMP_THREAD_LIMIT", "1", 1)) {
             _exit(126);
         }
-        close(fd[0]);
-        close(fd[1]);
-        if (path) {
-            execl(TESSERACT, TESSERACT, path, "stdout", "-l", languages, "tsv", (char *)NULL);
+        if (languages) {
+            execl(TESSERACT, TESSERACT, in < 0 ? path : "-", "stdout", "-l", languages, "tsv", (char *)NULL);
         } else {
             execl(TESSERACT, TESSERACT, "--list-langs", (char *)NULL);
         }
         _exit(127);
     }
-    close(fd[1]);
-    FILE *stream = child > 0 ? fdopen(fd[0], "r") : NULL;
-    if (!stream) {
-        close(fd[0]);
-        if (child > 0) {
-            waitpid(child, NULL, 0);
-        }
+    if (p->pid < 0 && p->out >= 0) {
+        close(p->out);
     }
-    return stream;
+    return p->pid > 0;
 }
 
-static bool finish(FILE *stream) {
-    bool ok = !ferror(stream);
-    fclose(stream);
+/* Waits for the program and returns what it printed, or NULL if it failed. */
+static FILE *finish(piece *p) {
     int status;
-    return waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status) && ok;
+    bool ok = waitpid(p->pid, &status, 0) == p->pid && WIFEXITED(status) && !WEXITSTATUS(status) &&
+              lseek(p->out, 0, SEEK_SET) == 0;
+    p->pid = 0;
+    FILE *stream = ok ? fdopen(p->out, "r") : NULL;
+    if (!stream) {
+        close(p->out);
+    }
+    return stream;
 }
 
 static const char *tag(const char *code) {
@@ -110,7 +124,8 @@ static const char *tag(const char *code) {
 
 json_t *ocr_manifest(const char *path) {
     packs = json_object();
-    FILE *stream = start(NULL, NULL);
+    piece listing;
+    FILE *stream = start(&listing, NULL, -1, NULL) ? finish(&listing) : NULL;
     if (stream) {
         char line[512];
         while (fgets(line, sizeof line, stream)) {
@@ -123,9 +138,7 @@ json_t *ocr_manifest(const char *path) {
                 json_object_set_new(packs, "zh", json_string(line));
             }
         }
-        if (!finish(stream)) {
-            json_object_clear(packs);
-        }
+        fclose(stream);
     }
     json_t *langs = json_array();
     const char *name;
@@ -169,6 +182,7 @@ typedef struct transcript {
     size_t len, start;
     json_t *spans;
     ocr_box line;
+    bool elsewhere; /* The line belongs to the next piece or the one before. */
 } transcript;
 
 static void end_line(transcript *t) {
@@ -180,7 +194,7 @@ static void end_line(transcript *t) {
     }
 }
 
-static bool row(transcript *t, char *line, ocr_input in) {
+static bool row(transcript *t, char *line, ocr_input in, const piece *p) {
     int level, left, top, width, height, n = 0;
     double score;
     if (sscanf(line, "%d%*d%*d%*d%*d%*d%d%d%d%d%lf%n", &level, &left, &top, &width, &height, &score, &n) != 6) {
@@ -189,22 +203,25 @@ static bool row(transcript *t, char *line, ocr_input in) {
     if (level != 5) {
         if (level == 4) {
             end_line(t);
+            int middle = p->top + top + height / 2;
+            t->elsewhere = middle < p->from || middle >= p->to;
         }
         return true;
     }
     if (line[n] != '\t' || left < 0 || top < 0 || width <= 0 || height <= 0 || width > in.width - left ||
-        height > in.height - top || !(score >= 0 && score <= 100)) {
+        height > p->rows - top || !(score >= 0 && score <= 100)) {
         return false;
     }
     char *word = line + n + 1;
     word[strcspn(word, "\r\n")] = 0;
     size_t len = strlen(word);
-    if (!len) {
+    if (!len || t->elsewhere) {
         return true;
     }
-    if (t->len + len + 2 > WIRE_REPLY || json_array_size(t->spans) > 40000) {
+    if (t->len + len + 2 > WIRE_REPLY) {
         return false;
     }
+    top += p->top;
     ocr_box b = {.left = left, .top = top, .right = left + width, .bottom = top + height};
     bool fresh = t->len == t->start;
     if (t->len) {
@@ -230,6 +247,166 @@ static bool row(transcript *t, char *line, ocr_input in) {
     json_array_append_new(t->spans, ocr_span("word", t->len, t->len + len, b, score / 100));
     t->len += len;
     return true;
+}
+
+static bool collect(piece *p, ocr_input in, transcript *t) {
+    FILE *stream = finish(p);
+    if (!stream) {
+        return false;
+    }
+    char line[65536];
+    bool ok = fgets(line, sizeof line, stream) && !strncmp(line, "level\t", 6);
+    while (ok && fgets(line, sizeof line, stream)) {
+        ok = strchr(line, '\n') && row(t, line, in, p);
+    }
+    end_line(t);
+    t->elsewhere = false;
+    ok = ok && !ferror(stream);
+    fclose(stream);
+    return ok;
+}
+
+typedef struct reading {
+    ocr_input in;
+    const char *languages;
+    transcript text;
+    piece pieces[READERS];
+    int readers, count;
+} reading;
+
+static bool collect_next(reading *r, int slot) {
+    return !r->pieces[slot].pid || collect(&r->pieces[slot], r->in, &r->text);
+}
+
+/* Starts on the ROWS at PIXELS. The piece that started longest ago makes room, so the text stays in order. */
+static bool read_piece(reading *r, piece p, const unsigned char *pixels) {
+    int slot = r->count % r->readers;
+    if (!collect_next(r, slot)) {
+        return false;
+    }
+    int fd = memfd_create("page", MFD_CLOEXEC);
+    FILE *file = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!file) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return false;
+    }
+    size_t size = (size_t)r->in.width * (size_t)p.rows;
+    bool ok = fprintf(file, "P5\n%d %d\n255\n", r->in.width, p.rows) > 0 && fwrite(pixels, 1, size, file) == size &&
+              !fflush(file) && !lseek(fd, 0, SEEK_SET) && start(&p, NULL, fd, r->languages);
+    fclose(file);
+    if (ok) {
+        r->pieces[slot] = p;
+        r->count++;
+    }
+    return ok;
+}
+
+static int changes(const unsigned char *row, int width) {
+    int n = 0;
+    for (int x = 1; x < width; x++) {
+        n += abs(row[x] - row[x - 1]) > FAINT;
+    }
+    return n;
+}
+
+/* The middle of the longest empty stretch, or else the emptiest row, which may cross a line. */
+static int cut(const unsigned char *pixels, int width, int from, int to, bool *empty) {
+    int best = to - 1, fewest = INT_MAX, longest = 0, run = 0;
+    for (int y = from; y < to; y++) {
+        int n = changes(pixels + (size_t)y * (size_t)width, width);
+        run = n ? 0 : run + 1;
+        if (run > longest) {
+            longest = run;
+            best = y - run / 2;
+        } else if (!longest && n < fewest) {
+            fewest = n;
+            best = y;
+        }
+    }
+    *empty = longest > 1;
+    return best;
+}
+
+static void gray(unsigned char *out, const unsigned char *rgb, int width) {
+    for (int x = 0; x < width; x++, rgb += 3) {
+        out[x] = (unsigned char)((rgb[0] * 77 + rgb[1] * 151 + rgb[2] * 28 + 128) >> 8);
+    }
+}
+
+static __attribute__((noinline)) bool decode(reading *r, png_structp png, png_infop info, FILE *file,
+                                             unsigned char *pixels, unsigned char *rgb) {
+    int width = r->in.width, height = r->in.height;
+    png_init_io(png, file);
+    png_set_user_limits(png, (png_uint_32)width, (png_uint_32)height);
+    png_read_info(png, info);
+    if (png_get_interlace_type(png, info) != PNG_INTERLACE_NONE) {
+        piece p = {.rows = height, .to = INT_MAX};
+        bool ok = start(&p, r->in.path, -1, r->languages);
+        r->pieces[0] = p;
+        r->count = ok;
+        return ok;
+    }
+    png_set_expand(png);
+    png_set_strip_16(png);
+    png_set_gray_to_rgb(png);
+    png_color_16 white = {.red = 255, .green = 255, .blue = 255, .gray = 255};
+    png_set_background(png, &white, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1);
+    png_read_update_info(png, info);
+    if (png_get_rowbytes(png, info) != (size_t)width * 3) {
+        return false;
+    }
+    piece p = {0};
+    for (int have = 0;;) {
+        for (; have < PIECE + MARGIN && p.top + have < height; have++) {
+            png_read_row(png, rgb, NULL);
+            gray(pixels + (size_t)have * (size_t)width, rgb, width);
+        }
+        p.rows = have;
+        p.to = INT_MAX;
+        if (p.top + have == height) {
+            return read_piece(r, p, pixels);
+        }
+        bool empty;
+        int at = cut(pixels, width, PIECE - SEARCH, PIECE, &empty);
+        int margin = empty ? 0 : MARGIN;
+        p.rows = at + margin;
+        p.to = p.top + at;
+        if (!read_piece(r, p, pixels)) {
+            return false;
+        }
+        p.from = p.to;
+        p.top += at - margin;
+        have -= at - margin;
+        memmove(pixels, pixels + (size_t)(at - margin) * (size_t)width, (size_t)have * (size_t)width);
+    }
+}
+
+static bool guarded(reading *r, png_structp png, png_infop info, FILE *file, unsigned char *pixels,
+                    unsigned char *rgb) {
+    if (setjmp(png_jmpbuf(png))) {
+        return false;
+    }
+    return decode(r, png, info, file, pixels, rgb);
+}
+
+static bool read_page(reading *r) {
+    FILE *file = fopen(r->in.path, "rbe");
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png ? png_create_info_struct(png) : NULL;
+    unsigned char *pixels = malloc((size_t)r->in.width * (PIECE + MARGIN)), *rgb = malloc((size_t)r->in.width * 3);
+    bool ok = file && info && pixels && rgb && guarded(r, png, info, file, pixels, rgb);
+    free(rgb);
+    free(pixels);
+    png_destroy_read_struct(&png, &info, NULL);
+    if (file) {
+        fclose(file);
+    }
+    for (int i = 0; i < r->readers; i++) {
+        ok = collect_next(r, (r->count + i) % r->readers) && ok;
+    }
+    return ok;
 }
 
 const char *ocr_read(ocr_input in, json_t *result) {
@@ -259,18 +436,15 @@ const char *ocr_read(ocr_input in, json_t *result) {
         }
         used += (size_t)n;
     }
-    FILE *stream = start(in.path, langs);
-    if (!stream) {
-        return "unavailable";
-    }
-    transcript t = {.text = malloc(WIRE_REPLY), .spans = json_object_get(result, "spans")};
-    char line[65536];
-    bool ok = t.text && fgets(line, sizeof line, stream) && !strncmp(line, "level\t", 6);
-    while (ok && fgets(line, sizeof line, stream)) {
-        ok = strchr(line, '\n') && row(&t, line, in);
-    }
-    end_line(&t);
-    ok = finish(stream) && ok && !json_object_set_new(result, "text", json_stringn(t.text, t.len));
-    free(t.text);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN) / 2;
+    reading r = {.in = in,
+                 .languages = langs,
+                 .text = {.text = malloc(WIRE_REPLY), .spans = json_object_get(result, "spans")},
+                 .readers = cpus > READERS ? READERS
+                            : cpus > 1     ? (int)cpus
+                                           : 1};
+    bool ok =
+        r.text.text && read_page(&r) && !json_object_set_new(result, "text", json_stringn(r.text.text, r.text.len));
+    free(r.text.text);
     return ok ? NULL : "unsupported-input";
 }

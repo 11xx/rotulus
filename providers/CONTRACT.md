@@ -32,12 +32,10 @@ settings. Automatic selection is local only. Reject unknown manifest versions
 and malformed offers. A manifest may mix methods (name/major) and billing
 strings. Select only free offers of the exact requested method and version.
 The checker skips other methods, non-free offers and offers without PNG input.
-The first matching PNG offer selects the provider. Check status separately.
-For an unpinned, nonempty language request, an unready variant yields to the
-first ready free local PNG variant of that same provider covering every
-requested language in both manifest and installed coverage. Otherwise keep
-the original offer. An empty request uses the default variant. A pin fixes
-both provider and variant. For downloadable assets include `license` (SPDX expression)
+The first matching PNG offer that is ready serves an unpinned request. It
+has to cover every requested language in both manifest and installed coverage.
+If none is ready, name the first matching offer to the user. A pin fixes both
+provider and variant. For downloadable assets include `license` (SPDX expression)
 and `download_bytes` (cold install). Externally managed assets may omit both.
 
 ## Lifecycle
@@ -185,7 +183,7 @@ Language coverage follows [RapidOCR routes](https://github.com/RapidAI/RapidOCR/
 and [PaddleOCR multilingual packs](https://github.com/PaddlePaddle/PaddleOCR/blob/main/docs/version3.x/algorithm/PP-OCRv5/PP-OCRv5_multi_languages.en.md).
 Tiny reads Chinese and Latin text. Small also reads Japanese. Korean,
 Cyrillic and Greek pair the tiny detector with a script-specific recognizer.
-The provider reads noninterlaced PNGs up to 32768 by 1000000 pixels in
+The provider reads noninterlaced PNGs up to 32768 by 4000000 pixels in
 overlapping strips. It targets horizontal screen text and warns on detected
 vertical lines. It handles simple two-column pages with a clear gutter.
 
@@ -194,7 +192,12 @@ Enable uses curl and a writer lock in `$XDG_DATA_HOME/rotulus/text`
 by rename after verification. A note beside each file holds the inode, size
 and times it was verified with, and any change to them verifies it again. Readiness requires the entire pinned set.
 Repeat enable to restart an interrupted file and reuse verified files.
-Tesseract reads installed language packs from the system program. Refresh
+Tesseract reads installed language packs from the system program, with one
+thread for each of up to eight processes. Pages above 3048 rows are cut into
+pieces at empty rows, or with an overlap where there are none, so columns
+beside each other are read piece by piece. If the answer for a very long page
+would exceed the limit, a bundled provider leaves out word spans, then line
+spans, and warns with `positions-omitted`. Refresh
 its discovery manifest after package changes with `make -C providers manifests`.
 No Python is needed to run either provider.
 
