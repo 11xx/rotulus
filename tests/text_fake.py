@@ -22,7 +22,7 @@ if mode in ("status", "enable"):
         else:
             print(json.dumps(dict(stage="download", done=42, total=42, license="MIT")), flush=True)
         if os.getenv("TEXT_DELAY"):
-            time.sleep(.8)
+            time.sleep(float(os.environ["TEXT_DELAY"]) * .8)
         enabled.touch()
     if os.getenv("TEXT_LIMIT") and sys.argv[3] == "east":
         print(json.dumps(dict(state="ready", languages=["ja"])))

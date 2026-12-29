@@ -17,6 +17,10 @@ if height == 16:
     print("4\t1\t1\t1\t1\t0\t2\t2\t15\t10\t-1\t")
     print("5\t1\t1\t1\t1\t1\t2\t2\t5\t10\t90.00000\t猫")
     print("5\t1\t1\t1\t1\t2\t8\t2\t9\t10\t75.00000\tcat")
+    # A second line: three characters that belong together, a full stop, a Latin word and a Korean pair.
+    print("4\t1\t1\t1\t2\t0\t2\t13\t28\t3\t-1\t")
+    for i, word in enumerate(["今日", "は", "。", "a", "가", "나"]):
+        print(f"5\t1\t1\t1\t2\t{i + 1}\t{2 + 4 * i}\t13\t4\t3\t75.00000\t{word}")
     sys.exit()
 column = pixels[width // 2 :: width]
 top = 0

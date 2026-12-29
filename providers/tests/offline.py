@@ -153,7 +153,7 @@ def test(home):
                 run("provider-check", path)
         else:
             assert state["state"] == "not-enabled"
-            assert "ja" not in m["offers"][0]["languages"] and "ja" in m["offers"][1]["languages"]
+            assert "ja" in m["offers"][0]["languages"] and "ja" not in m["offers"][1]["languages"]
             invalid = home / "broken.png"
             invalid.write_bytes(b"invalid")
             params = dict(variant="tiny", input=dict(path=str(invalid), media_type="image/png",
@@ -193,8 +193,11 @@ def test(home):
         return obj
 
     result = invoke("test_tesseract")["result"]
-    assert result["text"] == "猫 cat" and result["used"] == ["ja", "en"]
-    word, other, line = result["spans"]
+    assert result["text"] == "猫 cat\n今日は。 a 가 나" and result["used"] == ["ja", "en"]
+    word, other, line = result["spans"][:3]
+    raw = result["text"].encode()
+    texts = [raw[slice(*span["range"])].decode() for span in result["spans"][3:]]
+    assert texts == ["今日", "は", "。", "a", "가", "나", "今日は。 a 가 나"], texts
     assert word["range"] == [0, 3] and word["confidence"] == .9
     assert other["range"] == [4, 7] and other["confidence"] == .75
     assert line["range"] == [0, 7] and line["polygon"] == [[2, 2], [17, 2], [17, 12], [2, 12]]

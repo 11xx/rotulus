@@ -57,6 +57,7 @@ typedef struct shelf {
     int child_fd, scroll_fd;
     int shown_fd; /* Told once when the card is on the screen, for a command that waits. */
     bool alone; /* Only the settings card, for as long as nothing asks for the pile. */
+    bool unseen; /* Closed, and only here until a reader is installed or a text is copied. */
     char place[64]; /* The output for the card alone, empty for any. */
 } shelf;
 
@@ -108,6 +109,7 @@ static bool refresh(shelf *s) {
         s->heir |= strcmp(next->id, open) && strcmp(rot_item_string(next, "replaces"), open);
     }
     s->alone &= !s->bus.pile || !n;
+    s->unseen &= s->alone;
     s->bus.pile = false;
     free_items(s);
     s->items = items;
@@ -274,6 +276,20 @@ static void reload(shelf *s) {
     s->dirty = true;
 }
 
+static bool is_reading(const shelf *s) {
+    return s->text.notice.state == ROT_TEXT_BUSY || *s->text.pending || s->text.install;
+}
+
+/* What the text button was asked for goes on, and shows again when the card is opened meanwhile. */
+static void leave(shelf *s) {
+    s->done = !is_reading(s);
+    s->alone = s->unseen = !s->done;
+    s->settings.open = s->text.survey = s->model.expanded = false;
+    s->model.selected = ROT_SHELF_NO_ROW;
+    s->collapse = 0;
+    s->dirty = true;
+}
+
 static void toggle_settings(shelf *s) {
     s->dirty = true;
     if (s->settings.open) {
@@ -282,7 +298,9 @@ static void toggle_settings(shelf *s) {
             rot_shelf_text_reset(&s->text); /* Only the card offers an installation then. */
         }
         s->aim = true;
-        s->done |= s->alone;
+        if (s->alone) {
+            leave(s);
+        }
         return;
     }
     reload(s);
@@ -293,7 +311,7 @@ static void toggle_settings(shelf *s) {
 
 static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     if (action == ROT_SHELF_CLOSE) {
-        s->done = true;
+        leave(s);
         return;
     }
     if (action == ROT_SHELF_SETTINGS) {
@@ -519,7 +537,8 @@ static bool button_ready(shelf *s) {
 static bool render(shelf *s) {
     rot_shelf_view *v = &s->pile;
     /* A drag can outlive the last picture. */
-    bool covered = (!s->model.count && !s->alone) || (v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout));
+    bool covered =
+        s->unseen || (!s->model.count && !s->alone) || (v->drawn && rot_shelf_overlap(&s->bus, v, &s->layout));
     s->early = v->drawn && !covered && s->dirty && rot_shelf_wait(v);
     if (!covered && !s->early && !arrange(s)) {
         return false;
@@ -560,6 +579,9 @@ static bool render(shelf *s) {
         clear[n++] = &s->button.view;
     }
     bool ok = rot_shelf_clear(&s->layer, clear, n, &s->bus);
+    if (s->unseen) {
+        rot_shelf_view_close(v);
+    }
     if (button && !rot_shelf_button_draw(&s->button.view, s->button.colour >> 8, &s->button.ground)) {
         return false;
     }
@@ -755,7 +777,7 @@ static int loop(shelf *s) {
             rot_shelf_text_start(&s->text, &s->cfg);
         }
         if (s->bus.configure) {
-            s->bus.configure = false;
+            s->bus.configure = s->unseen = false;
             s->collapse = 0;
             s->model.expanded = true;
             if (s->settings.open) {
@@ -764,7 +786,8 @@ static int loop(shelf *s) {
                 toggle_settings(s);
             }
         }
-        if (!s->model.count && !s->alone && !ush_layer_drag_pending(s->layer.host)) {
+        bool idle = s->unseen ? !is_reading(s) : !s->model.count && !s->alone;
+        if (idle && !ush_layer_drag_pending(s->layer.host)) {
             break;
         }
         if (!render(s)) {

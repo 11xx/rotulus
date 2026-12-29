@@ -470,6 +470,39 @@ def check_reader(p, w, h):
     until(lambda: place("Ready, with Local."), "ready again")
     clear()
     print("languages chosen in order, and only the readers that know them are offered")
+    check_closed_early(p)
+
+
+def check_closed_early(p):
+    """A download goes on when the card is closed, and can be watched again."""
+    book = Path.home() / "book"
+    until(lambda: not pid(), "old shelf")
+    book.unlink()
+    os.environ["TEXT_DELAY"] = "8"
+    calls = (Path.home() / "calls").read_text().count("enable")
+    rot("config", "set", "text.provider", "local/book")
+    opened("opened to install")
+    down(p)
+    press(p, "Install")
+    until(lambda: place("12 of 39 MB"), "progress")
+    worker = pid()
+
+    def lives():
+        stat = Path(f"/proc/{worker}/stat")
+        return stat.exists() and ") Z " not in stat.read_text()
+
+    press(p, "Close")
+    until(lambda: not layer(), "the card stayed")
+    assert lives() and not book.exists()
+    opened("opened during the download")
+    assert pid() == worker
+    down(p)
+    until(lambda: place("12 of 39 MB"), "the progress is not there again", 2)
+    press(p, "Close")
+    until(lambda: not layer(), "the card stayed again")
+    until(lambda: not lives(), "the shelf outlived the download", 8)
+    assert book.exists() and (Path.home() / "calls").read_text().count("enable") == calls + 1
+    print("a download outlives the card")
 
 
 def main():

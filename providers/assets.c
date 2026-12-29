@@ -108,9 +108,10 @@ typedef struct pack {
     int det, rec;
 } pack;
 
+/* The first one for a language is the one that people are pointed to: small makes far fewer mistakes than tiny. */
 static const pack packs[] = {
-    {.variant = "tiny", .languages = LATIN, .det = DET_TINY, .rec = REC_TINY},
     {.variant = "small", .languages = LATIN " ja", .det = DET_SMALL, .rec = REC_SMALL},
+    {.variant = "tiny", .languages = LATIN, .det = DET_TINY, .rec = REC_TINY},
     {.variant = "korean", .languages = "ko en", .det = DET_TINY, .rec = KOREAN},
     {.variant = "cyrillic",
      .languages = "ru be uk sr-Cyrl bg mn-Cyrl ab ady kbd av dar inh ce lbe lez tab kk ky tg mk tt cv ba mhr udm kv os "

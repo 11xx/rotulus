@@ -194,6 +194,26 @@ static void end_line(transcript *t) {
     }
 }
 
+/* Whether a character of Chinese or Japanese starts here, which no space parts from the next one. */
+static bool is_dense(const char *at) {
+    const unsigned char *c = (const unsigned char *)at;
+    if (c[0] >> 4 == 0xe && c[1] >> 6 == 2 && c[2] >> 6 == 2) {
+        unsigned code = (c[0] & 15U) << 12 | (c[1] & 63U) << 6 | (c[2] & 63U);
+        return (code >= 0x3000 && code < 0x3130) || (code >= 0x3400 && code < 0xa000) ||
+               (code >= 0xf900 && code < 0xfb00) || (code >= 0xff00 && code < 0xfff0);
+    }
+    return c[0] == 0xf0 && c[1] >= 0xa0 && c[1] < 0xb4;
+}
+
+/* Tesseract calls nearly every character of these languages a word. */
+static bool is_joined(const transcript *t, const char *word) {
+    size_t last = t->len - 1;
+    while (last > t->start && (unsigned char)t->text[last] >> 6 == 2) {
+        last--;
+    }
+    return is_dense(t->text + last) && is_dense(word);
+}
+
 static bool row(transcript *t, char *line, ocr_input in, const piece *p) {
     int level, left, top, width, height, n = 0;
     double score;
@@ -224,7 +244,7 @@ static bool row(transcript *t, char *line, ocr_input in, const piece *p) {
     top += p->top;
     ocr_box b = {.left = left, .top = top, .right = left + width, .bottom = top + height};
     bool fresh = t->len == t->start;
-    if (t->len) {
+    if (t->len && (fresh || !is_joined(t, word))) {
         t->text[t->len++] = fresh ? '\n' : ' ';
     }
     if (fresh) {
