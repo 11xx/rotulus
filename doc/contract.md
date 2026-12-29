@@ -37,7 +37,7 @@ Options are validated per subcommand; inapplicable flags exit `2`. Use `--` to e
 
 Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.toml`, else `~/.config/rotulus/config.toml`. A missing default file selects the defaults. An explicit `--config PATH` or `ROTULUS_CONFIG` must name a regular file. An empty `--config` is refused, while an empty `ROTULUS_CONFIG` counts as unset. Named pipes and process substitution are refused without waiting for a writer. Only `config set` can create a missing explicit file.
 
-- `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it. `copy` defaults to `"auto"` and also accepts `"image"`, `"path"` or `"none"`. `notify` defaults to `true`. Each of these two settings takes precedence over the matching `[snip]` key regardless of section order.
+- `[capture]`: `fps` limits capture to `60` frames per second by default. Set it to `0` to remove the limit. `--fps` overrides it. `copy` defaults to `"auto"` and also accepts `"image"`, `"path"` or `"none"`. `notify` defaults to `true`. Each of these two settings takes precedence over the matching `[snip]` key regardless of section order. `layers` is `"include"` or `"exclude"`, see [overlays](#overlays-on-a-window).
 - `[overlay]`: `enabled` (default `true`), `color` / `colour` (`#RRGGBB` or `#RRGGBBAA`, default `#F6C177`), `width` (`1..64`, default `4`).
 - `[output]`: `directory` (unset by default), `format` (`auto`, `png`, or `jxl`, default `auto`), `marks` (default `true`; `--marks` / `--no-marks` override it). Legacy `copy` and `notify` keys are accepted as harmless no-ops for existing configs.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell, subsurfaces or Wayland presentation feedback is unavailable.
@@ -63,7 +63,7 @@ The picture, the result JSON, the ready file and the strips need places of their
 
 ```sh
 rotulus [shot] [--geometry "X,Y WxH" | --monitor NAME | --screen | --boxes FILE|-]
-               [--copy auto|image|path|none] [--save] [--notify|--no-notify] [--json]
+               [--copy auto|image|path|none] [--layers include|exclude] [--save] [--notify|--no-notify] [--json]
 rotulus recent list|clear [--json]
 rotulus recent path|copy|protect|remove ID [--json]
 rotulus recent save ID [-o PATH] [--json]
@@ -91,6 +91,7 @@ Each picture occupies one directory under `$XDG_CACHE_HOME/rotulus/recent/` (fal
 | `file`, `path`, `format` | Basename, absolute temporary path and `png` |
 | `bytes`, `digest` | PNG byte count and lowercase hexadecimal SHA-256 of the PNG |
 | Optional `saved_path`, `replaces` | Absolute permanent path and ID of a replaced screenshot |
+| `layers` | `excluded` or `included`, see [overlays](#overlays-on-a-window) |
 | Optional `scrollable` | `false` on a plain `shot`. Without this field, only items of kind `snip` offer Scroll. |
 
 `last` resolves to the newest live item. `list` prints ID, kind and path newest first. `path` prints the temporary path, `copy` offers the PNG and `save` prints the permanent path. Without `-o`, save uses the configured format and directory. An explicit filename selects its format by extension. Permanent copies must be outside the recent store. `remove` and `clear` discard one or all recent pictures and leave permanent copies alone. JSON mode returns the affected record, or an array for list and clear.
@@ -105,7 +106,7 @@ The store discards items with unreadable records or missing pictures. Other numb
 
 With the pile enabled, a temporary screenshot or a temporary scroll starts the shelf or wakes the existing one on the same Wayland display. A scroll that replaces a picture updates an open pile and never opens one. Publication succeeds independently of the shelf. Run `rotulus shelf` to reopen it from recent pictures. The newest picture determines the output and sits on top. Hover to unfold the pile and use the wheel to reach older pictures. A picture opens its actions when the pointer reaches it. Drag the pile for all pictures or a card for one. Each card offers Copy picture, Save and Remove, using the corresponding `recent` actions. The pressed button shows Copied, Saved or a failure message for about 1.5 seconds. A successful removal dismisses the card, and the next older picture opens in its place. If the pointer rests on another card, that one opens instead. The close button keeps the pictures. The shelf exits on close or when the last picture expires or is removed. It takes no keyboard focus.
 
-The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `capture.copy`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. On a small output it shrinks to fit the width and scrolls with the wheel.
+The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `capture.copy`, `capture.layers`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. On a small output it shrinks to fit the width and scrolls with the wheel.
 
 Other folder asks the desktop portal for a folder in a separate process and falls back to `zenity`. Without a session bus or `zenity` the choice is hidden.
 
@@ -159,6 +160,18 @@ By default, the finished picture stacks parts that could not be joined, with an 
 
 Pass `--no-marks` or set `marks = false` to omit the bars. `rotulus unmark IMAGE -o OUT` removes bars whose codes it can verify. It leaves pattern-only bars in place.
 
+## Overlays on a Window
+
+Bars, notifications, launchers and other layer-shell surfaces are part of a picture by default. With `--layers exclude` or `capture.layers = "exclude"`, pictures and scrolls show the window beneath them. `--layers` overrides the setting for one capture. This needs Hyprland with `hyprland-workspace-image-capture-source-v1`, which `rotulus doctor` lists.
+
+Every record says what happened in `layers`: `excluded` means that no overlay is in the picture, and `included` that the picture shows the screen. `exclude` is a wish, and the capture goes ahead either way:
+
+- Where opaque windows of one workspace fill the region, the picture is that of the windows, however much covers them.
+- Where they do not, a single picture shows the windows laid over the screen, unless an overlay lies on a part without an opaque window. A scroll shows the screen.
+- A pinned window or an open special workspace in the region, an output in HDR and other compositors give the screen.
+
+Windows that forbid screen sharing stay hidden. During a scroll, a frame that windows no longer fill is skipped. The windows include neither the pointer nor what Hyprland draws itself, such as its own notifications. If one of those lies on a part without an opaque window, it can be in a picture marked `excluded`. The pile and the border of a scroll stay out in every case.
+
 ## Global Session Protocol (`rotulus/session-1`)
 
 Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `--no-session` is passed) claims a single global session under `$XDG_RUNTIME_DIR/rotulus/` (fallback `/tmp/rotulus-<uid>/`, verified owned by the current user with `0700` permissions and no symlinks):
@@ -167,8 +180,10 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 - `session.json`: atomically written (`temp` + `rename(2)`) session metadata:
 
 ```json
-{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1797804430000, "starttime": 3617465}
+{"schema": "rotulus/session-1", "pid": 12345, "phase": "capturing", "geometry": "100,200 800x600", "started_at": 1797804430000, "starttime": 3617465, "layers": "included"}
 ```
+
+- `layers` appears with the phase `"capturing"`, see [overlays](#overlays-on-a-window).
 
 - `starttime` records `/proc/<pid>/stat` field 22 so recycled PIDs are detected as stale and never signaled. Legacy records without `starttime` remain readable, and unknown additive keys are ignored.
 - `session.pid`: atomically written `<pid>\n` kept in sync for compatibility. If only `session.pid` exists with a live PID, `status`, `finish`, `cancel`, and toggle `scroll` treat it as an active `"capturing"` session with `geometry: null`.
@@ -182,7 +197,7 @@ Every scroll capture (detached toggle, `--foreground`, or `--duration`, unless `
 When invoked with `scroll --foreground`:
 
 - The process participates in the global session protocol unless `--no-session` is passed.
-- If `--ready-file FILE` is supplied, any pre-existing file at `FILE` is unlinked as soon as the session is claimed, before a region is selected. `FILE` is created atomically immediately after the initial unscrolled frame is captured, and removed when capturing ends. If it cannot be removed at the start or created, the command exits `2` without a picture. A killed process leaves it behind until the next capture.
+- If `--ready-file FILE` is supplied, any pre-existing file at `FILE` is unlinked as soon as the session is claimed, before a region is selected. `FILE` is created atomically immediately after the initial unscrolled frame is captured, and removed when capturing ends. Its first line is `ready` and the second `layers=excluded` or `layers=included`, see [overlays](#overlays-on-a-window). Later versions may add lines. If it cannot be removed at the start or created, the command exits `2` without a picture. A killed process leaves it behind until the next capture.
 - Signal handlers remain active until all outputs finish writing:
   - `SIGUSR1` finishes capture cleanly, writes optional strips, the archive image, and optional result JSON, and exits `0` (or `4` if a late capture error occurred). Repeated `SIGUSR1` signals while finishing are idempotent.
   - `SIGTERM` or `SIGINT` cancels capture cleanly (aborting in-progress PNG/JPEG XL writes before replacing any target path), removes any partial strips and auto-reserved output files (a set of strips that is complete stays) while preserving untouched pre-existing explicit `-o` and `--result-json` files, and exits `130`.
@@ -221,6 +236,7 @@ The emitted `rotulus/capture-1` JSON object carries:
   "path": "/path/to/archive.jxl",
   "format": "jxl",
   "geometry": "120,80 900x600",
+  "layers": "included",
   "height": 4280,
   "width": 900,
   "unseen": false,
@@ -282,6 +298,7 @@ The emitted `rotulus/capture-1` JSON object carries:
 
 Notes:
 - `path` and strip `path` values preserve the path form passed by the caller (relative paths remain relative; `path` is `null` when writing to `-` / stdout).
+- `layers` says whether [overlays](#overlays-on-a-window) were kept out.
 - `unseen` is `true` when the finished picture contains transparent unseen areas and `false` otherwise.
 - `parts` lists each continuous captured piece in order with its position (`x`, `y`), size (`width`, `height`), and `averaged` flag (`true` when approximate matching averaged sightings in that part).
 - `capture` is included on `scroll` results and omitted on `shot` results. `sticky_top` and `sticky_bottom` are kept as compatibility zeroes superseded by `fixed_cells`. Existing counter names retain their meanings alongside the engine counters (`frames`, `same`, `exact`, `approximate`, `lost`, `fixed_cells`, `memory_bytes`, `spilled_bytes`).

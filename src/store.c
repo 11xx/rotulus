@@ -436,11 +436,12 @@ static bool record_picture(rot_item *item, const rot_origin *origin, const rot_r
     if (!rot_digest_file(item->path, digest, &bytes)) {
         return false;
     }
-    item->record = json_pack("{s:s,s:s?,s:s,s:I,s:s,s:s,s:f,s:I,s:I,s:s,s:I,s:s}", "schema", "rotulus/item-1", "id",
-                             *item->id ? item->id : NULL, "kind", scroll ? "scroll" : "snip", "created_at",
-                             (json_int_t)now, "geometry", origin->geometry, "outputs", origin->outputs, "scale",
-                             origin->scale, "width", (json_int_t)src->width, "height", (json_int_t)src->height,
-                             "format", "png", "bytes", (json_int_t)bytes, "digest", digest);
+    item->record =
+        json_pack("{s:s,s:s?,s:s,s:I,s:s,s:s,s:f,s:I,s:I,s:s,s:I,s:s,s:s}", "schema", "rotulus/item-1", "id",
+                  *item->id ? item->id : NULL, "kind", scroll ? "scroll" : "snip", "created_at", (json_int_t)now,
+                  "geometry", origin->geometry, "outputs", origin->outputs, "scale", origin->scale, "width",
+                  (json_int_t)src->width, "height", (json_int_t)src->height, "format", "png", "bytes",
+                  (json_int_t)bytes, "digest", digest, "layers", origin->layers_excluded ? "excluded" : "included");
     return item->record && (!origin->plain_shot || !json_object_set_new(item->record, "scrollable", json_false()));
 }
 

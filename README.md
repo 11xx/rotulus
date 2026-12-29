@@ -30,7 +30,7 @@ If you keep going, rotulus can start a separate part further down the page. The 
 
 On Linux, your Wayland compositor needs `zwlr-screencopy-manager-v1` or `ext-image-copy-capture-v1` with an output capture source. The border, built-in selector and corner pile use `zwlr-layer-shell-v1`. The selector and pile also need `wp_presentation`. If the selector is unavailable, rotulus tries `slurp`. Install `wl-copy` for clipboard support. Run `rotulus doctor` after installation to check capture support.
 
-Building `librotulus.a` takes a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, `wayland-protocols`, `libpng`, `liblz4` and [titellus](https://github.com/11xx/titellus).
+Building `librotulus.a` takes a C11 compiler, GNU Make, GNU binutils, `pkg-config`, `wayland-client`, `wayland-scanner`, a recent `wayland-protocols` (with `ext-workspace-v1`), `libpng`, `liblz4` and [titellus](https://github.com/11xx/titellus).
 
 The command-line tool also needs `xxd`, Jansson, OpenSSL’s `libcrypto`, [umber](https://github.com/11xx/umber), [gishur](https://github.com/11xx/gishur) and [umber-shell](https://github.com/11xx/umber-shell). Building the three sibling libraries takes SDL3, Vulkan headers, FreeType, HarfBuzz and `libjpeg`.
 
@@ -76,6 +76,8 @@ Both `rotulus --save` and `rotulus shot --save` keep a permanent copy alongside 
 `rotulus text` prints the words in the latest temporary picture. Add `--copy` to put them on the clipboard. Recognition runs locally by default. It uses the first reader that is installed. Run `rotulus text --enable` to download PP-OCR, which comes first. You can also click **Enable text** in the pile after checking the size and licence.
 
 The capture commands work from the pixels on screen without help from the application. They ask Wayland to omit the pointer. A cursor already drawn into those pixels can still appear.
+
+On Hyprland, `rotulus --layers exclude` leaves out bars, notifications and other overlays that lie on a window, and shows the window beneath. It works for scrolls too. To make it the default, choose **Leave out** in `rotulus settings`.
 
 ## Cut a long capture into pages
 

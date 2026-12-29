@@ -70,6 +70,7 @@ typedef enum opt_id {
     OPT_BOXES,
     OPT_SAVE,
     OPT_COPY,
+    OPT_LAYERS,
     OPT_TEXT,
     OPT_LANG,
     OPT_PROVIDER,
@@ -109,6 +110,7 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--overlay-color", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-colour", .id = OPT_OVERLAY_COLOR, .takes_value = true, .cmds = CMD_SCROLL},
     {.name = "--overlay-width", .id = OPT_OVERLAY_WIDTH, .takes_value = true, .cmds = CMD_SCROLL},
+    {.name = "--layers", .id = OPT_LAYERS, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--copy", .id = OPT_COPY, .takes_value = true, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_TEXT},
     {.name = "--text", .id = OPT_TEXT, .cmds = CMD_PICTURE},
     {.name = "--lang", .id = OPT_LANG, .takes_value = true, .cmds = CMD_PICTURE | CMD_TEXT},
@@ -162,6 +164,7 @@ void rot_cli_print_usage(void) {
          "  To take a picture even during a scroll, use --geometry, --monitor NAME, --screen or --boxes FILE|-.\n"
          "    --boxes reads X,Y WxH [label] lines. Click to pick a box.\n"
          "    --copy auto|image|path|none   auto leaves the clipboard alone with the pile on, copies otherwise\n"
+         "    --layers include|exclude   exclude leaves out bars and other overlays where a window lies beneath\n"
          "    --save keeps a permanent copy too. --json prints the temporary item. --no-notify silences alerts.\n"
          "\n"
          "scroll only:\n"
@@ -449,6 +452,9 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
     case OPT_ENABLE:
         opts->enable = true;
         return 0;
+    case OPT_LAYERS:
+        opts->layers = val;
+        return rot_parse_layers(val, &(bool){false}) ? 0 : 2;
     case OPT_COPY:
         opts->copy = val;
         return 0;

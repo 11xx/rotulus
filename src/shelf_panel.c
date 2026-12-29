@@ -171,6 +171,11 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
         "Copies where every new picture is stored.",
         "Copies nothing until you press Copy picture.",
     };
+    static const char *const layers[] = {"Keep", "Leave out"};
+    static const char *const covers[] = {
+        "Pictures show the screen as you see it.",
+        "Pictures show the window beneath. Hyprland only.",
+    };
     st->count = 0;
     put(st, ROT_PART_BACK, rot_area(PAD, 10, 64, 26), st->alone ? "Close" : "Back");
     put(st, st->error ? ROT_PART_WARNING : ROT_PART_HEADING, rot_area(PAD + 72, 11, INNER - 72, LINE),
@@ -188,6 +193,9 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
     y = heading(st, PAD, y + 40, INNER, "Copy after each capture");
     choices(st, ROT_SET_COPY, rot_area(PAD, y, INNER, 28), copies, 4);
     put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), notes[rot_setting_value(st, cfg, ROT_SET_COPY)]);
+    y = heading(st, PAD, y + 60, INNER, "Bars and notices on a window");
+    choices(st, ROT_SET_LAYERS, rot_area(PAD, y, 206, 28), layers, 2);
+    put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), covers[rot_setting_value(st, cfg, ROT_SET_LAYERS)]);
     y = folders(st, cfg, y + 60);
     y = reader(st, cfg, y);
     st->reach = y + st->scroll;

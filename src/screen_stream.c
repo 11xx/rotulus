@@ -97,6 +97,8 @@ struct rot_screen_stream {
     uint32_t dst_w;
     uint32_t dst_h;
     stream_backend backend;
+    bool windows_only;
+    void *workspaces[ROT_WL_MAX_OUTPUTS]; /* What each output showed at first. */
     int64_t min_interval_ns;
     int64_t next_request_ns;
     uint64_t applied_topology_gen;
@@ -564,15 +566,23 @@ rot_status rot_wl_roundtrip(struct wl_display *dpy, int timeout_ms) {
     return done ? ROT_OK : st;
 }
 
+/* Its fourth byte is the opacity, whatever converts the other three. */
+static bool has_opacity(uint32_t wl_format) {
+    return wl_format == WL_SHM_FORMAT_ARGB8888 || wl_format == WL_SHM_FORMAT_ABGR8888;
+}
+
 static rot_status init_ext_slot(rot_screen_stream *stream, output_slot *s) {
     rot_wl_capture *cap = stream->cap;
     const rot_wl_output *o = &cap->outputs[s->output_idx];
-    if (!o->active || o->output == NULL || cap->ext_source_mgr == NULL || cap->ext_copy_mgr == NULL) {
+    if (!o->active || o->output == NULL || cap->ext_copy_mgr == NULL ||
+        (cap->ext_source_mgr == NULL && !stream->windows_only)) {
         return ROT_ERR_WAYLAND;
     }
-    s->ext_src = ext_output_image_capture_source_manager_v1_create_source(cap->ext_source_mgr, o->output);
+    s->ext_src = stream->windows_only
+                     ? rot_wl_windows_source(cap, s->output_idx, &stream->workspaces[s->output_idx])
+                     : ext_output_image_capture_source_manager_v1_create_source(cap->ext_source_mgr, o->output);
     if (s->ext_src == NULL) {
-        return ROT_ERR_WAYLAND;
+        return stream->windows_only ? ROT_ERR_UNSUPPORTED : ROT_ERR_WAYLAND;
     }
     /* Always pass options=0 so cursors are not requested in the capture. */
     s->ext_sess = ext_image_copy_capture_manager_v1_create_session(cap->ext_copy_mgr, s->ext_src, 0U);
@@ -593,7 +603,8 @@ static rot_status init_ext_slot(rot_screen_stream *stream, output_slot *s) {
             return pst;
         }
     }
-    if (s->ext_stopped || s->ext_fmt_rank == 0 || s->ext_w == 0U || s->ext_h == 0U) {
+    if (s->ext_stopped || s->ext_fmt_rank == 0 || s->ext_w == 0U || s->ext_h == 0U ||
+        (stream->windows_only && (!has_opacity(s->ext_fmt) || !rot_color_desc_is_sdr(s->color)))) {
         return ROT_ERR_UNSUPPORTED;
     }
     uint32_t bpp = rot_shm_format_bpp(s->ext_fmt);
@@ -900,6 +911,9 @@ static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
             c1 - c0 > 1 ? slot_pixel(s, (uint32_t)(sx0 + c0) + 1U, (uint32_t)uy, bpp) - first : (ptrdiff_t)bpp;
         uint8_t *dst = stream->conv_buf + (size_t)dy * stream->conv_stride + (size_t)(dx0 + c0) * 4U;
         rot_shm_convert_line(first, step, (uint32_t)(c1 - c0), b->wl_format, s->color, dst);
+        for (int64_t i = 0; stream->windows_only && i < c1 - c0; ++i) {
+            dst[i * 4 + 3] = first[(ptrdiff_t)i * step + 3];
+        }
     }
 }
 
@@ -1012,7 +1026,7 @@ static rot_status rebuild_stream(rot_screen_stream *stream, bool submit) {
 }
 
 static rot_status start_wlr_fallback(rot_screen_stream *stream) {
-    if (stream->cap->wlr_mgr == NULL || stream->slot_count == 0U) {
+    if (stream->cap->wlr_mgr == NULL || stream->slot_count == 0U || stream->windows_only) {
         stream->first_fallback_ns = 0;
         return ROT_OK;
     }
@@ -1159,8 +1173,14 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
     if (capture->shm == NULL) {
         return ROT_ERR_UNSUPPORTED;
     }
+    if (cfg->windows_only) {
+        rot_status opened = rot_wl_windows_open(capture);
+        if (opened != ROT_OK) {
+            return opened;
+        }
+    }
     stream_backend backend = BACKEND_EXT;
-    if (capture->ext_copy_mgr != NULL && capture->ext_source_mgr != NULL) {
+    if (cfg->windows_only || (capture->ext_copy_mgr != NULL && capture->ext_source_mgr != NULL)) {
         backend = BACKEND_EXT;
     } else if (capture->wlr_mgr != NULL) {
         backend = BACKEND_WLR;
@@ -1175,6 +1195,7 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
     stream->cap = capture;
     stream->region = cfg->region;
     stream->backend = backend;
+    stream->windows_only = cfg->windows_only;
     if (cfg->max_fps > 0.0) {
         double period_ns = 1e9 / cfg->max_fps;
         double max_period_ns = 3600.0 * 1e9;
@@ -1185,7 +1206,7 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
     }
 
     rot_status st = setup_slots(stream);
-    if (st == ROT_ERR_UNSUPPORTED && stream->backend == BACKEND_EXT && capture->wlr_mgr != NULL) {
+    if (st == ROT_ERR_UNSUPPORTED && stream->backend == BACKEND_EXT && capture->wlr_mgr != NULL && !cfg->windows_only) {
         stream->backend = BACKEND_WLR;
         st = setup_slots(stream);
     }

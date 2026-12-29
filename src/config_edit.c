@@ -22,6 +22,7 @@ static const setting settings[] = {
     {.key = "capture.fps"},
     {.key = "capture.copy", .quoted = true},
     {.key = "capture.notify"},
+    {.key = "capture.layers", .quoted = true},
     {.key = "overlay.enabled"},
     {.key = "overlay.width"},
     {.key = "overlay.color", .quoted = true},
@@ -108,6 +109,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->shelf_corner);
     } else if (!strcmp(key, "capture.notify") || !strcmp(key, "snip.notify")) {
         puts(cfg->capture_notify ? "true" : "false");
+    } else if (!strcmp(key, "capture.layers")) {
+        puts(cfg->layers_excluded ? "exclude" : "include");
     } else if (!strcmp(key, "text.languages")) {
         puts(cfg->text_languages);
     } else if (!strcmp(key, "text.provider")) {

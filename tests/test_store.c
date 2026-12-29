@@ -417,6 +417,8 @@ static void test_config(void) {
     assert(rot_config_set("config", "capture.notify", "true", &updated));
     assert(updated.capture_copy == ROT_COPY_AUTO && updated.capture_notify);
     assert(!rot_config_set("config", "capture.copy", "invalid", &updated));
+    assert(!updated.layers_excluded && rot_config_set("config", "capture.layers", "exclude", &updated));
+    assert(updated.layers_excluded && !rot_config_set("config", "capture.layers", "true", &updated));
     assert(!rot_config_set("config", "capture.notify", "yes", &updated));
     fp = fopen("target", "w");
     assert(fp);

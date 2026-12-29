@@ -18,6 +18,7 @@ typedef struct rot_wl_caps {
     bool has_ext_image_copy;
     bool has_wlr_screencopy;
     bool has_xdg_output;
+    bool has_window_source; /* windows_only works */
     uint32_t output_count;
 } rot_wl_caps;
 
@@ -37,6 +38,12 @@ typedef struct rot_screen_stream rot_screen_stream;
 typedef struct rot_screen_stream_config {
     rot_rect region;
     double max_fps; /* 0 for every redraw */
+    /*
+     * Leaves out bars, notifications, wallpaper and whatever else is not a window of the workspace on the screen. The
+     * fourth byte of a pixel is then its opacity: below 255 something else shows through or is there instead. A frame
+     * comes with every refresh of the screen, changed or not. ROT_ERR_UNSUPPORTED without has_window_source.
+     */
+    bool windows_only;
 } rot_screen_stream_config;
 
 rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stream_config *cfg,

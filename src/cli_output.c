@@ -270,6 +270,7 @@ void rot_cli_emit_json(FILE *fp, const rot_cli_result *res) {
     write_json_escaped(fp, res->format_name);
     fputs(",\n  \"geometry\": ", fp);
     write_json_escaped(fp, res->geometry != NULL ? res->geometry : "");
+    fprintf(fp, ",\n  \"layers\": \"%s\"", res->layers_excluded ? "excluded" : "included");
     fprintf(fp, ",\n  \"height\": %u,\n  \"width\": %u,\n  \"unseen\": %s,\n  \"parts\": ", res->height, res->width,
             res->unseen ? "true" : "false");
     emit_parts_array(fp, res->parts, res->part_count);

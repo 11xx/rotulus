@@ -36,6 +36,9 @@ static const struct {
     [ROT_SET_COPY] = {.key = "capture.copy",
                       .error = "Copying not saved. The old choice is back.",
                       .words = {"auto", "image", "path", "none"}},
+    [ROT_SET_LAYERS] = {.key = "capture.layers",
+                        .error = "Bars and notices not saved. The old choice is back.",
+                        .words = {"include", "exclude"}},
     [ROT_SET_FOLDER] = {.key = "output.directory", .error = "Folder not saved. The old one is back."},
     [ROT_SET_LANGUAGES] = {.key = "text.languages", .error = "Languages not saved. The old ones are back."},
     [ROT_SET_READER] = {.key = "text.provider", .error = "Reader not saved. The old one is back."},
@@ -147,6 +150,9 @@ static setting_text describe(const rot_config *cfg, rot_setting setting) {
                : cfg->capture_copy == ROT_COPY_PATH ? "path"
                : cfg->capture_copy == ROT_COPY_NONE ? "none"
                                                     : "auto";
+        break;
+    case ROT_SET_LAYERS:
+        text = cfg->layers_excluded ? "exclude" : "include";
         break;
     case ROT_SET_FOLDER:
         text = cfg->output_dir;

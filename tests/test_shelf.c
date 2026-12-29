@@ -996,7 +996,8 @@ static void card(const rot_skin *skin, rot_item *items) {
         int w = outputs[k / 24][0], h = outputs[k / 24][1];
         rot_shelf_reader readers[ROT_READERS];
         for (size_t i = 0; i < ROT_READERS; i++) {
-            readers[i] = (rot_shelf_reader){.name = "A reader with a long name", .state = "Not installed, not Portuguese"};
+            readers[i] =
+                (rot_shelf_reader){.name = "A reader with a long name", .state = "Not installed, not Portuguese"};
         }
         rot_shelf_settings st = {.can_choose = extra, .readers = readers, .home = "/home/someone"};
         st.reader_count = extra ? ROT_READERS : 0;
@@ -1161,6 +1162,7 @@ static void saving(void) {
         {.setting = ROT_SET_HINT, .key = "shelf.hint", .value = "true"},
         {.setting = ROT_SET_CORNER, .key = "shelf.corner", .value = "bottom-right"},
         {.setting = ROT_SET_COPY, .key = "capture.copy", .value = "auto"},
+        {.setting = ROT_SET_LAYERS, .key = "capture.layers", .value = "include"},
         {.setting = ROT_SET_FOLDER, .key = "output.directory", .value = ""},
         {.setting = ROT_SET_LANGUAGES, .key = "text.languages", .value = ""},
         {.setting = ROT_SET_READER, .key = "text.provider", .value = ""},

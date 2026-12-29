@@ -17,6 +17,7 @@ typedef enum rot_setting {
     ROT_SET_HINT,
     ROT_SET_CORNER,
     ROT_SET_COPY,
+    ROT_SET_LAYERS,
     ROT_SET_FOLDER,
     ROT_SET_LANGUAGES,
     ROT_SET_READER,

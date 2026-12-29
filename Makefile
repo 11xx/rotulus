@@ -45,6 +45,8 @@ PROTO_XML_EXT_SRC = $(WL_PROTO_DIR)/staging/ext-image-capture-source/ext-image-c
 PROTO_XML_EXT_COPY = $(WL_PROTO_DIR)/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml
 PROTO_XML_XDG_OUT = $(WL_PROTO_DIR)/unstable/xdg-output/xdg-output-unstable-v1.xml
 PROTO_XML_WLR_SC = proto/wlr-screencopy-unstable-v1.xml
+PROTO_XML_WINDOWS = proto/hyprland-workspace-image-capture-source-v1.xml
+PROTO_XML_WORKSPACE = $(WL_PROTO_DIR)/staging/ext-workspace/ext-workspace-v1.xml
 PROTO_XML_COLOR_MGMT = $(WL_PROTO_DIR)/staging/color-management/color-management-v1.xml
 PROTO_XML_XDG_SHELL = $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml
 PROTO_XML_VIEWPORTER = $(WL_PROTO_DIR)/stable/viewporter/viewporter.xml
@@ -56,7 +58,9 @@ PROTO_HDRS = \
 	build/proto/ext-image-copy-capture-v1-client-protocol.h \
 	build/proto/xdg-output-unstable-v1-client-protocol.h \
 	build/proto/wlr-screencopy-unstable-v1-client-protocol.h \
-	build/proto/color-management-v1-client-protocol.h
+	build/proto/color-management-v1-client-protocol.h \
+	build/proto/ext-workspace-v1-client-protocol.h \
+	build/proto/hyprland-workspace-image-capture-source-v1-client-protocol.h
 
 PROTO_OBJS = \
 	build/proto/ext-foreign-toplevel-list-v1.o \
@@ -64,7 +68,9 @@ PROTO_OBJS = \
 	build/proto/ext-image-copy-capture-v1.o \
 	build/proto/xdg-output-unstable-v1.o \
 	build/proto/wlr-screencopy-unstable-v1.o \
-	build/proto/color-management-v1.o
+	build/proto/color-management-v1.o \
+	build/proto/ext-workspace-v1.o \
+	build/proto/hyprland-workspace-image-capture-source-v1.o
 
 ENGINE_SRCS := $(wildcard src/engine/*.c)
 # titellus is compiled in by its header and linked statically, so a newer one counts like a source.
@@ -92,7 +98,7 @@ LIB_IO_SRCS = src/engine/writer.c src/engine/png_encode.c src/engine/deflate.c s
 LIB_PAGE_SRCS = src/engine/plane.c src/engine/anchors.c src/engine/canvas.c src/engine/motion.c \
 	src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
 	src/engine/page_match.c
-LIB_STREAM_SRCS = src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c
+LIB_STREAM_SRCS = src/wayland_capture.c src/wayland_windows.c src/screen_stream.c src/screen_stream_fmt.c
 LIB_SRCS = $(LIB_BASE_SRCS) $(LIB_IO_SRCS) $(LIB_PAGE_SRCS) $(LIB_STREAM_SRCS)
 
 LIB_BASE_OBJS = $(patsubst %.c,build/obj/%.o,$(LIB_BASE_SRCS))
@@ -130,9 +136,9 @@ CLI_LINK_LIBS = -Wl,--as-needed $(PKG_TITELLUS_LIBS) $(PKG_PNG_LIBS) $(shell pkg
 	-lm -ldl -lpthread
 
 SHELF_SRCS = $(wildcard src/shelf*.c)
-CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/selector.c src/layer_clear.c src/overlay.c \
+CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_text.c src/text_provider.c src/beneath.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = $(wildcard src/shelf*.h) src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/selector.h \
+CLI_HDRS = $(wildcard src/shelf*.h) src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/beneath.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -228,6 +234,20 @@ build/proto/color-management-v1-client-protocol.h: $(PROTO_XML_COLOR_MGMT) | bui
 build/proto/color-management-v1.c: $(PROTO_XML_COLOR_MGMT) | build/proto
 	wayland-scanner private-code $< $@
 build/proto/color-management-v1.o: build/proto/color-management-v1.c build/proto/color-management-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/ext-workspace-v1-client-protocol.h: $(PROTO_XML_WORKSPACE) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/ext-workspace-v1.c: $(PROTO_XML_WORKSPACE) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/ext-workspace-v1.o: build/proto/ext-workspace-v1.c build/proto/ext-workspace-v1-client-protocol.h
+	$(CC) $(CFLAGS_PROTO) -c $< -o $@
+
+build/proto/hyprland-workspace-image-capture-source-v1-client-protocol.h: $(PROTO_XML_WINDOWS) | build/proto
+	wayland-scanner client-header $< $@
+build/proto/hyprland-workspace-image-capture-source-v1.c: $(PROTO_XML_WINDOWS) | build/proto
+	wayland-scanner private-code $< $@
+build/proto/hyprland-workspace-image-capture-source-v1.o: build/proto/hyprland-workspace-image-capture-source-v1.c build/proto/hyprland-workspace-image-capture-source-v1-client-protocol.h
 	$(CC) $(CFLAGS_PROTO) -c $< -o $@
 
 build/proto/xdg-shell-client-protocol.h: $(PROTO_XML_XDG_SHELL) | build/proto
@@ -342,7 +362,7 @@ build/stream/test_fmt: src/screen_stream_fmt.c src/screen_stream_fmt.h src/overl
 	$(CC) $(CFLAGS_STRICT) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@ -lm
 	$(CLANG) $(CFLAGS_SANITIZED) $(PKG_WL_CFLAGS) src/screen_stream_fmt.c tests/stream/test_fmt.c -o $@.asan -lm
 
-POLL_TEST_SRCS = src/wayland_capture.c src/screen_stream_fmt.c src/image.c tests/stream/test_poll.c
+POLL_TEST_SRCS = src/wayland_capture.c src/wayland_windows.c src/screen_stream_fmt.c src/image.c tests/stream/test_poll.c
 build/stream/test_poll: $(PROTO_HDRS) $(PROTO_OBJS) $(POLL_TEST_SRCS) src/screen_stream.c src/wayland_capture_internal.h src/screen_stream_fmt.h $(PUBLIC_HDRS) | build/stream
 	$(CLANG) $(CFLAGS_SANITIZED) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) \
 		$(POLL_TEST_SRCS) $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
@@ -352,8 +372,8 @@ fmt-test: build/stream/test_fmt build/stream/test_poll
 	./build/stream/test_fmt.asan
 	./build/stream/test_poll
 
-build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h src/screen_stream_fmt.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
-	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/screen_stream.c src/screen_stream_fmt.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
+build/stream/test_stream: $(PROTO_HDRS) $(PROTO_OBJS) src/wayland_capture.c src/wayland_windows.c src/screen_stream.c src/screen_stream_fmt.c src/image.c src/wayland_capture.h src/wayland_capture_internal.h src/screen_stream.h src/screen_stream_fmt.h tests/stream/test_stream.c tests/stream/pattern.h include/rotulus/rotulus.h | build/stream
+	$(CC) $(CFLAGS_STRICT) $(PKG_PNG_CFLAGS) $(PKG_WL_CFLAGS) src/wayland_capture.c src/wayland_windows.c src/screen_stream.c src/screen_stream_fmt.c src/image.c tests/stream/test_stream.c $(PROTO_OBJS) -o $@ $(PKG_PNG_LIBS) $(PKG_WL_LIBS) -lm
 
 build/e2e:
 	mkdir -p build/e2e

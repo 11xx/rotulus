@@ -20,6 +20,7 @@ typedef struct rot_cli_opts {
     const char *boxes;
     const char *replaces;
     const char *copy;
+    const char *layers;
     const char *languages;
     const char *provider;
     bool text;

@@ -27,6 +27,7 @@ typedef struct rot_config {
     bool snip_notify;
     rot_copy_mode capture_copy;
     bool capture_notify;
+    bool layers_excluded;
     bool shelf_enabled, shelf_hint;
     uint32_t shelf_colour_rgba;
     char shelf_skin[16];
@@ -44,6 +45,8 @@ bool rot_config_path(const char *override, char *path, size_t cap, bool *explici
 void rot_config_strip_comment(char *line);
 /* Opens a regular file for reading and never waits. Anything else fails with EINVAL. */
 FILE *rot_config_open(const char *path);
+/* "include" or "exclude" */
+bool rot_parse_layers(const char *value, bool *excluded);
 bool rot_parse_copy(const char *value, rot_copy_mode *out);
 /* Set the value of a dotted name, as a line of the file would. */
 bool rot_config_apply(rot_config *cfg, const char *name, char *value);

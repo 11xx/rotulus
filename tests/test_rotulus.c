@@ -1043,9 +1043,10 @@ static void test_session_json_and_lifecycle(void) {
 
     rot_session_handle h = {0};
     assert(rot_session_claim_at(rot_dir, "selecting", NULL, &h, NULL) == ROT_SESSION_OK);
-    assert(rot_session_update(&h, "capturing", "10,20 300x400") == ROT_SESSION_OK);
+    assert(rot_session_update(&h, "capturing", "10,20 300x400", "excluded") == ROT_SESSION_OK);
     assert(rot_session_read_at(rot_dir, &info) == ROT_SESSION_OK);
     assert(strcmp(info.phase, "capturing") == 0 && info.has_geometry && info.has_proc_start);
+    assert(strcmp(info.layers, "excluded") == 0);
 
     /* Mismatched starttime for our own live PID is detected as PID reuse and cleaned as stale. */
     char json_path[640];

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "beneath.h"
 #include "cli_output.h"
 #include "cli_recent.h"
 #include "cli_signals.h"
@@ -223,14 +224,14 @@ static void finish_tidy(ahead *a) {
 
 static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_image *preview, bool *show) {
     const rot_config *cfg = work->cfg;
-    rot_screen_stream_config scfg = {0};
+    rot_rect region = {0};
     rot_selector *selector = NULL;
     bool interactive = !opts->geometry && !opts->monitor && !opts->screen;
     int shelf = interactive ? rot_shelf_select() : -1;
     int rc = 0;
     if (interactive) {
         char buf[128];
-        rc = rot_select_region(opts, cfg, buf, sizeof buf, &scfg.region, &selector,
+        rc = rot_select_region(opts, cfg, buf, sizeof buf, &region, &selector,
                                &(rot_select_hook){.pressed = on_press, .data = work});
         if (rc != 0) {
             rot_shelf_release(shelf);
@@ -239,7 +240,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
             }
             return rc;
         }
-    } else if (opts->geometry && !rot_cli_parse_geometry(opts->geometry, &scfg.region)) {
+    } else if (opts->geometry && !rot_cli_parse_geometry(opts->geometry, &region)) {
         fprintf(stderr, "rotulus: invalid geometry\n");
         return 2;
     }
@@ -253,27 +254,21 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
         rot_shelf_release(shelf);
         return rc;
     }
-    if ((opts->monitor || opts->screen) && !rot_output_bounds(wl, opts->monitor, &scfg.region)) {
+    if ((opts->monitor || opts->screen) && !rot_output_bounds(wl, opts->monitor, &region)) {
         fprintf(stderr, "rotulus: output not found or logical dimensions unavailable\n");
         rot_wl_close(wl);
         return 2;
     }
     *show = cfg->shelf_enabled && wl->has_layer_shell && wl->has_presentation;
-    shelf = rot_shelf_frame(shelf, scfg.region, false);
-    rot_screen_stream *stream = NULL;
-    rot_frame frame = {0};
-    rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
-    rot_image kept = {0};
-    if (st == ROT_OK) {
-        st = rot_first_frame(wl, stream, interactive && !selector, &kept, &frame);
-    }
+    rot_shot shot;
+    rot_status st = rot_shot_take(wl, region, rot_layers_excluded(opts, cfg), interactive && !selector, &shelf, &shot);
     rot_selector_close(selector);
     rot_shelf_release(shelf);
     if (st == ROT_OK && !rot_sig_cancel_requested()) {
-        rot_origin origin = {.plain_shot = !strcmp(opts->cmd, "shot")};
+        rot_origin origin = {.plain_shot = !strcmp(opts->cmd, "shot"), .layers_excluded = shot.layers_excluded};
         rot_store store = {0};
-        rot_row_source src = rot_cli_frame_row_source(&frame);
-        if (!rot_capture_origin(&origin, wl, scfg.region, rot_screen_stream_scale(stream))) {
+        rot_row_source src = rot_cli_frame_row_source(&shot.frame);
+        if (!rot_capture_origin(&origin, wl, region, shot.scale)) {
             st = ROT_ERR_OVERFLOW;
         } else if (rot_store_begin(cfg, &src, &origin, false, &store, item)) {
             rot_store_finish(&store, cfg, item, true);
@@ -292,8 +287,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
             fprintf(stderr, "rotulus: capture or publication failed (%s)\n", rot_status_name(st));
         }
     }
-    rot_image_free(&kept);
-    rot_screen_stream_close(stream);
+    rot_shot_free(&shot);
     rot_wl_close(wl);
     return rc;
 }

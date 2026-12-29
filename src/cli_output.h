@@ -46,6 +46,7 @@ typedef struct rot_cli_result {
     const char *format_name;
     const char *geometry;
     const rot_origin *origin;
+    bool layers_excluded;
     uint32_t width;
     uint32_t height;
     bool unseen;

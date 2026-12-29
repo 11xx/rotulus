@@ -51,6 +51,8 @@ typedef struct rot_wl_output {
     uint64_t gen;
 } rot_wl_output;
 
+typedef struct rot_wl_windows rot_wl_windows;
+
 struct rot_wl_capture {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -70,10 +72,19 @@ struct rot_wl_capture {
     uint32_t wlr_mgr_name;
     uint32_t wlr_version;
     uint32_t color_mgr_name;
+    uint32_t workspace_mgr_name;
+    uint32_t window_source_mgr_name;
+    rot_wl_windows *windows; /* Opened by the first stream that leaves other surfaces out. */
     rot_wl_output outputs[ROT_WL_MAX_OUTPUTS];
     size_t output_count;
     uint64_t topology_gen;
 };
+
+/* The windows of a workspace without anything above or below them, which Hyprland offers as a source. */
+rot_status rot_wl_windows_open(rot_wl_capture *cap);
+void rot_wl_windows_close(rot_wl_windows *windows);
+/* WORKSPACE keeps what the output shows at the first call. NULL once it is gone. */
+struct ext_image_capture_source_v1 *rot_wl_windows_source(const rot_wl_capture *cap, size_t output, void **workspace);
 
 /* Ends with ROT_ERR_CANCELLED on a signal. A negative timeout is none. */
 rot_status rot_wl_roundtrip(struct wl_display *dpy, int timeout_ms);

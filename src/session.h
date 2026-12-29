@@ -22,6 +22,7 @@ typedef struct rot_session_info {
     char phase[32];
     char geometry[128];
     bool has_geometry;
+    char layers[16]; /* "included" or "excluded" once the picture shows it, before that empty. */
     int64_t started_at_ms;
     uint64_t proc_start_ticks;
     bool has_proc_start;
@@ -55,8 +56,9 @@ void rot_session_write_json(FILE *fp, const rot_session_info *info);
 rot_session_result rot_session_claim_at(const char *dir, const char *phase, const char *geometry,
                                         rot_session_handle *out_handle, pid_t *out_conflict_pid);
 
-/* Updates phase and geometry if the on-disk session still belongs to handle->owner_pid. */
-rot_session_result rot_session_update(rot_session_handle *handle, const char *phase, const char *geometry);
+/* Updates phase, geometry and layers if the on-disk session still belongs to handle->owner_pid. */
+rot_session_result rot_session_update(rot_session_handle *handle, const char *phase, const char *geometry,
+                                      const char *layers);
 
 /* Unlinks session.json and session.pid entries that still record handle->owner_pid. */
 void rot_session_release(rot_session_handle *handle);

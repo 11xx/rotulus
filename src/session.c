@@ -531,6 +531,9 @@ static bool parse_session_field(const char *key, const char *json, size_t len, s
         seen->geometry = true;
         return true;
     }
+    if (strcmp(key, "layers") == 0) {
+        return parsed->layers[0] == '\0' && parse_json_string(json, len, pos, parsed->layers, sizeof parsed->layers);
+    }
     if (strcmp(key, "started_at") == 0) {
         int64_t v = 0;
         if (seen->started || !parse_json_i64(json, len, pos, &v) || v < 0) {
@@ -656,6 +659,10 @@ void rot_session_write_json(FILE *fp, const rot_session_info *info) {
     fprintf(fp, ", \"started_at\": %" PRId64, info->started_at_ms);
     if (info->has_proc_start) {
         fprintf(fp, ", \"starttime\": %" PRIu64, info->proc_start_ticks);
+    }
+    if (info->layers[0] != '\0') {
+        fputs(", \"layers\": ", fp);
+        write_json_escaped(fp, info->layers);
     }
     fputs("}\n", fp);
 }
@@ -1003,7 +1010,8 @@ rot_session_result rot_session_claim_at(const char *dir, const char *phase, cons
     return ROT_SESSION_OK;
 }
 
-rot_session_result rot_session_update(rot_session_handle *handle, const char *phase, const char *geometry) {
+rot_session_result rot_session_update(rot_session_handle *handle, const char *phase, const char *geometry,
+                                      const char *layers) {
     if (handle == NULL || !handle->active || phase == NULL || phase[0] == '\0') {
         return ROT_SESSION_ERR_INVALID;
     }
@@ -1012,6 +1020,7 @@ rot_session_result rot_session_update(rot_session_handle *handle, const char *ph
                           handle->owner_start_ticks)) {
         return ROT_SESSION_ERR_INVALID;
     }
+    snprintf(next.layers, sizeof next.layers, "%s", layers != NULL ? layers : "");
 
     int lock_fd = -1;
     if (!lock_session_dir(handle->dir, false, &lock_fd, NULL)) {

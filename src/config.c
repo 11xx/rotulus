@@ -180,6 +180,13 @@ static bool apply_capture_kv(rot_config *cfg, const char *key, const char *val, 
         }
         return true;
     }
+    if (!strcmp(key, "layers")) {
+        if (!rot_parse_layers(val, &cfg->layers_excluded)) {
+            set_err(err_buf, err_cap, "invalid capture.layers (include or exclude)", val);
+            return false;
+        }
+        return true;
+    }
     if (strcmp(key, "fps") == 0) {
         errno = 0;
         char *end = NULL;
@@ -230,6 +237,11 @@ static bool apply_overlay_kv(rot_config *cfg, const char *key, const char *val, 
     }
     fprintf(stderr, "rotulus: warning: unknown configuration key overlay.%s\n", key);
     return true;
+}
+
+bool rot_parse_layers(const char *value, bool *excluded) {
+    *excluded = !strcmp(value, "exclude");
+    return *excluded || !strcmp(value, "include");
 }
 
 bool rot_parse_copy(const char *value, rot_copy_mode *out) {

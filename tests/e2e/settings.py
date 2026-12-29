@@ -161,6 +161,9 @@ def check_choices(p, w, h):
     for name, value in [("Picture", "image"), ("File path", "path"), ("Nothing", "none"), ("Automatic", "auto")]:
         press(p, name)
         saved("capture.copy", value)
+    for name, value in [("Leave out", "exclude"), ("Keep", "include")]:
+        press(p, name)
+        saved("capture.layers", value)
     check_folder(p)
     corners = ["top-left", "top-right", "bottom-left", "bottom-right"]
     for i in [0, 1, 2]:

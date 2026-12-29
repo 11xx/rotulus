@@ -10,5 +10,8 @@ hyprctl dismissnotify -1 >/dev/null 2>&1 || true
 if [[ ${1:-} == selector ]]; then
     exec python3 -u tests/selector.py
 fi
+if [[ ${1:-} == beneath ]]; then
+    exec python3 -u tests/beneath.py
+fi
 ./rotulus config set select.tool slurp
 exec python3 -u tests/snip.py "$@"

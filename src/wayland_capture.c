@@ -551,6 +551,10 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
         if (cap->color_mgr != NULL) {
             wp_color_manager_v1_add_listener(cap->color_mgr, &color_mgr_listener, cap);
         }
+    } else if (strcmp(iface, "ext_workspace_manager_v1") == 0) {
+        cap->workspace_mgr_name = name;
+    } else if (strcmp(iface, "hyprland_workspace_image_capture_source_manager_v1") == 0) {
+        cap->window_source_mgr_name = name;
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         bind_output(cap, reg, name, version);
     }
@@ -668,6 +672,7 @@ void rot_wl_close(rot_wl_capture *cap) {
     if (cap == NULL) {
         return;
     }
+    rot_wl_windows_close(cap->windows);
     for (size_t i = 0; i < cap->output_count; ++i) {
         destroy_output_resources(&cap->outputs[i]);
     }
@@ -712,6 +717,8 @@ rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap) {
         .has_ext_image_copy = cap->ext_copy_mgr != NULL && cap->ext_source_mgr != NULL,
         .has_wlr_screencopy = cap->wlr_mgr != NULL,
         .has_xdg_output = cap->xdg_output_mgr != NULL,
+        .has_window_source =
+            cap->ext_copy_mgr != NULL && cap->workspace_mgr_name != 0U && cap->window_source_mgr_name != 0U,
         .output_count = active,
     };
 }

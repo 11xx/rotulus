@@ -31,6 +31,7 @@ typedef struct rot_origin {
     char outputs[2048];
     double scale;
     bool plain_shot;
+    bool layers_excluded;
     char replaces[ROT_ID_LEN + 1];
 } rot_origin;
 

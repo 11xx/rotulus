@@ -16,6 +16,7 @@
 
 #include <wayland-client.h>
 
+#include "beneath.h"
 #include "cli_output.h"
 #include "cli_signals.h"
 #include "cli_snip.h"
@@ -70,7 +71,8 @@ static int64_t compute_deadline_ns(bool has_duration, double duration_sec) {
     return (delta > INT64_MAX - now) ? INT64_MAX : (now + delta);
 }
 
-static bool touch_atomic(const char *path) {
+/* The first line has always been there, and later ones tell more. */
+static bool write_ready_file(const char *path, const char *layers) {
     if (!rot_cli_ensure_parent_dir(path)) {
         return false;
     }
@@ -90,7 +92,7 @@ static bool touch_atomic(const char *path) {
         (void)unlink(tmp);
         return false;
     }
-    fputs("ready\n", fp);
+    fprintf(fp, "ready\nlayers=%s\n", layers);
     bool err = ferror(fp) != 0;
     if (fclose(fp) != 0 || err) {
         (void)unlink(tmp);
@@ -276,6 +278,7 @@ int rot_cmd_doctor(const rot_cli_opts *opts, const rot_config *cfg) {
     printf("wayland: %s (outputs=%u)\n", wl_ok ? "ok" : "unavailable", caps.output_count);
     printf("%-8s ext-image-copy-capture-v1\n", caps.has_ext_image_copy ? "ok" : "optional");
     printf("%-8s zwlr-screencopy-manager-v1\n", caps.has_wlr_screencopy ? "ok" : "optional");
+    printf("%-8s hyprland-workspace-image-capture-source-v1\n", caps.has_window_source ? "ok" : "optional");
     printf("%-8s zxdg-output-manager-v1\n", caps.has_xdg_output ? "ok" : "optional");
     printf("%-8s zwlr-layer-shell-v1\n", layer_ok ? "ok" : "optional");
     printf("%-8s slurp\n", tool_in_path("slurp") ? "ok" : "optional");
@@ -382,51 +385,32 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
             goto done;
         }
     }
-    shelf = rot_shelf_frame(shelf, rect, false);
-    rot_screen_stream_config scfg = {.region = rect, .max_fps = 0.0};
-    rot_screen_stream *stream = NULL;
-    rot_status st = rot_screen_stream_open(wl, &scfg, &stream);
-    if (st == ROT_ERR_MIXED_SCALE) {
-        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
-        rot_wl_close(wl);
-        goto done;
-    }
-    if (st == ROT_ERR_CANCELLED) {
-        rot_wl_close(wl);
-        rc = 130;
-        goto done;
-    }
-    if (st != ROT_OK) {
-        fprintf(stderr, "rotulus: capture setup failed (%s)\n", rot_status_name(st));
-        rot_wl_close(wl);
-        goto done;
-    }
-
-    rot_frame frame = {0};
-    rot_image kept = {0};
     bool slurped = !opts->geometry && !opts->monitor && !opts->screen && !selector;
-    st = rot_first_frame(wl, stream, slurped, &kept, &frame);
+    rot_shot shot;
+    rot_status st = rot_shot_take(wl, rect, rot_layers_excluded(opts, cfg), slurped, &shelf, &shot);
     rot_shelf_release(shelf);
     shelf = -1;
     rot_selector_close(selector);
     selector = NULL;
     if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
         rc = 130;
+    } else if (st == ROT_ERR_MIXED_SCALE) {
+        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
     } else if (st != ROT_OK) {
         fprintf(stderr, "rotulus: capture failed (%s)\n", rot_status_name(st));
     } else {
-        rot_row_source src = rot_cli_frame_row_source(&frame);
-        rot_cli_part part = {.x = 0U, .y = 0U, .width = frame.width, .height = frame.height, .averaged = false};
+        rot_row_source src = rot_cli_frame_row_source(&shot.frame);
+        rot_cli_part part = {.width = shot.frame.width, .height = shot.frame.height};
         rot_cli_result res = {
             .geometry = geom_buf,
+            .layers_excluded = shot.layers_excluded,
             .parts = &part,
             .part_count = 1U,
         };
         rot_image_format req_fmt = resolve_requested_format(opts, cfg);
         rc = rot_cli_commit_capture(opts, cfg, &src, &res, req_fmt, "shot");
     }
-    rot_image_free(&kept);
-    rot_screen_stream_close(stream);
+    rot_shot_free(&shot);
     rot_wl_close(wl);
 done:
     rot_shelf_release(shelf);
@@ -562,6 +546,9 @@ static void run_scroll_loop(rot_screen_stream *stream, rot_page *page, rot_overl
         if (rot_sig_finish_requested() || rot_sig_cancel_requested()) {
             break;
         }
+        if (fst == ROT_OK && state->origin.layers_excluded && !rot_beneath_filled(&frame)) {
+            continue; /* A window moved away, and what is there instead is not known. */
+        }
         if (fst == ROT_OK) {
             rot_page_step step = {0};
             rot_status ast = rot_page_add(page, &frame, &step);
@@ -585,7 +572,7 @@ static void take_last_look(rot_wl_capture *wl, rot_rect rect, rot_page *page, sc
     rot_page_live_info(page, &live);
     rot_image shot = {0};
     if (!live.unconfirmed || state->error_status != ROT_OK || rot_sig_cancel_requested() ||
-        rot_wl_grab(wl, rect, &shot) != ROT_OK) {
+        (state->origin.layers_excluded ? rot_beneath_grab(wl, rect, &shot) : rot_wl_grab(wl, rect, &shot)) != ROT_OK) {
         return;
     }
     const rot_frame frame = {.pixels = shot.rgba, .stride = shot.stride, .width = shot.width, .height = shot.height};
@@ -701,6 +688,7 @@ static int finish_and_write_scroll(const rot_cli_opts *opts, const rot_config *c
     rot_cli_result res = {
         .geometry = geom_buf,
         .origin = &loop_st->origin,
+        .layers_excluded = loop_st->origin.layers_excluded,
         .parts = cli_parts,
         .part_count = part_count,
         .gaps = cli_gaps,
@@ -736,9 +724,39 @@ static bool wait_for_slurp(rot_wl_capture *wl, rot_rect rect) {
     return st != ROT_ERR_CANCELLED;
 }
 
+/* Says why it failed, except for a cancel. */
+static rot_status open_screen(rot_wl_capture *wl, rot_rect rect, double fps, bool slurped, rot_screen_stream **out,
+                              rot_frame *first) {
+    if (slurped && !wait_for_slurp(wl, rect)) {
+        return ROT_ERR_CANCELLED;
+    }
+    const rot_screen_stream_config cfg = {.region = rect, .max_fps = fps};
+    rot_screen_stream *stream = NULL;
+    rot_status st = rot_screen_stream_open(wl, &cfg, &stream);
+    if (st == ROT_ERR_MIXED_SCALE) {
+        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
+    } else if (st != ROT_OK && st != ROT_ERR_CANCELLED) {
+        fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
+    }
+    if (st != ROT_OK) {
+        return st;
+    }
+    st = rot_first_frame(wl, stream, false, NULL, first);
+    if (st != ROT_OK) {
+        if (st != ROT_ERR_CANCELLED) {
+            fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
+        }
+        rot_screen_stream_close(stream);
+        return st;
+    }
+    *out = stream;
+    return ROT_OK;
+}
+
 static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_config *cfg, rot_rect rect, bool slurped,
-                                       rot_wl_capture **out_wl, rot_screen_stream **out_stream, rot_page **out_page,
-                                       rot_overlay **out_ov, uint32_t *out_init_h, rot_origin *origin) {
+                                       int *shelf, rot_wl_capture **out_wl, rot_screen_stream **out_stream,
+                                       rot_page **out_page, rot_overlay **out_ov, uint32_t *out_init_h,
+                                       rot_origin *origin) {
     rot_wl_capture *wl = NULL;
     rot_status st = rot_wl_open(&wl);
     if (st != ROT_OK) {
@@ -746,38 +764,20 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         return st;
     }
 
-    if (slurped && !wait_for_slurp(wl, rect)) {
-        rot_wl_close(wl);
-        return ROT_ERR_CANCELLED;
-    }
-    rot_screen_stream_config scfg = {
-        .region = rect,
-        .max_fps = opts->fps_set ? opts->fps : cfg->fps,
-    };
-    rot_screen_stream *stream = NULL;
-    st = rot_screen_stream_open(wl, &scfg, &stream);
-    if (st == ROT_ERR_MIXED_SCALE) {
-        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
-        rot_wl_close(wl);
-        return st;
-    }
-    if (st != ROT_OK) {
-        if (st != ROT_ERR_CANCELLED) {
-            fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
-        }
-        rot_wl_close(wl);
-        return st;
-    }
-
+    const double fps = opts->fps_set ? opts->fps : cfg->fps;
     rot_frame first = {0};
-    st = rot_first_frame(wl, stream, false, NULL, &first);
-    if (st != ROT_OK) {
-        if (st != ROT_ERR_CANCELLED) {
-            fprintf(stderr, "rotulus: initial capture failed (%s)\n", rot_status_name(st));
+    rot_screen_stream *stream = rot_layers_excluded(opts, cfg) ? rot_beneath_stream(wl, rect, fps, &first) : NULL;
+    origin->layers_excluded = stream != NULL;
+    if (stream != NULL) {
+        rot_shelf_release(*shelf);
+        *shelf = -1;
+    } else {
+        *shelf = rot_shelf_frame(*shelf, rect, true);
+        st = open_screen(wl, rect, fps, slurped, &stream, &first);
+        if (st != ROT_OK) {
+            rot_wl_close(wl);
+            return st;
         }
-        rot_screen_stream_close(stream);
-        rot_wl_close(wl);
-        return st;
     }
 
     if (!rot_capture_origin(origin, wl, rect, rot_screen_stream_scale(stream))) {
@@ -902,9 +902,8 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     rot_overlay *ov = NULL;
     uint32_t init_h = 0U;
     scroll_loop_state loop_st = {.locked = true};
-    shelf = rot_shelf_frame(shelf, rect, true);
-    rot_status st = open_scroll_pipeline(opts, cfg, rect, !opts->geometry && !selector, &wl, &stream, &page, &ov,
-                                         &init_h, &loop_st.origin);
+    rot_status st = open_scroll_pipeline(opts, cfg, rect, !opts->geometry && !selector, &shelf, &wl, &stream, &page,
+                                         &ov, &init_h, &loop_st.origin);
     if (st != ROT_OK) {
         rc = (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) ? 130 : 2;
         goto cleanup;
@@ -912,10 +911,11 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
 
     rot_selector_close(selector);
     selector = NULL;
-    if (session != NULL && rot_session_update(session, "capturing", geom_buf) != ROT_SESSION_OK) {
+    const char *layers = rot_layers_name(loop_st.origin.layers_excluded);
+    if (session != NULL && rot_session_update(session, "capturing", geom_buf, layers) != ROT_SESSION_OK) {
         fprintf(stderr, "rotulus: warning: failed to update session phase to capturing\n");
     }
-    bool ready = opts->ready_file == NULL || touch_atomic(opts->ready_file);
+    bool ready = opts->ready_file == NULL || write_ready_file(opts->ready_file, layers);
     if (ready) {
         run_scroll_loop(stream, page, ov, opts, &loop_st);
         take_last_look(wl, rect, page, &loop_st);
@@ -938,7 +938,7 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
         goto cleanup;
     }
 
-    if (session != NULL && rot_session_update(session, "assembling", geom_buf) != ROT_SESSION_OK) {
+    if (session != NULL && rot_session_update(session, "assembling", geom_buf, layers) != ROT_SESSION_OK) {
         fprintf(stderr, "rotulus: warning: failed to update session phase to assembling\n");
     }
     rc = finish_and_write_scroll(opts, cfg, geom_buf, page, scale, init_h, &loop_st, &arrival);
@@ -951,6 +951,8 @@ cleanup:
     rot_sig_close();
     if (arrival.id[0]) {
         rot_shelf_publish(opts, cfg, arrival.id, arrival.preview);
+    } else if (loop_st.origin.layers_excluded) {
+        rot_shelf_notify(ROT_SHELF_REFRESH); /* No connection to the pile ends here. */
     }
     rot_image_free(&arrival.preview);
     return rc;
