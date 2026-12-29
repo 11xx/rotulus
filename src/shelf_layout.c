@@ -45,6 +45,17 @@ void rot_shelf_tick(rot_shelf_hint *h, bool open, bool held, int64_t now) {
     }
 }
 
+rot_shelf_action rot_shelf_program_icon(const json_t *program) {
+    static const char *const names[] = {"sound", "send", "open", "edit", "search"};
+    const char *icon = json_string_value(json_object_get(program, "icon"));
+    for (int i = 0; icon && i < 5; i++) {
+        if (!strcmp(icon, names[i])) {
+            return (rot_shelf_action)(ROT_ICON_SOUND + i);
+        }
+    }
+    return ROT_ICON_PLAIN;
+}
+
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
     result->width = 0;
     if (result->action == ROT_SHELF_COPY) {
@@ -55,6 +66,9 @@ void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now) {
     } else if (result->action == ROT_SHELF_REMOVE && !success) {
         result->label = "Could not remove";
         result->width = 138;
+    } else if (rot_shelf_is_program(result->action) && !success) {
+        result->label = "Did not work";
+        result->width = 122;
     } else {
         result->label = NULL;
     }

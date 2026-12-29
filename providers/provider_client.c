@@ -33,7 +33,7 @@ static bool reject(json_t *errors, const char *path, const char *format, ...) {
     return false;
 }
 
-static bool trusted(const char *path, bool directory, json_t *errors, const char *key) {
+bool provider_trusted(const char *path, bool directory, json_t *errors, const char *key) {
     if (!path || *path != '/' || strlen(path) >= PATH_MAX) {
         return reject(errors, key, "%s must be an absolute path shorter than PATH_MAX", path ? path : "argv[0]");
     }
@@ -162,7 +162,7 @@ static bool valid(json_t *m, json_t *errors, const char *key) {
     if (problem) {
         return reject(errors, key, "%s", problem);
     }
-    if (!trusted(path, false, errors, key)) {
+    if (!provider_trusted(path, false, errors, key)) {
         return false;
     }
     if (access(path, X_OK)) {
@@ -191,7 +191,7 @@ static bool valid(json_t *m, json_t *errors, const char *key) {
 
 json_t *provider_manifest(const char *path, json_t *errors) {
     struct stat st;
-    if (!trusted(path, false, errors, path)) {
+    if (!provider_trusted(path, false, errors, path)) {
         return NULL;
     }
     if (stat(path, &st) || st.st_size > MANIFEST_LIMIT) {
@@ -213,7 +213,7 @@ static void scan(json_t *catalog, json_t *errors, const char *root, const char *
     char dir[PATH_MAX];
     int n = snprintf(dir, sizeof dir, "%s/%s", root, suffix);
     if (n < 0 || (size_t)n >= sizeof dir || (access(dir, F_OK) && errno == ENOENT) ||
-        !trusted(dir, true, errors, dir)) {
+        !provider_trusted(dir, true, errors, dir)) {
         return;
     }
     struct dirent **entries = NULL;

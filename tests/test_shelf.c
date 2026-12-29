@@ -989,6 +989,18 @@ static void card(const rot_skin *skin, rot_item *items) {
     const char *corners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
     const char *sizes[] = {"small", "medium", "large"};
     const int outputs[][2] = {{500, 290}, {640, 360}, {853, 480}, {1024, 576}, {1280, 720}, {2560, 1440}};
+    json_t *programs = json_object();
+    static const char *const icons[] = {"sound", "send", "open", "edit", "search", "other", "sound"};
+    for (int i = 0; i <= ROT_PROGRAMS_LISTED; i++) {
+        char id[8];
+        snprintf(id, sizeof id, "p%d", i);
+        json_object_set_new(
+            programs, id,
+            json_pack("{s:s,s:s,s:s}", "name", i % 2 ? "WWWWWWWWWWWWWWWW" : "Read aloud", "program",
+                      i % 3 ? "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9 and twelve"
+                            : "fari",
+                      "icon", icons[i]));
+    }
     for (size_t k = 0; k < 4 * 3 * 6 * 2; k++) {
         rot_config cfg = rot_config_default();
         bool extra = k % 2;
@@ -1006,6 +1018,8 @@ static void card(const rot_skin *skin, rot_item *items) {
         if (extra) {
             snprintf(cfg.output_dir, sizeof cfg.output_dir, "%0500d", 7);
             snprintf(cfg.text_languages, sizeof cfg.text_languages, "pt,ja");
+            snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "p1,p2,p3");
+            st.programs = programs;
         }
         rot_shelf_model m = {.skin = skin,
                              .items = items,
@@ -1091,6 +1105,7 @@ static void card(const rot_skin *skin, rot_item *items) {
         }
         draw_card(core, &l, &m, 1.25f);
     }
+    json_decref(programs);
     umber_close(core);
 }
 
@@ -1110,6 +1125,32 @@ static void languages(void) {
     snprintf(cfg.text_languages, sizeof cfg.text_languages, "xx,en,a-tag-too-long,yy");
     rot_settings_other_languages(&cfg, others, sizeof others);
     assert(!strcmp(others, "xx, yy"));
+}
+
+/* Programs that are missing now keep their place, and one that is turned on comes last. */
+static void turning(void) {
+    json_t *programs = json_pack("{s:{},s:{}}", "b", "d");
+    rot_config cfg = rot_config_default();
+    snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "gone, b");
+    rot_shelf_settings st = {.programs = programs, .fit = 1, .body = {.w = 100, .h = 400}, .count = 4};
+    for (int i = 0; i < 4; i++) {
+        st.parts[i] = (rot_part){
+            .kind = ROT_PART_CHOICE, .setting = ROT_SET_ACTIONS, .value = i, .box = {.y = 20 * i, .w = 100, .h = 20}};
+        assert(rot_settings_chose(&st, &cfg, &st.parts[i]) == (i == 1 || i == 2));
+    }
+    rot_shelf_layout l = {.panel = {.w = 100, .h = 400}};
+    static const struct {
+        int press;
+        const char *list;
+    } steps[] = {{1, "gone, b"}, {3, "gone,b,d"}, {0, "gone,d"}, {1, "gone,d,b"}, {2, "gone,b"}, {0, "gone"}};
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        int y = 20 * steps[i].press + 10;
+        rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_PRESS, 50, y);
+        assert(rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_RELEASE, 50, y) == ROT_PART_CHOICE);
+        assert(!strcmp(cfg.actions_enabled, steps[i].list));
+        assert(i ? st.pending == 1U << ROT_SET_ACTIONS : !st.pending);
+    }
+    json_decref(programs);
 }
 
 static void saving(void) {
@@ -1161,6 +1202,7 @@ static void saving(void) {
         {.setting = ROT_SET_COLOUR, .key = "shelf.colour", .value = "auto"},
         {.setting = ROT_SET_HINT, .key = "shelf.hint", .value = "true"},
         {.setting = ROT_SET_CORNER, .key = "shelf.corner", .value = "bottom-right"},
+        {.setting = ROT_SET_ACTIONS, .key = "actions.enabled", .value = ""},
         {.setting = ROT_SET_COPY, .key = "capture.copy", .value = "auto"},
         {.setting = ROT_SET_LAYERS, .key = "capture.layers", .value = "include"},
         {.setting = ROT_SET_FOLDER, .key = "output.directory", .value = ""},
@@ -1234,6 +1276,7 @@ int main(void) {
     zones();
     picker();
     saving();
+    turning();
     languages();
     extraction();
     palette();

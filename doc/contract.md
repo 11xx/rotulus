@@ -14,6 +14,7 @@ For compatibility, `rotulus snip` accepts the same capture options and always ta
 - `text` reads a recent capture or PNG, lists text providers and enables a selected offer.
 - `shelf` opens the corner pile of recent pictures.
 - `recent` lists, saves, copies, protects and removes temporary pictures.
+- `actions` lists the buttons that other programs offer for a picture. `actions run ID [PICTURE]` starts one. See [actions of other programs](#actions-of-other-programs).
 - `config get KEY` prints an effective setting. `config set KEY VALUE` updates the configuration.
 - `scroll`: toggle a background scroll capture, or run synchronously with `--duration SECONDS` or `--foreground` (mutually exclusive).
 - `finish`: end the active global scroll capture (`SIGUSR1`) and write its outputs.
@@ -43,6 +44,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell, subsurfaces or Wayland presentation feedback is unavailable.
 - `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot or scroll and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`). The pile and Scroll button use `skin = "spines"` by default. The other looks are `"one-bit"`, `"roll"`, `"liquid-glass"` and `"water"`. The last two use real glass where the compositor offers it and paint their own background elsewhere. Water reads the brightness of the screen beneath its buttons when the pile opens, when its pictures move and when the Scroll button appears. The reading stays in memory. `size` is `"small"`, `"medium"` (default) or `"large"` and scales the whole pile by 0.8, 1 or 1.25. An output too small to open a large pile gets the medium one. In Spines, `colour` (also `color`) defaults to `"auto"`, which picks a colour from each picture. Set it to a quoted `#RRGGBB` to give the newest picture that colour and derive the others from it. The drag tip appears for four seconds each time the pile opens and pauses under the pointer. Set `hint = false` to hide it. The next capture or `rotulus shelf` applies these settings to an open pile. A choice on the settings card shows at once.
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download. The CLI always requires explicit enablement.
+- `[actions]` sets `enabled`, a comma-separated string with the ids of [actions](#actions-of-other-programs) that a picture offers. It is empty by default.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
 
 Use dotted names, for example `rotulus config set capture.copy path` and `rotulus config get recent.max_mb`. Pass string values without TOML quotes. Edits preserve comments, unknown settings and symbolic links by atomically replacing the validated file at the link target. Unknown keys produce a warning naming the setting and cannot be set through the CLI. An empty `output.directory` means no configured directory.
@@ -106,7 +108,7 @@ The store discards items with unreadable records or missing pictures. Other numb
 
 With the pile enabled, a temporary screenshot or a temporary scroll starts the shelf or wakes the existing one on the same Wayland display. A scroll that replaces a picture updates an open pile and never opens one. Publication succeeds independently of the shelf. Run `rotulus shelf` to reopen it from recent pictures. The newest picture determines the output and sits on top. Hover to unfold the pile and use the wheel to reach older pictures. A picture opens its actions when the pointer reaches it. Drag the pile for all pictures or a card for one. Each card offers Copy picture, Save and Remove, using the corresponding `recent` actions. The pressed button shows Copied, Saved or a failure message for about 1.5 seconds. A successful removal dismisses the card, and the next older picture opens in its place. If the pointer rests on another card, that one opens instead. The close button keeps the pictures. The shelf exits on close or when the last picture expires or is removed. It takes no keyboard focus.
 
-The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `capture.copy`, `capture.layers`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. If a reader is being installed or a text is being copied when the card or the pile closes, that goes on unseen, and opening the card again shows how far it is. On a small output it shrinks to fit the width and scrolls with the wheel.
+The Settings button beside Close opens a card on the same surface. `rotulus settings` opens the same card, in the pile if one is running and otherwise by itself on the output in use, whether pictures exist or not. The command returns 0 as soon as the card can be seen, or 2 with a message if it cannot be shown. If the card is already open, it reads the settings file again. A card that was opened by itself has Close in place of Back. The next picture for the pile brings the pile along and leaves the card open. The card changes `shelf.skin`, `shelf.colour` (only in a look that uses it), `shelf.size`, `shelf.hint`, `shelf.corner`, `actions.enabled` (only while a program offers an action), `capture.copy`, `capture.layers`, `output.directory`, `text.languages` and `text.provider`. The pile shows each choice at once, and one `rotulus config set` process at a time writes it to the same file, with the `--config` path the shelf was started with. A colour is written when the button is released. Captures do not wait for a write. If a write fails, the card shows the last saved value and says so. The card stays open when the pointer leaves and closes with Back or the Settings button. No picture opens while it is there. If a reader is being installed or a text is being copied when the card or the pile closes, that goes on unseen, and opening the card again shows how far it is. On a small output it shrinks to fit the width and scrolls with the wheel.
 
 Other folder asks the desktop portal for a folder in a separate process and falls back to `zenity`. Without a session bus or `zenity` the choice is hidden.
 
@@ -119,6 +121,43 @@ For five seconds after a default capture, a Scroll button sits just outside the 
 Drags offer COPY and `text/uri-list` with PNG files in capture order, oldest first. One picture also offers `image/png`. Dragging reserves the files for five minutes. Dropping leaves them in the pile.
 
 Before selection the shelf hides on every output. Before a direct capture or after selection, all capture commands request a clear of the logical region over a same-user socket under `$XDG_RUNTIME_DIR`. The shelf clears intersecting views, including their shadows, with transparent buffers and empty input regions. It acknowledges after presentation on the affected output. The capture proceeds after at most 150 ms even if the shelf is unavailable, so an unresponsive shelf may remain visible. Closing the connection restores the views after the frame or when the scroll ends, including cancellation and process death. For other capture tools, use `rotulus shelf --hide` before capture and `rotulus shelf --show` afterwards. Both require a running shelf.
+
+## Actions of other programs
+
+A program offers a button for a picture with one file, `rotulus/actions/ID.json`, below `$XDG_DATA_HOME` (fallback `~/.local/share`) or a folder of `$XDG_DATA_DIRS` (fallback `/usr/local/share:/usr/share`). The first valid file for an id counts. Installing the file shows nothing: a person turns each button on in the settings card, or with `actions.enabled`. A program must not do that for them.
+
+```json
+{
+  "schema": "rotulus/action-1",
+  "id": "example-read",
+  "name": "Read aloud",
+  "program": "example",
+  "icon": "sound",
+  "argv": ["/usr/bin/example", "open"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | 1 to 64 lower-case letters, digits, dots or dashes. The file is named after it. |
+| `name` | The words on the button, up to 16 characters |
+| `program` | Who does the work, for the settings card, up to 24 characters |
+| Optional `icon` | `sound`, `send`, `open`, `edit` or `search`. Any other name gives a plain icon. |
+| `argv` | 1 to 16 nonempty strings. The first is an absolute path. No shell reads them. |
+
+The file, `argv[0]` and every folder and link on the way to them must belong to the user or root, and nobody else may be able to write to them. A file may have 64 KiB. Other fields are ignored.
+
+`rotulus` starts `argv` with the absolute path of the picture as one more argument. The program runs in a session of its own, in `/`, with `/dev/null` as input and output and the environment that `rotulus` has. The picture is one file with the whole page. It is a PNG, and a program should also accept lossless JPEG XL. The file stays for at least five minutes, so a program that needs it longer makes a copy. A program that ends with an error within two seconds has failed, and the card says so. One that runs longer counts as started.
+
+`rotulus actions` lists what was found, and `--json` prints one object:
+
+```json
+{"schema": "rotulus/actions-1", "actions": [{"id": "example-read", "name": "Read aloud", "program": "example", "file": "/usr/share/rotulus/actions/example-read.json", "enabled": true, "shown": true}], "refused": {}}
+```
+
+A picture offers the first two ids of `actions.enabled` that are found, and `shown` marks them. `refused` maps each file or folder that was left out to the reason.
+
+`rotulus actions run ID [PICTURE]` starts an action with a recent picture, by default the newest, whether the action is turned on or not. It exits 0 once the program has started, 1 if it failed within two seconds, and 2 if there is no such action or picture.
 
 ## Recognizing text
 

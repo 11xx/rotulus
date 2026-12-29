@@ -62,6 +62,7 @@ def usual():
     yield shelf("liquid-glass", "1", "settings-small")
     yield shelf("spines", "1", "settings-reader")
     yield shelf("water", "1.25", "settings-alone")
+    yield shelf("spines", "1.25", "settings-programs")
     yield "scroll", "tests/e2e/run.sh", "1", SELECT[:2], ["/tmp/out/rotulus", "/tmp/out/scroll_client"]
 
 
@@ -72,6 +73,8 @@ def every():
         for scale in SCALES:
             for look in LOOKS:
                 yield shelf(look, scale, part)
+    for look in LOOKS:
+        yield shelf(look, "1", "settings-programs")
     for look, runs in {
         "spines": ["1 choices", "1 capture", "1 small", "1 reader", "1 alone", "1.25 choices", "2 choices"],
         "one-bit": ["1.25 capture", "2 capture", "1 small", "2 alone"],

@@ -36,6 +36,7 @@ typedef struct rot_config {
     char text_languages[1024];
     char text_provider[258];
     bool text_ask_download;
+    char actions_enabled[512]; /* Ids separated by commas. */
     uint32_t max_age_hours;
     uint32_t max_mb;
     bool marks;

@@ -16,6 +16,7 @@ typedef enum rot_setting {
     ROT_SET_SIZE,
     ROT_SET_HINT,
     ROT_SET_CORNER,
+    ROT_SET_ACTIONS, /* The value of a choice is twice the place of the program, and one more for on. */
     ROT_SET_COPY,
     ROT_SET_LAYERS,
     ROT_SET_FOLDER,
@@ -25,12 +26,15 @@ typedef enum rot_setting {
 
 enum { ROT_SETTING_COUNT = ROT_SET_READER + 1 };
 
+enum { ROT_PROGRAMS_LISTED = 6 };
+
 typedef enum rot_part_kind {
     ROT_PART_NONE,
     ROT_PART_HEADING,
     ROT_PART_NOTE,
     ROT_PART_WARNING,
     ROT_PART_DERIVED,
+    ROT_PART_PROGRAM, /* VALUE is its icon. */
     ROT_PART_BACK, /* The pointer reaches this kind and those after it. */
     ROT_PART_CHOICE,
     ROT_PART_FIELD,
@@ -52,13 +56,14 @@ typedef struct rot_shelf_settings {
     int scroll, reach; /* Card units above the visible rows, and the most there can be. */
     float fit; /* Surface pixels for each card unit. */
     rot_shelf_box body;
-    rot_part parts[80], hover, pressed;
+    rot_part parts[104], hover, pressed;
     size_t count;
     rot_hsv hue;
     const char *home, *error;
     rot_shelf_text_notice reader;
     const rot_shelf_reader *readers;
     size_t reader_count;
+    json_t *programs; /* By id. The card lists the first ROT_PROGRAMS_LISTED. */
     bool ask_readers; /* A choice was made that changes what they answer. */
     bool can_choose, alone; /* ALONE is the card without a pile. */
     char keep[32], folder[512], offer[256], others[80], lacks[64];
@@ -95,6 +100,8 @@ void rot_settings_other_languages(const rot_config *cfg, char *out, size_t cap);
 /* The name of a tag, or the tag itself. */
 const char *rot_settings_language_name(const char *tag);
 bool rot_settings_reads(const rot_config *cfg, int index);
+/* Whether a choice is the one in force. */
+bool rot_settings_chose(const rot_shelf_settings *st, const rot_config *cfg, const rot_part *part);
 int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_setting setting);
 
 /* Saving. SHOWN always equals the file plus the settings not yet confirmed. */

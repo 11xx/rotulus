@@ -56,6 +56,37 @@ static int colours(rot_shelf_settings *st, int y) {
     return y + 170;
 }
 
+static int programs(rot_shelf_settings *st, const rot_config *cfg, int y) {
+    static const char *const words[] = {"Off", "On"};
+    if (!json_object_size(st->programs)) {
+        return y;
+    }
+    y = heading(st, PAD, y, INNER, "Buttons of other programs");
+    const char *id;
+    json_t *program;
+    int i = 0, on = 0;
+    json_object_foreach(st->programs, id, program) {
+        on += rot_actions_listed(cfg->actions_enabled, id);
+        if (i == ROT_PROGRAMS_LISTED) {
+            continue;
+        }
+        rot_part *part = put(st, ROT_PART_PROGRAM, rot_area(PAD, y, INNER - 108, 28),
+                             json_string_value(json_object_get(program, "name")));
+        part->aside = json_string_value(json_object_get(program, "program"));
+        part->value = (int)rot_shelf_program_icon(program);
+        size_t first = st->count;
+        choices(st, ROT_SET_ACTIONS, rot_area(PAD + INNER - 100, y, 100, 28), words, 2);
+        st->parts[first].value = 2 * i;
+        st->parts[first + 1].value = 2 * i + 1;
+        y += 30;
+        i++;
+    }
+    put(st, ROT_PART_NOTE, rot_area(PAD, y - 1, INNER, LINE),
+        on > ROT_ACTIONS_SHOWN ? "A picture shows the two you turned on first."
+                               : "A button gets the picture you press it on.");
+    return y + 30;
+}
+
 static int folders(rot_shelf_settings *st, const rot_config *cfg, int y) {
     bool folder = cfg->output_dir[0];
     unsigned hours = cfg->max_age_hours, days = hours / 24;
@@ -190,7 +221,8 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
     choices(st, ROT_SET_HINT, rot_area(PAD + 202, y, 110, 28), hints, 2);
     y = heading(st, PAD, y + 38, INNER, "Corner");
     choices(st, ROT_SET_CORNER, rot_area(PAD, y, 206, 30), NULL, 4);
-    y = heading(st, PAD, y + 40, INNER, "Copy after each capture");
+    y = programs(st, cfg, y + 40);
+    y = heading(st, PAD, y, INNER, "Copy after each capture");
     choices(st, ROT_SET_COPY, rot_area(PAD, y, INNER, 28), copies, 4);
     put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), notes[rot_setting_value(st, cfg, ROT_SET_COPY)]);
     y = heading(st, PAD, y + 60, INNER, "Bars and notices on a window");
@@ -294,6 +326,22 @@ static void words(rot_canvas *c, rot_shelf_box b, const char *text, int px, uint
     }
 }
 
+/* Words that a program chose. What does not fit at a readable size is cut. */
+static void given(rot_canvas *c, rot_shelf_box b, const char *text, int px, uint32_t rgb) {
+    words(c, b, text, px, rgb, false);
+    umber_command *k = &c->commands[c->count - 1];
+    float least = roundf(10 * c->scale);
+    if (k->p[0] >= least) {
+        return;
+    }
+    k->p[0] = least;
+    while (k->length > 1 &&
+           (((unsigned char)text[k->length] & 0xc0) == 0x80 ||
+            umber_measure(c->core, text, k->length, least, (int)k->p[1], k->ref, 0, NULL, 0).width > k->w)) {
+        k->length--;
+    }
+}
+
 static float round_of(const rot_card_style *style, rot_shelf_box b) {
     return fminf((float)style->radius, (float)(b.h < b.w ? b.h : b.w) / 2);
 }
@@ -334,8 +382,7 @@ static void look(rot_canvas *c, const rot_part *part, bool on, const rot_card_st
 
 static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *style, uint32_t accent) {
     const rot_shelf_settings *st = c->m->settings;
-    bool on = part->setting == ROT_SET_LANGUAGES ? rot_settings_reads(c->m->shown, part->value)
-                                                 : rot_setting_value(st, c->m->shown, part->setting) == part->value;
+    bool on = rot_settings_chose(st, c->m->shown, part);
     bool near =
         st->hover.kind == ROT_PART_CHOICE && st->hover.setting == part->setting && st->hover.value == part->value;
     if (part->setting == ROT_SET_SKIN) {
@@ -383,6 +430,13 @@ static void draw_part(rot_canvas *c, const rot_part *part, const rot_card_style 
     case ROT_PART_DERIVED:
         rot_draw_derived(c, part->box, rot_from_hsv(st->hue));
         break;
+    case ROT_PART_PROGRAM: {
+        rot_shelf_box b = part->box;
+        rot_icon(c, (rot_shelf_action)part->value, b.x + 9, b.y + b.h / 2, rot_paint(style->ink));
+        given(c, rot_area(b.x + 24, b.y, 112, b.h), part->label, style->text, style->ink);
+        given(c, rot_area(b.x + 138, b.y, b.w - 138, b.h), part->aside, style->text - 1, style->quiet);
+        break;
+    }
     case ROT_PART_FIELD:
         rot_draw_field(c, part->box, st->hue);
         break;

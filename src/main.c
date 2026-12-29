@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "cli_actions.h"
 #include "cli_capture.h"
 #include "cli_opts.h"
 #include "cli_recent.h"
@@ -102,8 +103,8 @@ static int run_command(int argc, char **argv) {
         rot_store_sweep(&updated);
         return 0;
     }
-    bool text = !strcmp(opts.cmd, "text");
-    if (!config && !recent && !text && strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
+    bool text = !strcmp(opts.cmd, "text"), actions = !strcmp(opts.cmd, "actions");
+    if (!config && !recent && !text && !actions && strcmp(opts.cmd, "unmark") != 0 && opts.positional != NULL) {
         fprintf(stderr, "rotulus: unexpected argument %s\n", opts.positional);
         return 2;
     }
@@ -119,6 +120,9 @@ static int run_command(int argc, char **argv) {
             rot_shelf_notify(ROT_SHELF_REFRESH);
         }
         return result;
+    }
+    if (actions) {
+        return rot_cmd_actions(&opts, &cfg);
     }
     if (!strcmp(opts.cmd, "settings")) {
         return rot_cmd_settings(&opts, &cfg);

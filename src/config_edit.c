@@ -41,6 +41,7 @@ static const setting settings[] = {
     {.key = "text.languages", .quoted = true},
     {.key = "text.provider", .quoted = true},
     {.key = "text.ask_download"},
+    {.key = "actions.enabled", .quoted = true},
     {.key = "recent.max_age_hours"},
     {.key = "recent.max_mb"},
 };
@@ -117,6 +118,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->text_provider);
     } else if (!strcmp(key, "text.ask_download")) {
         puts(cfg->text_ask_download ? "true" : "false");
+    } else if (!strcmp(key, "actions.enabled")) {
+        puts(cfg->actions_enabled);
     } else if (!strcmp(key, "recent.max_age_hours")) {
         printf("%u\n", cfg->max_age_hours);
     } else if (!strcmp(key, "recent.max_mb")) {

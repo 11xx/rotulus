@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "actions.h"
 #include "provider_client.h"
 
 rot_config rot_config_default(void) {
@@ -409,6 +410,14 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             }
             return true;
         }
+    }
+    if (!strcmp(section, "actions") && !strcmp(key, "enabled")) {
+        if (strlen(val) >= sizeof cfg->actions_enabled || !rot_actions_valid_list(val)) {
+            set_err(err_buf, err_cap, "invalid actions.enabled (comma-separated ids)", val);
+            return false;
+        }
+        memcpy(cfg->actions_enabled, val, strlen(val) + 1);
+        return true;
     }
     if (!strcmp(section, "select") && !strcmp(key, "tool")) {
         if (strcmp(val, "own") && strcmp(val, "slurp")) {

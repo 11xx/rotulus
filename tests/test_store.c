@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "cli_output.h"
+#include "actions.h"
 #include "config_edit.h"
 #include "store.h"
 
@@ -426,7 +427,86 @@ static void test_config(void) {
     assert(!fclose(fp));
     assert(rot_config_load("config", &cfg, error, sizeof error) == ROT_OK);
     assert(cfg.capture_copy == ROT_COPY_NONE && !cfg.capture_notify);
+    assert(!*updated.actions_enabled && rot_config_set("config", "actions.enabled", "b.2, a-1", &updated));
+    assert(!strcmp(updated.actions_enabled, "b.2, a-1"));
+    assert(!rot_config_set("config", "actions.enabled", "Upper", &updated));
+    assert(!rot_config_set("config", "actions.enabled", "a/b", &updated));
     assert(!unlink("config") && !unlink("target"));
+}
+
+static void write_action(const char *path, const char *text) {
+    FILE *fp = fopen(path, "w");
+    assert(fp && fputs(text, fp) >= 0 && !fclose(fp));
+}
+
+static void test_actions(const char *cwd) {
+    static const char *const folders[] = {"one", "one/rotulus", "one/rotulus/actions",
+                                          "two", "two/rotulus", "two/rotulus/actions"};
+    for (size_t i = 0; i < 6; i++) {
+        assert(!mkdir(folders[i], 0700));
+    }
+    char dirs[4096];
+    snprintf(dirs, sizeof dirs, "%s/one", cwd);
+    assert(!setenv("XDG_DATA_HOME", dirs, 1));
+    snprintf(dirs, sizeof dirs, "relative:%s/two", cwd);
+    assert(!setenv("XDG_DATA_DIRS", dirs, 1));
+    static const struct {
+        const char *file, *text, *problem;
+    } cases[] = {
+#define ACTION(id, name, argv)                                                                                         \
+    "{\"schema\":\"rotulus/action-1\",\"id\":\"" id "\",\"name\":\"" name "\",\"program\":\"p\",\"argv\":" argv "}"
+        {.file = "one/rotulus/actions/a.json", .text = ACTION("a", "First", "[\"/bin/true\"]")},
+        {.file = "one/rotulus/actions/c.json", .text = ACTION("c", "Third", "[\"/bin/true\"]")},
+        {.file = "two/rotulus/actions/b.json",
+         .text = ACTION("b", "\303\251t\303\251 1234567890ab", "[\"/bin/true\"]")},
+        {.file = "two/rotulus/actions/a.json", .text = ACTION("a", "Later", "[\"/bin/true\"]"), .problem = "earlier"},
+        {.file = "one/rotulus/actions/d.json", .text = ACTION("e", "N", "[\"/bin/true\"]"), .problem = "named after"},
+        {.file = "one/rotulus/actions/f.json", .text = ACTION("f", "N", "[\"true\"]"), .problem = "absolute"},
+        {.file = "one/rotulus/actions/g.json", .text = ACTION("g", "N", "[]"), .problem = "argv needs"},
+        {.file = "one/rotulus/actions/h.json",
+         .text = ACTION("h", "12345678901234567", "[\"/bin/true\"]"),
+         .problem = "name needs"},
+        {.file = "one/rotulus/actions/i.json",
+         .text = ACTION("i", "a\\nb", "[\"/bin/true\"]"),
+         .problem = "name needs"},
+        {.file = "one/rotulus/actions/j.json", .text = "{", .problem = "valid JSON"},
+        {.file = "one/rotulus/actions/k.json", .text = ACTION("k", "N", "[\"/etc/passwd\"]"), .problem = "executable"},
+        {.file = "one/rotulus/actions/l.json", .text = ACTION("l", "N", "[\"/bin/true\"]"), .problem = "writable"},
+#undef ACTION
+    };
+    enum { CASES = sizeof cases / sizeof *cases };
+    for (size_t i = 0; i < CASES; i++) {
+        write_action(cases[i].file, cases[i].text);
+    }
+    assert(!chmod("one/rotulus/actions/l.json", 0666));
+    json_t *refused = json_object(), *catalog = rot_actions_find(refused);
+    size_t bad = 0;
+    for (size_t i = 0; i < CASES; i++) {
+        char path[4200];
+        snprintf(path, sizeof path, "%s/%s", cwd, cases[i].file);
+        const char *reason = json_string_value(json_object_get(refused, path));
+        assert(cases[i].problem ? reason && strstr(reason, cases[i].problem) : !reason);
+        bad += cases[i].problem != NULL;
+    }
+    assert(json_object_size(catalog) == 3 && json_object_size(refused) == bad);
+    json_t *shown[ROT_ACTIONS_SHOWN];
+    assert(rot_actions_shown(catalog, "", shown) == 0);
+    assert(rot_actions_shown(catalog, "gone, b,b, a, c", shown) == 2);
+    assert(shown[0] == json_object_get(catalog, "b") && shown[1] == json_object_get(catalog, "a"));
+    assert(rot_actions_listed("aa, b", "b") && !rot_actions_listed("aa, b", "a"));
+    json_decref(refused);
+    json_decref(catalog);
+    /* A folder that others can write to is left out as a whole. */
+    assert(!chmod("one/rotulus/actions", 0777));
+    catalog = rot_actions_find(NULL);
+    assert(json_object_size(catalog) == 2 && !json_object_get(catalog, "c"));
+    json_decref(catalog);
+    for (size_t i = 0; i < CASES; i++) {
+        assert(!unlink(cases[i].file));
+    }
+    for (size_t i = 6; i--;) {
+        assert(!rmdir(folders[i]));
+    }
 }
 
 int main(void) {
@@ -445,6 +525,7 @@ int main(void) {
     test_recovery(cfg);
     test_oversize(cfg);
     test_config();
+    test_actions(cwd);
     assert(!unlink("rotulus/recent/.sequence") && !rmdir(root) && !rmdir("rotulus"));
     assert(!chdir("..") && !rmdir(cwd));
     free(cwd);

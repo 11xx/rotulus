@@ -24,6 +24,9 @@ typedef struct provider_choice {
 
 /* Empty language lists and pins select provider defaults. */
 json_t *provider_languages(const char *comma_separated);
+/* Whether PATH and every folder and link on the way belong to the user or root and nobody else can write to them. The
+ * optional errors object receives the reason under KEY. */
+bool provider_trusted(const char *path, bool directory, json_t *errors, const char *key);
 bool provider_valid_pin(const char *pin);
 bool provider_valid_text(json_t *result, json_t *params, const char *id);
 

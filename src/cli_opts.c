@@ -33,13 +33,14 @@ enum {
     CMD_TEXT = 1U << 10,
     CMD_SHELF = 1U << 11,
     CMD_SETTINGS = 1U << 12,
+    CMD_ACTIONS = 1U << 13,
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
 #define CMD_PICTURE (CMD_SNIP | CMD_SHOT)
 #define CMD_ALL                                                                                                        \
     (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
-     CMD_CONFIG | CMD_TEXT | CMD_SHELF | CMD_SETTINGS)
+     CMD_CONFIG | CMD_TEXT | CMD_SHELF | CMD_SETTINGS | CMD_ACTIONS)
 
 typedef enum opt_id {
     OPT_CONFIG = 0,
@@ -124,7 +125,10 @@ static const opt_spec OPT_TABLE[] = {
     {.name = "--min-shift", .id = OPT_LEGACY_VAL, .takes_value = true, .cmds = CMD_CAPTURE},
     {.name = "--foreground", .id = OPT_FOREGROUND, .takes_value = false, .cmds = CMD_SCROLL},
     {.name = "--no-session", .id = OPT_NO_SESSION, .takes_value = false, .cmds = CMD_SCROLL},
-    {.name = "--json", .id = OPT_JSON, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP | CMD_RECENT | CMD_TEXT},
+    {.name = "--json",
+     .id = OPT_JSON,
+     .takes_value = false,
+     .cmds = CMD_CAPTURE | CMD_SNIP | CMD_RECENT | CMD_TEXT | CMD_ACTIONS},
     {.name = "--notify", .id = OPT_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--no-notify", .id = OPT_NO_NOTIFY, .takes_value = false, .cmds = CMD_CAPTURE | CMD_SNIP},
     {.name = "--overlay", .id = OPT_OVERLAY, .takes_value = false, .cmds = CMD_SCROLL},
@@ -144,6 +148,7 @@ void rot_cli_print_usage(void) {
          "  rotulus text [ID|FILE]       read text from a recent picture or PNG (default last)\n"
          "  rotulus shelf                reopen the corner pile of recent pictures\n"
          "  rotulus settings             open the settings card\n"
+         "  rotulus actions              list the buttons that other programs offer\n"
          "  rotulus recent list          list temporary pictures, newest first\n"
          "  rotulus finish               finish the active scroll capture and save the picture\n"
          "  rotulus cancel               discard the active scroll capture\n"
@@ -214,6 +219,9 @@ void rot_cli_print_usage(void) {
          "  rotulus recent path|save|copy|remove|protect ID [--json]\n"
          "    Use last for the newest picture. Save to a file with recent save ID -o PATH.\n"
          "    recent protect ID keeps a dropped file available for five minutes.\n"
+         "  rotulus actions [--json]      list what other programs offer for a picture, and refused files\n"
+         "  rotulus actions run ID [PICTURE]  start one with a recent picture (default the newest)\n"
+         "    actions.enabled lists the ids shown on the pile, at most two. None are by default.\n"
          "  Pictures are temporary PNGs by default. Use -o or output.directory\n"
          "  for permanent scrolls.\n"
          "  The recent store defaults to 24 hours and 500 MB (recent.max_age_hours, recent.max_mb).");
@@ -350,6 +358,9 @@ static uint32_t command_bit(const char *cmd) {
     }
     if (!strcmp(cmd, "settings")) {
         return CMD_SETTINGS;
+    }
+    if (!strcmp(cmd, "actions")) {
+        return CMD_ACTIONS;
     }
     if (!strcmp(cmd, "snip")) {
         return CMD_SNIP;
@@ -627,11 +638,11 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
             opts.positional = a;
             continue;
         }
-        if ((cmd_bit == CMD_RECENT || cmd_bit == CMD_CONFIG) && !opts.argument) {
+        if ((cmd_bit & (CMD_RECENT | CMD_CONFIG | CMD_ACTIONS)) && !opts.argument) {
             opts.argument = a;
             continue;
         }
-        if (cmd_bit == CMD_CONFIG && !opts.value) {
+        if ((cmd_bit & (CMD_CONFIG | CMD_ACTIONS)) && !opts.value) {
             opts.value = a;
             continue;
         }

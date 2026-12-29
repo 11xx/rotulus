@@ -505,6 +505,40 @@ def check_closed_early(p):
     print("a download outlives the card")
 
 
+def register(ident, name, body, **more):
+    """A program that adds a button. It gets the picture as its last argument."""
+    folder = Path(os.environ["XDG_DATA_HOME"]) / "rotulus/actions"
+    folder.mkdir(parents=True, exist_ok=True)
+    program = folder / ident
+    program.write_text("#!/bin/sh\n" + body)
+    program.chmod(0o700)
+    manifest = dict(schema="rotulus/action-1", id=ident, name=name, program="example", argv=[str(program)]) | more
+    (folder / f"{ident}.json").write_text(json.dumps(manifest))
+
+
+def check_programs(p, w, h):
+    rot("config", "set", "shelf.skin", SKIN)
+    opened("opened without programs")
+    time.sleep(0.3)
+    assert not place("Buttons of other programs")
+    press(p, "Close")
+    until(lambda: not pid(), "the card stayed")
+    register("reader", "Read aloud", f'cp "$1" {Path.cwd()}/given\n', icon="sound")
+    opened("opened with a program")
+    until(lambda: place("Buttons of other programs"), "the program is not listed")
+    assert place("Read aloud") and place("example")
+    shot("off")
+    press(p, "On")
+    saved("actions.enabled", "reader")
+    time.sleep(0.3)
+    shot("on")
+    press(p, "Off")
+    saved("actions.enabled", "")
+    press(p, "Close")
+    until(lambda: not pid(), "the card stayed")
+    print(f"{SKIN} scale {SCALE}: a program is listed and turned on and off")
+
+
 def main():
     os.environ["CHECK_LABELS"] = "1"
     part = sys.argv[2] if len(sys.argv) > 2 else "choices"
@@ -512,7 +546,7 @@ def main():
     assert client.stdout.readline().startswith(b"READY")
     w, h = output(*MODE, SCALE)
     p = Drag(w, h)
-    dict(choices=check_choices, capture=check_capture, small=check_small, reader=check_reader, alone=check_alone)[part](p, w, h)
+    dict(choices=check_choices, capture=check_capture, small=check_small, reader=check_reader, alone=check_alone, programs=check_programs)[part](p, w, h)
     client.kill()
 
 

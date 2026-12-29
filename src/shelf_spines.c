@@ -109,6 +109,41 @@ static void stroke(rot_canvas *c, int x, int y, int w, int h, int angle, uint32_
     rot_put(c, box, UMBER_FILL, ink, 1);
 }
 
+static void program_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
+    switch (action) {
+    case ROT_ICON_SOUND:
+        stroke(c, x - 5, y, 4, 6, 0, ink);
+        stroke(c, x - 2, y - 4, 7, 2, -45, ink);
+        stroke(c, x - 2, y + 4, 7, 2, 45, ink);
+        stroke(c, x + 1, y, 2, 14, 0, ink);
+        stroke(c, x + 4, y, 2, 4, 0, ink);
+        stroke(c, x + 7, y, 2, 10, 0, ink);
+        break;
+    case ROT_ICON_SEND:
+        stroke(c, x, y, 12, 2, 0, ink);
+        stroke(c, x + 3, y - 2, 8, 2, 45, ink);
+        stroke(c, x + 3, y + 2, 8, 2, -45, ink);
+        break;
+    case ROT_ICON_OPEN:
+        stroke(c, x, y, 14, 2, -45, ink);
+        stroke(c, x + 1, y - 5, 8, 2, 0, ink);
+        stroke(c, x + 5, y - 1, 2, 8, 0, ink);
+        break;
+    case ROT_ICON_EDIT:
+        stroke(c, x + 1, y - 2, 12, 4, -45, ink);
+        stroke(c, x, y + 6, 14, 2, 0, ink);
+        break;
+    case ROT_ICON_SEARCH:
+        rot_put(c, rot_area(x - 6, y - 6, 10, 10), UMBER_BORDER, ink, 5)->p[0] = 2 * c->scale;
+        stroke(c, x + 4, y + 4, 7, 2, 45, ink);
+        break;
+    default:
+        for (int i = 0; i < 4; i++) {
+            stroke(c, x + (i % 2 ? 4 : -3), y + (i > 1 ? 4 : -3), 5, 5, 0, ink);
+        }
+    }
+}
+
 void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
     if (action == ROT_SHELF_COPY) {
         rot_put(c, rot_area(x - 3, y - 3, 10, 10), UMBER_BORDER, ink, 1)->p[0] = 2 * c->scale;
@@ -130,6 +165,8 @@ void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink
         if (save) {
             stroke(c, x, y + 6, 14, 2, 0, ink);
         }
+    } else if (action >= ROT_ICON_PLAIN) {
+        program_icon(c, action, x, y, ink);
     } else {
         stroke(c, x, y, 14, 2, 45, ink);
         stroke(c, x, y, 14, 2, -45, ink);

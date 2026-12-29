@@ -1,6 +1,7 @@
 #ifndef ROT_SHELF_LAYOUT_H
 #define ROT_SHELF_LAYOUT_H
 
+#include "actions.h"
 #include "store.h"
 
 enum { ROT_SHELF_ROWS = 8 };
@@ -19,6 +20,15 @@ typedef enum rot_shelf_action {
     ROT_SHELF_TEXT,
     ROT_SHELF_SETTINGS,
     ROT_SHELF_PANEL,
+    ROT_SHELF_PROGRAM, /* The first action of another program that a picture shows, then the second. */
+    ROT_SHELF_LAST_PROGRAM = ROT_SHELF_PROGRAM + ROT_ACTIONS_SHOWN - 1,
+    /* Only drawn: the icons that a program can choose from. */
+    ROT_ICON_PLAIN,
+    ROT_ICON_SOUND,
+    ROT_ICON_SEND,
+    ROT_ICON_OPEN,
+    ROT_ICON_EDIT,
+    ROT_ICON_SEARCH,
 } rot_shelf_action;
 
 typedef struct rot_shelf_box {
@@ -67,6 +77,7 @@ typedef struct rot_shelf_model {
     const struct rot_skin *skin;
     const char *size;
     const rot_config *shown;
+    json_t *programs; /* What rot_actions_find gave. */
     struct rot_shelf_settings *settings; /* NULL while the settings card is closed. */
     rot_shelf_action pressed;
     float departure;
@@ -92,6 +103,11 @@ size_t rot_shelf_boxes(const rot_shelf_layout *layout, rot_shelf_box *boxes);
 /* How far a frame reaches beyond those boxes. */
 int rot_shelf_reach(const rot_shelf_layout *layout);
 bool rot_shelf_inside(rot_shelf_box b, int x, int y);
+static inline bool rot_shelf_is_program(rot_shelf_action action) {
+    return action >= ROT_SHELF_PROGRAM && action <= ROT_SHELF_LAST_PROGRAM;
+}
+/* The icon that a program chose, or the plain one. */
+rot_shelf_action rot_shelf_program_icon(const json_t *program);
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,

@@ -33,6 +33,7 @@ static const struct {
     [ROT_SET_CORNER] = {.key = "shelf.corner",
                         .error = "Corner not saved. The old one is back.",
                         .words = {"top-left", "top-right", "bottom-left", "bottom-right"}},
+    [ROT_SET_ACTIONS] = {.key = "actions.enabled", .error = "Button not saved. The old choice is back."},
     [ROT_SET_COPY] = {.key = "capture.copy",
                       .error = "Copying not saved. The old choice is back.",
                       .words = {"auto", "image", "path", "none"}},
@@ -122,6 +123,30 @@ static setting_text toggle_language(const rot_config *cfg, int index) {
     return out;
 }
 
+static const char *program_at(const rot_shelf_settings *st, int index) {
+    void *at = json_object_iter(st->programs);
+    while (at && index--) {
+        at = json_object_iter_next(st->programs, at);
+    }
+    return at ? json_object_iter_key(at) : NULL;
+}
+
+/* Programs that are missing now stay in the list. One that is turned on comes last. */
+static setting_text turn_program(const rot_config *cfg, const char *id, bool on) {
+    setting_text out = {.text = ""};
+    char other[ROT_ACTION_ID + 1];
+    size_t used = 0;
+    for (const char *list = cfg->actions_enabled; (list = next_tag(list, other, sizeof other));) {
+        if (strcmp(other, id)) {
+            used += (size_t)snprintf(out.text + used, sizeof out.text - used, "%s%s", used ? "," : "", other);
+        }
+    }
+    if (on) {
+        snprintf(out.text + used, sizeof out.text - used, "%s%s", used ? "," : "", id);
+    }
+    return out;
+}
+
 static setting_text describe(const rot_config *cfg, rot_setting setting) {
     setting_text out;
     const char *text = "";
@@ -144,6 +169,9 @@ static setting_text describe(const rot_config *cfg, rot_setting setting) {
         break;
     case ROT_SET_CORNER:
         text = cfg->shelf_corner;
+        break;
+    case ROT_SET_ACTIONS:
+        text = cfg->actions_enabled;
         break;
     case ROT_SET_COPY:
         text = cfg->capture_copy == ROT_COPY_IMAGE  ? "image"
@@ -196,6 +224,17 @@ int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_s
             return word ? i : 0;
         }
     }
+}
+
+bool rot_settings_chose(const rot_shelf_settings *st, const rot_config *cfg, const rot_part *part) {
+    if (part->setting == ROT_SET_LANGUAGES) {
+        return rot_settings_reads(cfg, part->value);
+    }
+    if (part->setting == ROT_SET_ACTIONS) {
+        const char *id = program_at(st, part->value / 2);
+        return id && rot_actions_listed(cfg->actions_enabled, id) == (part->value % 2 != 0);
+    }
+    return rot_setting_value(st, cfg, part->setting) == part->value;
 }
 
 static void sync_hue(rot_shelf_settings *st, const rot_config *shown) {
@@ -409,7 +448,7 @@ static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
     if (reading && st->reader.state == ROT_TEXT_BUSY) {
         return; /* The installation would no longer be the one that was agreed to. */
     }
-    if (part.setting != ROT_SET_LANGUAGES && rot_setting_value(st, shown, part.setting) == part.value) {
+    if (part.setting != ROT_SET_LANGUAGES && rot_settings_chose(st, shown, &part)) {
         return;
     }
     st->ask_readers |= reading;
@@ -423,6 +462,12 @@ static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
         }
     } else if (part.setting == ROT_SET_LANGUAGES) {
         next = toggle_language(shown, part.value);
+    } else if (part.setting == ROT_SET_ACTIONS) {
+        const char *id = program_at(st, part.value / 2);
+        if (!id) {
+            return;
+        }
+        next = turn_program(shown, id, part.value % 2);
     } else if (part.setting == ROT_SET_READER) {
         size_t i = (size_t)part.value;
         snprintf(next.text, sizeof next.text, "%s", i && i <= st->reader_count ? st->readers[i - 1].pin : "");

@@ -54,7 +54,11 @@ typedef struct shelf {
     bool heir; /* the open picture is gone, and the one in its place is selected */
     bool aim, dirty, dragging, done, on_card;
     pid_t child;
-    int child_fd, scroll_fd;
+    json_t *programs; /* What other programs offer for a picture. */
+    rot_shelf_result asked; /* The program being started, whose child has a place of its own. */
+    bool refused; /* It did not start, which is still to be shown. */
+    int child_fd, scroll_fd, program_fd;
+    pid_t program;
     int shown_fd; /* Told once when the card is on the screen, for a command that waits. */
     bool alone; /* Only the settings card, for as long as nothing asks for the pile. */
     bool unseen; /* Closed, and only here until a reader is installed or a text is copied. */
@@ -70,12 +74,27 @@ static void free_items(shelf *s) {
     s->model = (rot_shelf_model){0};
 }
 
+/* Layouts borrow the names, so an unchanged list stays. */
+static void find_programs(shelf *s) {
+    json_t *found = rot_actions_find(NULL);
+    if (json_equal(found, s->programs)) {
+        json_decref(found);
+        return;
+    }
+    json_decref(s->programs);
+    s->programs = found;
+    s->pressed = ROT_SHELF_NONE;
+    s->settings.pressed = s->settings.hover = (rot_part){0};
+    s->dirty = true;
+}
+
 static bool refresh(shelf *s) {
     rot_config cfg;
     if (s->layer.skin && rot_config_load(s->config_path, &cfg, NULL, 0) == ROT_OK) {
         rot_settings_reload(&s->settings, &s->cfg, &cfg);
     }
     s->layer.skin = rot_skin_find(s->cfg.shelf_skin);
+    find_programs(s);
     rot_store store = {0};
     if (!rot_store_open(&store, &s->cfg)) {
         return false;
@@ -229,6 +248,7 @@ static bool arrange(shelf *s) {
     s->model.text = rot_shelf_text_label(&s->text);
     s->model.size = s->cfg.shelf_size;
     s->model.shown = &s->cfg;
+    s->model.programs = s->settings.programs = s->programs;
     s->model.settings = s->settings.open ? &s->settings : NULL;
     s->model.alone = s->settings.alone = s->alone;
     s->settings.reader = s->text.notice;
@@ -304,9 +324,30 @@ static void toggle_settings(shelf *s) {
         return;
     }
     reload(s);
+    find_programs(s);
     s->text.survey = true;
     rot_shelf_text_reset(&s->text);
     rot_settings_open(&s->settings, &s->cfg);
+}
+
+static void start_program(shelf *s, rot_shelf_action action, const rot_item *item) {
+    json_t *shown[ROT_ACTIONS_SHOWN];
+    size_t which = (size_t)(action - ROT_SHELF_PROGRAM);
+    if (s->program || which >= rot_actions_shown(s->programs, s->cfg.actions_enabled, shown)) {
+        return;
+    }
+    const char *id = json_string_value(json_object_get(shown[which], "id"));
+    s->asked = (rot_shelf_result){.action = action};
+    memcpy(s->asked.id, item->id, sizeof item->id);
+    pid_t pid = vfork(); /* a fork would copy the page tables of all the pictures and fonts */
+    if (pid == 0) {
+        execl("/proc/self/exe", "rotulus", "actions", "run", id, item->id, s->config_path ? "--config" : NULL,
+              s->config_path, (char *)NULL);
+        _exit(2);
+    }
+    s->program_fd = pid > 0 ? pidfd_open(pid, 0) : -1;
+    s->program = s->program_fd >= 0 ? pid : 0; /* Without a descriptor nothing would tell of its end. */
+    s->refused = pid < 0;
 }
 
 static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
@@ -316,6 +357,12 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     }
     if (action == ROT_SHELF_SETTINGS) {
         toggle_settings(s);
+        return;
+    }
+    if (rot_shelf_is_program(action)) {
+        if (selected < s->model.count) {
+            start_program(s, action, &s->items[selected]);
+        }
         return;
     }
     /* The second press of a double click must not reach the picture that has just moved into place. */
@@ -632,6 +679,15 @@ static int timeout_ms(const shelf *s) {
     return ms;
 }
 
+static bool ended_well(pid_t child) {
+    int code;
+    pid_t pid;
+    do {
+        pid = waitpid(child, &code, 0);
+    } while (pid < 0 && errno == EINTR);
+    return pid > 0 && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+}
+
 static bool wait_events(shelf *s) {
     ush_layer *host = s->layer.host;
     ush_status status = ush_layer_prepare_read(host);
@@ -642,7 +698,7 @@ static bool wait_events(shelf *s) {
         return false;
     }
     status = ush_layer_flush(host);
-    enum { DISPLAY, DRAG, IMAGE, CHILD, EXISTING, TEXT, SAVE, FOLDER, BUS };
+    enum { DISPLAY, DRAG, IMAGE, CHILD, PROGRAM, EXISTING, TEXT, SAVE, FOLDER, BUS };
     struct pollfd fds[BUS + 1 + ROT_SHELF_CLIENTS] = {
         [DISPLAY] = {.fd = ush_layer_display_fd(host), .events = POLLIN | (status == USH_ERR_BUSY ? POLLOUT : 0)},
         [DRAG] = {.fd = ush_layer_drag_fd(host), .events = POLLIN},
@@ -650,6 +706,7 @@ static bool wait_events(shelf *s) {
         [IMAGE] = {.fd = s->images.ready, .events = POLLIN},
         [EXISTING] = {.fd = s->scroll_fd, .events = POLLIN},
         [CHILD] = {.fd = s->child_fd, .events = POLLIN},
+        [PROGRAM] = {.fd = s->program_fd, .events = POLLIN},
         [SAVE] = {.fd = s->settings.child_fd, .events = POLLIN},
         [FOLDER] = {.fd = s->settings.chooser_fd, .events = POLLIN},
     };
@@ -695,12 +752,7 @@ static bool wait_events(shelf *s) {
         s->bus.refresh = true;
     }
     if (fds[CHILD].revents) {
-        int code;
-        pid_t pid;
-        do {
-            pid = waitpid(s->child, &code, 0);
-        } while (pid < 0 && errno == EINTR);
-        bool done = pid > 0 && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+        bool done = ended_well(s->child);
         if (done && s->result.action == ROT_SHELF_REMOVE) {
             s->removed = rot_shelf_now();
         }
@@ -709,6 +761,12 @@ static bool wait_events(shelf *s) {
         close(s->child_fd);
         s->child_fd = -1;
         s->child = 0;
+    }
+    if (fds[PROGRAM].revents) {
+        s->refused = !ended_well(s->program);
+        close(s->program_fd);
+        s->program_fd = -1;
+        s->program = 0;
     }
     rot_shelf_dispatch(&s->bus, fds + BUS);
     return ush_layer_dispatch(host) == USH_OK;
@@ -737,6 +795,12 @@ static int loop(shelf *s) {
         }
         s->dirty |= rot_ground_finish(&s->ground);
         rot_ground_finish(&s->button.ground);
+        if (s->refused && !s->child) {
+            s->refused = false;
+            s->result = s->asked;
+            rot_shelf_finish(&s->result, false, rot_shelf_now());
+            s->dirty = true;
+        }
         if (s->result.expires && rot_shelf_now() >= s->result.expires) {
             s->result = (rot_shelf_result){0};
             s->dirty = true;
@@ -813,6 +877,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
                .config_path = opts->config_path,
                .child_fd = -1,
                .scroll_fd = -1,
+               .program_fd = -1,
                .shown_fd = shown_fd,
                .alone = alone,
                .text.fd = -1,
@@ -859,6 +924,8 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
     rot_shelf_text_close(&s.text);
     rot_shelf_disconnect(&s.bus);
     rot_shelf_release(s.child_fd);
+    rot_shelf_release(s.program_fd);
+    json_decref(s.programs);
     rot_shelf_release(s.scroll_fd);
     rot_shelf_images_close(&s.images);
     free_items(&s);
