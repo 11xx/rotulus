@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/pidfd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -36,12 +37,87 @@ static const struct {
                       .error = "Copying not saved. The old choice is back.",
                       .words = {"auto", "image", "path", "none"}},
     [ROT_SET_FOLDER] = {.key = "output.directory", .error = "Folder not saved. The old one is back."},
+    [ROT_SET_LANGUAGES] = {.key = "text.languages", .error = "Languages not saved. The old ones are back."},
+    [ROT_SET_READER] = {.key = "text.provider", .error = "Reader not saved. The old one is back."},
 };
 static_assert(sizeof table / sizeof *table == ROT_SETTING_COUNT, "one row for each setting");
 
+/* The longest is a list of languages. */
 typedef struct setting_text {
-    char text[sizeof((rot_config *)0)->output_dir];
+    char text[sizeof((rot_config *)0)->text_languages];
 } setting_text;
+
+static const struct {
+    const char *tag, *name;
+} languages[] = {
+    {"en", "English"},  {"pt", "Portuguese"}, {"es", "Spanish"}, {"fr", "French"},  {"de", "German"}, {"it", "Italian"},
+    {"ja", "Japanese"}, {"zh", "Chinese"},    {"ko", "Korean"},  {"ru", "Russian"}, {"el", "Greek"},  {"ar", "Arabic"},
+};
+
+const char *rot_settings_language(int index) {
+    return index >= 0 && (size_t)index < sizeof languages / sizeof *languages ? languages[index].name : NULL;
+}
+
+const char *rot_settings_language_name(const char *tag) {
+    for (size_t i = 0; i < sizeof languages / sizeof *languages; i++) {
+        if (!strcasecmp(tag, languages[i].tag)) {
+            return languages[i].name;
+        }
+    }
+    return tag;
+}
+
+/* Copies the next tag of a list and returns what follows it, or NULL at the end. */
+static const char *next_tag(const char *list, char *tag, size_t cap) {
+    list += strspn(list, ", \t");
+    size_t n = strcspn(list, ", \t");
+    snprintf(tag, cap, "%.*s", (int)n, list);
+    return n ? list + n : NULL;
+}
+
+bool rot_settings_reads(const rot_config *cfg, int index) {
+    char tag[64];
+    for (const char *list = cfg->text_languages; (list = next_tag(list, tag, sizeof tag));) {
+        if (!strcasecmp(tag, languages[index].tag)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void rot_settings_other_languages(const rot_config *cfg, char *out, size_t cap) {
+    char tag[64];
+    size_t used = 0;
+    *out = 0;
+    for (const char *list = cfg->text_languages; (list = next_tag(list, tag, sizeof tag));) {
+        size_t i = 0;
+        while (i < sizeof languages / sizeof *languages && strcasecmp(tag, languages[i].tag)) {
+            i++;
+        }
+        if (i == sizeof languages / sizeof *languages && used + strlen(tag) + 3 < cap) {
+            used += (size_t)snprintf(out + used, cap - used, "%s%s", used ? ", " : "", tag);
+        }
+    }
+}
+
+/* Tags that the card does not offer stay, and so does the order. */
+static setting_text toggle_language(const rot_config *cfg, int index) {
+    setting_text out = {.text = ""};
+    bool found = false;
+    char tag[64];
+    size_t used = 0;
+    for (const char *list = cfg->text_languages; (list = next_tag(list, tag, sizeof tag));) {
+        if (!strcasecmp(tag, languages[index].tag)) {
+            found = true;
+            continue;
+        }
+        used += (size_t)snprintf(out.text + used, sizeof out.text - used, "%s%s", used ? "," : "", tag);
+    }
+    if (!found && used + strlen(languages[index].tag) + 2 < sizeof out.text) {
+        snprintf(out.text + used, sizeof out.text - used, "%s%s", used ? "," : "", languages[index].tag);
+    }
+    return out;
+}
 
 static setting_text describe(const rot_config *cfg, rot_setting setting) {
     setting_text out;
@@ -75,6 +151,12 @@ static setting_text describe(const rot_config *cfg, rot_setting setting) {
     case ROT_SET_FOLDER:
         text = cfg->output_dir;
         break;
+    case ROT_SET_LANGUAGES:
+        text = cfg->text_languages;
+        break;
+    case ROT_SET_READER:
+        text = cfg->text_provider;
+        break;
     }
     snprintf(out.text, sizeof out.text, "%s", text);
     return out;
@@ -93,6 +175,13 @@ int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_s
     if (setting == ROT_SET_FOLDER) {
         bool usual = screenshots(st, path.text, sizeof path.text) && !strcmp(path.text, now.text);
         return !*now.text ? 0 : usual ? 1 : 2;
+    }
+    if (setting == ROT_SET_READER) {
+        size_t i = 0;
+        while (i < st->reader_count && strcmp(st->readers[i].pin, now.text)) {
+            i++;
+        }
+        return !*now.text ? 0 : i < st->reader_count ? (int)i + 1 : -1;
     }
     for (int i = 0;; i++) {
         const rot_skin *skin = rot_skin_at((size_t)i);
@@ -123,6 +212,8 @@ void rot_settings_reload(rot_shelf_settings *st, rot_config *shown, const rot_co
             rot_config_apply(&next, table[setting].key, text.text);
         }
     }
+    st->ask_readers |=
+        strcmp(shown->text_languages, next.text_languages) || strcmp(shown->text_provider, next.text_provider);
     st->saved = *file;
     *shown = next;
     sync_hue(st, shown);
@@ -202,7 +293,7 @@ static pid_t save(const char *key, const char *value, const char *config_path) {
 
 void rot_settings_save(rot_shelf_settings *st, rot_config *shown, const char *config_path) {
     const char *key;
-    char value[sizeof shown->output_dir];
+    char value[sizeof((setting_text *)0)->text];
     if (!rot_settings_next(st, shown, &key, value, sizeof value)) {
         return;
     }
@@ -308,9 +399,14 @@ static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
         choose_folder(st);
         return;
     }
-    if (rot_setting_value(st, shown, part.setting) == part.value) {
+    bool reading = part.setting == ROT_SET_LANGUAGES || part.setting == ROT_SET_READER;
+    if (reading && st->reader.state == ROT_TEXT_BUSY) {
+        return; /* The installation would no longer be the one that was agreed to. */
+    }
+    if (part.setting != ROT_SET_LANGUAGES && rot_setting_value(st, shown, part.setting) == part.value) {
         return;
     }
+    st->ask_readers |= reading;
     setting_text next = {.text = ""};
     if (part.setting == ROT_SET_COLOUR) {
         shown->shelf_colour_rgba = part.value ? rot_from_hsv(st->hue) << 8 | 255 : 0;
@@ -319,6 +415,11 @@ static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
         if (part.value && !screenshots(st, next.text, sizeof next.text)) {
             return;
         }
+    } else if (part.setting == ROT_SET_LANGUAGES) {
+        next = toggle_language(shown, part.value);
+    } else if (part.setting == ROT_SET_READER) {
+        size_t i = (size_t)part.value;
+        snprintf(next.text, sizeof next.text, "%s", i && i <= st->reader_count ? st->readers[i - 1].pin : "");
     } else {
         const char *word = part.setting == ROT_SET_SKIN ? rot_skin_at((size_t)part.value)->name
                                                         : table[part.setting].words[part.value];

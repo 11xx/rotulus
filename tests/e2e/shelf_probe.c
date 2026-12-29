@@ -45,11 +45,15 @@ rot_status __wrap_rot_page_add(rot_page *page, const rot_frame *frame, rot_page_
     return __real_rot_page_add(page, frame, step);
 }
 
+static bool heading(const umber_command *cmd) {
+    return cmd->kind == UMBER_TEXT && cmd->length == 8 && !memcmp(cmd->text, "Settings", 8);
+}
+
 ush_status __wrap_ush_layer_cpu_target_draw(ush_layer_cpu_target *target, const umber_frame *frame) {
     ush_status status = __real_ush_layer_cpu_target_draw(target, frame);
     if (status == USH_OK && nested()) {
         for (uint32_t i = 0; i < frame->count; i++) {
-            if (frame->commands[i].kind == UMBER_IMAGE) {
+            if (frame->commands[i].kind == UMBER_IMAGE || heading(&frame->commands[i])) {
                 struct timespec ts;
                 clock_gettime(CLOCK_MONOTONIC, &ts);
                 FILE *log = fopen("drawn", "a");

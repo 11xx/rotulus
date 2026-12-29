@@ -14,7 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { VERSION = 1, LIMIT_MS = 149 };
+enum { VERSION = 1, LIMIT_MS = 149, CONFIGURE_MS = 3000 };
 
 int64_t rot_shelf_now(void) {
     struct timespec ts = {0};
@@ -74,7 +74,7 @@ static bool send_message(int fd, rot_shelf_message msg, int file) {
 }
 
 static int submit(int fd, rot_shelf_op op, rot_rect rect, bool wait, int file) {
-    int64_t deadline = rot_shelf_now() + LIMIT_MS;
+    int64_t deadline = rot_shelf_now() + (op == ROT_SHELF_CONFIGURE ? CONFIGURE_MS : LIMIT_MS);
     if (fd < 0) {
         struct sockaddr_un addr = {0};
         if (!address(&addr)) {
@@ -122,7 +122,8 @@ int rot_shelf_frame(int selection, rot_rect region, bool scroll) {
 }
 
 bool rot_shelf_notify(rot_shelf_op op) {
-    int fd = submit(-1, op, (rot_rect){0}, op == ROT_SHELF_HIDE || op == ROT_SHELF_SHOW, -1);
+    int fd =
+        submit(-1, op, (rot_rect){0}, op == ROT_SHELF_HIDE || op == ROT_SHELF_SHOW || op == ROT_SHELF_CONFIGURE, -1);
     rot_shelf_release(fd);
     return fd >= 0;
 }
@@ -199,7 +200,7 @@ bool rot_shelf_receive(int fd, uid_t owner, rot_shelf_message *out, int *file) {
     rot_shelf_message msg;
     *file = -1;
     if (!receive_message(fd, owner, &msg, file) || msg.version != VERSION || msg.op < ROT_SHELF_SELECT ||
-        msg.op > ROT_SHELF_SNIP) {
+        msg.op > ROT_SHELF_CONFIGURE) {
         return false;
     }
     rot_rect r = msg.region;
@@ -286,13 +287,15 @@ static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
         return;
     }
     peer->request = msg;
+    bus->pile |= msg.op == ROT_SHELF_SNIP || msg.op == ROT_SHELF_SHOW;
+    bus->configure |= msg.op == ROT_SHELF_CONFIGURE;
     if (msg.op == ROT_SHELF_REFRESH || msg.op == ROT_SHELF_SNIP) {
         bus->refresh = true;
         bus->snip |= msg.op == ROT_SHELF_SNIP;
         drop(bus, peer);
         return;
     }
-    if (msg.op == ROT_SHELF_HIDE || msg.op == ROT_SHELF_SHOW) {
+    if (msg.op == ROT_SHELF_HIDE || msg.op == ROT_SHELF_SHOW || msg.op == ROT_SHELF_CONFIGURE) {
         bus->hidden = msg.op == ROT_SHELF_HIDE;
         bus->refresh |= !bus->hidden;
     }

@@ -26,6 +26,8 @@ void rot_shelf_layer_close(rot_shelf_layer *layer);
 bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
                          ush_layer_rect bounds, const char *name);
 /* Give an open view the fonts of the layer's look. Its images have to be uploaded again. */
+/* The output where the compositor puts a surface that names none, which is the one in use. */
+bool rot_shelf_layer_focus(rot_shelf_layer *layer, char *name, size_t cap);
 bool rot_shelf_view_dress(rot_shelf_layer *layer, rot_shelf_view *view);
 void rot_shelf_view_close(rot_shelf_view *view);
 /* Commit transparent buffers before acknowledging a capture. Hidden views stay mapped. */

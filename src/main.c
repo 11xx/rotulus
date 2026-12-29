@@ -120,6 +120,9 @@ static int run_command(int argc, char **argv) {
         }
         return result;
     }
+    if (!strcmp(opts.cmd, "settings")) {
+        return rot_cmd_settings(&opts, &cfg);
+    }
     if (!strcmp(opts.cmd, "shelf")) {
         return rot_cmd_shelf(&opts, &cfg);
     }

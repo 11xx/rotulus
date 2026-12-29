@@ -139,6 +139,9 @@ static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     material(c);
+    if (c->m->alone) {
+        return;
+    }
     for (int i = c->m->count < 3 ? (int)c->m->count : 3; i-- > 0;) {
         slab(c, (size_t)i, rot_place(l, 27 + 5 * i, 24 + 7 * i, 150, 100), false, true);
     }

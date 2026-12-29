@@ -1,5 +1,6 @@
 #include "shelf_layer.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <wayland-client.h>
@@ -49,6 +50,33 @@ void rot_shelf_view_close(rot_shelf_view *view) {
     ush_layer_cpu_target_close(view->target.cpu);
     ush_layer_surface_close(view->target.surface);
     *view = (rot_shelf_view){0};
+}
+
+bool rot_shelf_layer_focus(rot_shelf_layer *layer, char *name, size_t cap) {
+    ush_layer_surface_config config = {
+        .namespace_name = "rotulus-shelf-place",
+        .plane = USH_LAYER_OVERLAY,
+        .anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT,
+        .width = 1,
+        .height = 1,
+        .exclusive_zone = -1,
+        .keyboard = USH_LAYER_KEYBOARD_NONE,
+        .input_mode = USH_LAYER_INPUT_NONE,
+    };
+    rot_shelf_view probe = {.host = layer->host};
+    const char *found = NULL;
+    if (ush_layer_surface_open(layer->host, &config, &probe.target.surface) == USH_OK &&
+        ush_layer_roundtrip(layer->host) == USH_OK && ush_layer_surface_is_configured(probe.target.surface) &&
+        rot_shelf_view_dress(layer, &probe) &&
+        ush_layer_cpu_target_draw(probe.target.cpu, &(umber_frame){0}) == USH_OK) {
+        int64_t left, end = rot_shelf_now() + 500;
+        while (!found && (left = end - rot_shelf_now()) > 0 && rot_layer_wait(layer->host, -1, (int)left)) {
+            found = ush_layer_surface_output_name(probe.target.surface);
+        }
+    }
+    int n = found ? snprintf(name, cap, "%s", found) : -1;
+    rot_shelf_view_close(&probe);
+    return n > 0 && (size_t)n < cap;
 }
 
 bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,

@@ -87,15 +87,19 @@ static int folders(rot_shelf_settings *st, const rot_config *cfg, int y) {
     return y + 46;
 }
 
-static int reader(rot_shelf_settings *st, int y) {
+static int reader(rot_shelf_settings *st, const rot_config *cfg, int y) {
     const rot_shelf_text_notice *now = &st->reader;
-    const char *word = NULL, *note = "Looking for a text reader", *more = NULL;
-    snprintf(st->offer, sizeof st->offer, "Licence: %s", now->license);
+    const char *word = NULL, *note = NULL, *more = NULL;
+    bool ready = now->state == ROT_TEXT_READY || now->state == ROT_TEXT_COPIED;
+    snprintf(st->offer, sizeof st->offer, ready ? "Ready, with %s." : "Licence: %s", ready ? now->name : now->license);
     switch (now->state) {
     case ROT_TEXT_UNKNOWN:
+    case ROT_TEXT_READER:
         break;
     case ROT_TEXT_HIDDEN:
-        note = "No text reader was found.";
+        note = st->reader_count       ? "The chosen reader is missing or lacks a language."
+               : *cfg->text_languages ? "No text reader knows these languages."
+                                      : "No text reader was found.";
         break;
     case ROT_TEXT_OFFER:
         word = "Install";
@@ -108,24 +112,54 @@ static int reader(rot_shelf_settings *st, int y) {
         break;
     case ROT_TEXT_READY:
     case ROT_TEXT_COPIED:
-        note = "Installed. Copy text is now on every picture.";
+        note = st->offer;
+        more = "Copy text is on every picture.";
+        if (*now->lacks) {
+            snprintf(st->lacks, sizeof st->lacks, "It does not know %s.", now->lacks);
+            more = st->lacks;
+        }
         break;
     case ROT_TEXT_FAILED:
         word = "Try again";
         note = "Could not install the text reader.";
         break;
     }
-    y = heading(st, PAD, y, INNER, "Copy text from pictures");
+    y = heading(st, PAD, y, INNER, "Languages in your pictures");
+    const char *name;
+    for (int i = 0; (name = rot_settings_language(i)); i++) {
+        rot_part *part = put(st, ROT_PART_CHOICE, rot_area(PAD + i % 3 * 105, y + i / 3 * 30, 102, 28), name);
+        part->setting = ROT_SET_LANGUAGES;
+        part->value = i;
+    }
+    y += 4 * 30;
+    char others[48];
+    rot_settings_other_languages(cfg, others, sizeof others);
+    snprintf(st->others, sizeof st->others, "Also in the file: %s", others);
+    const char *order =
+        *cfg->text_languages ? "The one you chose first counts most." : "With none chosen, the reader decides.";
+    put(st, ROT_PART_NOTE, rot_area(PAD, y - 3, INNER, LINE), *others ? st->others : order);
+    y = heading(st, PAD, y + 30, INNER, "Text reader");
     int x = word ? 84 : 0;
     if (word) {
         put(st, ROT_PART_READER, rot_area(PAD, y, 76, 28), word);
     }
-    put(st, now->state == ROT_TEXT_FAILED ? ROT_PART_WARNING : ROT_PART_NOTE, rot_area(PAD + x, y - 4, INNER - x, LINE),
-        note);
+    if (note) {
+        bool bad = now->state == ROT_TEXT_FAILED || now->state == ROT_TEXT_HIDDEN;
+        put(st, bad ? ROT_PART_WARNING : ROT_PART_NOTE, rot_area(PAD + x, y - 4, INNER - x, LINE), note);
+    }
     if (more) {
         put(st, ROT_PART_NOTE, rot_area(PAD + x, y + 14, INNER - x, LINE), more);
     }
-    return y + 44;
+    y += 42; /* The same height in every state, so that nothing below moves. */
+    for (size_t i = 0; i <= st->reader_count; i++) {
+        rot_shelf_box b = rot_area(PAD, y + (int)i * 30, INNER, 28);
+        rot_part *part = put(st, ROT_PART_CHOICE, b, i ? st->readers[i - 1].name : "Choose for me");
+        part->aside = i ? st->readers[i - 1].state : NULL;
+        part->setting = ROT_SET_READER;
+        part->value = (int)i;
+    }
+    y += ((int)st->reader_count + 1) * 30;
+    return y + 6;
 }
 
 static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
@@ -138,7 +172,7 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
         "Copies nothing until you press Copy picture.",
     };
     st->count = 0;
-    put(st, ROT_PART_BACK, rot_area(PAD, 10, 64, 26), "Back");
+    put(st, ROT_PART_BACK, rot_area(PAD, 10, 64, 26), st->alone ? "Close" : "Back");
     put(st, st->error ? ROT_PART_WARNING : ROT_PART_HEADING, rot_area(PAD + 72, 11, INNER - 72, LINE),
         st->error ? st->error : "Settings");
     int y = looks(st, HEAD - st->scroll);
@@ -155,9 +189,7 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
     choices(st, ROT_SET_COPY, rot_area(PAD, y, INNER, 28), copies, 4);
     put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), notes[rot_setting_value(st, cfg, ROT_SET_COPY)]);
     y = folders(st, cfg, y + 60);
-    if (st->reader_seen) {
-        y = reader(st, y);
-    }
+    y = reader(st, cfg, y);
     st->reach = y + st->scroll;
 }
 
@@ -242,7 +274,7 @@ static uint32_t chosen(rot_canvas *c, const rot_card_style *style) {
     if (c->m->colour_rgba) {
         return c->m->colour_rgba >> 8;
     }
-    const rot_shelf_thumb *thumb = rot_shelf_image(c->images, c->cpu, &c->m->items[0]);
+    const rot_shelf_thumb *thumb = c->m->count ? rot_shelf_image(c->images, c->cpu, &c->m->items[0]) : NULL;
     return thumb ? thumb->colour : ROT_SLATE;
 }
 
@@ -294,7 +326,8 @@ static void look(rot_canvas *c, const rot_part *part, bool on, const rot_card_st
 
 static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *style, uint32_t accent) {
     const rot_shelf_settings *st = c->m->settings;
-    bool on = rot_setting_value(st, c->m->shown, part->setting) == part->value;
+    bool on = part->setting == ROT_SET_LANGUAGES ? rot_settings_reads(c->m->shown, part->value)
+                                                 : rot_setting_value(st, c->m->shown, part->setting) == part->value;
     bool near =
         st->hover.kind == ROT_PART_CHOICE && st->hover.setting == part->setting && st->hover.value == part->value;
     if (part->setting == ROT_SET_SKIN) {
@@ -314,6 +347,11 @@ static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *st
         int x = part->value % 2 ? b.x + b.w - 16 - in : b.x + in,
             y = part->value > 1 ? b.y + b.h - 10 - down : b.y + down;
         rot_put(c, rot_area(x, y, 16, 10), UMBER_FILL, rot_paint(ink), 0);
+    } else if (part->aside) {
+        int split = b.w / 2;
+        words(c, rot_area(b.x + 8, b.y, split - 8, b.h), part->label, style->text, ink, false);
+        words(c, rot_area(b.x + split, b.y, b.w - split - 4, b.h), part->aside, style->text - 1,
+              on ? ink : style->quiet, true);
     } else {
         words(c, b, part->label, style->text, ink, true);
     }

@@ -994,11 +994,17 @@ static void card(const rot_skin *skin, rot_item *items) {
         bool extra = k % 2;
         const char *corner = corners[k / 2 % 4];
         int w = outputs[k / 24][0], h = outputs[k / 24][1];
-        rot_shelf_settings st = {.can_choose = extra, .reader_seen = extra, .home = "/home/someone"};
+        rot_shelf_reader readers[ROT_READERS];
+        for (size_t i = 0; i < ROT_READERS; i++) {
+            readers[i] = (rot_shelf_reader){.name = "A reader with a long name", .state = "Not installed, not Portuguese"};
+        }
+        rot_shelf_settings st = {.can_choose = extra, .readers = readers, .home = "/home/someone"};
+        st.reader_count = extra ? ROT_READERS : 0;
         st.reader = (rot_shelf_text_notice){
             .state = ROT_TEXT_OFFER, .license = "Apache-2.0", .terms = "Needs a one-time 39 MB download"};
         if (extra) {
             snprintf(cfg.output_dir, sizeof cfg.output_dir, "%0500d", 7);
+            snprintf(cfg.text_languages, sizeof cfg.text_languages, "pt,ja");
         }
         rot_shelf_model m = {.skin = skin,
                              .items = items,
@@ -1026,20 +1032,22 @@ static void card(const rot_skin *skin, rot_item *items) {
             assert(rot_shelf_hit(&l, own[0].x + own[0].w / 2, own[0].y + own[0].h / 2, &index) == ROT_SHELF_CLOSE);
         }
         draw_card(core, &l, &m, k % 3 ? 1.25f : 2);
-        uint64_t seen = 0;
+        bool seen[sizeof st.parts / sizeof *st.parts] = {0};
         size_t count = st.count;
-        for (int turn = 0; turn < 20; turn++) {
+        for (int turn = 0; turn < 40; turn++) {
             for (size_t i = 0; i < count; i++) {
                 rot_part part = st.parts[i];
                 if (part.kind < ROT_PART_BACK || reached(&st, &cfg, &l, part)) {
-                    seen |= UINT64_C(1) << i;
+                    seen[i] = true;
                 }
             }
             rot_settings_wheel(&st, 1);
             rot_shelf_arrange(&l, &m, w, h, corner);
             assert(st.scroll >= 0 && st.count == count);
         }
-        assert(seen == (UINT64_C(1) << count) - 1);
+        for (size_t i = 0; i < count; i++) {
+            assert(seen[i]);
+        }
         /* Used controls stay where they are when the pile beside them grows, and move clear afterwards. */
         rot_shelf_box before = l.panel;
         int width = l.surface_width;
@@ -1056,7 +1064,51 @@ static void card(const rot_skin *skin, rot_item *items) {
         bus.existing_scroll.x = l.panel.x + l.panel.w + (skin->card.blur ? skin->card.blur - 1 : skin->card.drop) - 1;
         assert(rot_shelf_overlap(&bus, &v, &l));
     }
+    /* Without a pile only the card is there, whether pictures exist or not. */
+    for (size_t k = 0; k < 24; k++) {
+        rot_config cfg = rot_config_default();
+        rot_shelf_settings st = {.alone = true, .home = "/home/someone"};
+        rot_shelf_model m = {.skin = skin,
+                             .items = items,
+                             .count = k % 2 ? 40 : 0,
+                             .expanded = true,
+                             .alone = true,
+                             .size = sizes[k / 8 % 3],
+                             .shown = &cfg,
+                             .settings = &st};
+        rot_shelf_layout l;
+        int w = k < 12 ? 500 : 1280, h = k < 12 ? 290 : 720;
+        rot_shelf_arrange(&l, &m, w, h, corners[k / 2 % 4]);
+        assert(!l.rows && l.panel.x >= 0 && l.panel.y >= 0 && l.panel.x + l.panel.w <= l.surface_width);
+        assert(l.surface_width <= w && l.surface_height <= h);
+        for (int y = 0; y < l.surface_height; y += 3) {
+            for (int x = 0; x < l.surface_width; x += 3) {
+                size_t index;
+                rot_shelf_action hit = rot_shelf_hit(&l, x, y, &index);
+                assert(hit == ROT_SHELF_NONE || hit == ROT_SHELF_PANEL);
+            }
+        }
+        draw_card(core, &l, &m, 1.25f);
+    }
     umber_close(core);
+}
+
+static void languages(void) {
+    rot_config cfg = rot_config_default();
+    snprintf(cfg.text_languages, sizeof cfg.text_languages, "JA, zh-Hant,en");
+    int count = 0;
+    for (int i = 0; rot_settings_language(i); i++) {
+        bool on = !strcmp(rot_settings_language(i), "Japanese") || !strcmp(rot_settings_language(i), "English");
+        assert(rot_settings_reads(&cfg, i) == on);
+        count++;
+    }
+    assert(count == 12 && !rot_settings_language(-1));
+    char others[12];
+    rot_settings_other_languages(&cfg, others, sizeof others);
+    assert(!strcmp(others, "zh-Hant"));
+    snprintf(cfg.text_languages, sizeof cfg.text_languages, "xx,en,a-tag-too-long,yy");
+    rot_settings_other_languages(&cfg, others, sizeof others);
+    assert(!strcmp(others, "xx, yy"));
 }
 
 static void saving(void) {
@@ -1064,7 +1116,7 @@ static void saving(void) {
     rot_config file = rot_config_default(), shown = file;
     st.saved = file;
     const char *key;
-    char value[512];
+    char value[1024];
     assert(!rot_settings_next(&st, &shown, &key, value, sizeof value));
     memcpy(shown.shelf_size, "small", 6);
     rot_settings_change(&st, ROT_SET_SIZE);
@@ -1110,6 +1162,8 @@ static void saving(void) {
         {.setting = ROT_SET_CORNER, .key = "shelf.corner", .value = "bottom-right"},
         {.setting = ROT_SET_COPY, .key = "capture.copy", .value = "auto"},
         {.setting = ROT_SET_FOLDER, .key = "output.directory", .value = ""},
+        {.setting = ROT_SET_LANGUAGES, .key = "text.languages", .value = ""},
+        {.setting = ROT_SET_READER, .key = "text.provider", .value = ""},
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         rot_settings_change(&st, cases[i].setting);
@@ -1178,6 +1232,7 @@ int main(void) {
     zones();
     picker();
     saving();
+    languages();
     extraction();
     palette();
     consent();

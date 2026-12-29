@@ -13,12 +13,14 @@
 
 #include "cli_signals.h"
 #include "cli_text.h"
+#include "shelf_settings.h"
 #include "text_provider.h"
 
 const char *rot_shelf_text_label(const rot_shelf_text *text) {
     switch (text->notice.state) {
     case ROT_TEXT_UNKNOWN:
     case ROT_TEXT_HIDDEN:
+    case ROT_TEXT_READER:
         return NULL;
     case ROT_TEXT_READY:
         return "Copy text";
@@ -43,16 +45,21 @@ static void update(void *user, const json_t *params) {
     }
 }
 
-static bool describe(provider_choice choice, rot_shelf_text_notice *note) {
+static bool name_reader(provider_choice choice, rot_shelf_text_notice *note) {
     const char *id = json_string_value(json_object_get(choice.manifest, "id"));
     const char *variant = json_string_value(json_object_get(choice.offer, "variant"));
+    int n = snprintf(note->pin, sizeof note->pin, "%s/%s", id, variant);
+    rot_text_name(choice, note->name, sizeof note->name);
+    return n > 0 && (size_t)n < sizeof note->pin;
+}
+
+static bool describe(provider_choice choice, rot_shelf_text_notice *note) {
     const char *license = json_string_value(json_object_get(choice.offer, "license"));
     json_t *size = json_object_get(choice.offer, "download_bytes");
     if (!license || !*license || !json_is_integer(size) || json_integer_value(size) < 0) {
         return false;
     }
-    int n = snprintf(note->pin, sizeof note->pin, "%s/%s", id, variant);
-    if (n <= 0 || (size_t)n >= sizeof note->pin) {
+    if (!name_reader(choice, note)) {
         return false;
     }
     char amount[64];
@@ -61,8 +68,31 @@ static bool describe(provider_choice choice, rot_shelf_text_notice *note) {
     }
     note->bytes = json_integer_value(size);
     memcpy(note->license, license, strlen(license) + 1);
-    n = snprintf(note->terms, sizeof note->terms, "Needs a one-time %s download", amount);
+    int n = snprintf(note->terms, sizeof note->terms, "Needs a one-time %s download", amount);
     return n > 0 && (size_t)n < sizeof note->terms;
+}
+
+static void name_missing(json_t *missing, char *out, size_t cap) {
+    size_t n = json_array_size(missing);
+    if (n == 1) {
+        snprintf(out, cap, "%s", rot_settings_language_name(json_string_value(json_array_get(missing, 0))));
+    } else if (n) {
+        snprintf(out, cap, "%zu languages", n);
+    }
+}
+
+static void tell(void *user, provider_choice choice, bool ready, json_t *missing) {
+    int fd = *(int *)user;
+    rot_shelf_text_notice note = {.state = ROT_TEXT_READER};
+    json_t *size = json_object_get(choice.offer, "download_bytes");
+    if (!name_reader(choice, &note)) {
+        return;
+    }
+    if (ready || !size || !rot_text_download(size, NULL, note.terms, sizeof note.terms)) {
+        snprintf(note.terms, sizeof note.terms, ready ? "Installed" : "Not installed");
+    }
+    name_missing(missing, note.lacks, sizeof note.lacks);
+    send(fd, &note, sizeof note, MSG_NOSIGNAL);
 }
 
 static bool probe_or_enable(const rot_config *cfg, const rot_shelf_text *text, int fd, rot_shelf_text_notice *note) {
@@ -72,18 +102,28 @@ static bool probe_or_enable(const rot_config *cfg, const rot_shelf_text *text, i
     provider_choice choice;
     bool ok = false;
     const char *pin = cfg->text_provider;
+    if (text->survey && catalog && languages && !text->install) {
+        rot_text_survey(catalog, languages, tell, &fd);
+        send(fd, &(rot_shelf_text_notice){.state = ROT_TEXT_READER}, sizeof *note, MSG_NOSIGNAL);
+    }
+    json_t *wanted = json_copy(languages);
     if (catalog && languages && rot_text_choose(catalog, pin, languages, &choice)) {
         if (rot_text_ready(catalog, pin, languages, &choice)) {
             note->state = ROT_TEXT_READY;
+            name_reader(choice, note);
             ok = true;
-        } else if (cfg->text_ask_download && describe(choice, note)) {
+        } else if ((cfg->text_ask_download || text->survey) && describe(choice, note)) {
             if (!*text->pending && !text->install) {
                 note->state = ROT_TEXT_OFFER;
             } else if (rot_shelf_same_offer(note, &text->notice)) {
                 ok = rot_text_enable(choice, update, &fd);
             }
         }
+        json_t *missing = rot_text_missing(choice, wanted);
+        name_missing(missing, note->lacks, sizeof note->lacks);
+        json_decref(missing);
     }
+    json_decref(wanted);
     json_decref(languages);
     json_decref(catalog);
     rot_sig_close();
@@ -132,6 +172,7 @@ void rot_shelf_text_start(rot_shelf_text *text, const rot_config *cfg) {
     if (!pid) {
         worker(cfg, text, fds[1]);
     }
+    text->asked = *text->pending || text->install;
     close(fds[1]);
     if (pid < 0) {
         close(fds[0]);
@@ -152,7 +193,19 @@ void rot_shelf_text_receive(rot_shelf_text *text) {
     rot_shelf_text_notice note;
     ssize_t n = recv(text->fd, &note, sizeof note, MSG_DONTWAIT);
     if (n == sizeof note) {
-        text->notice = note;
+        if (note.state != ROT_TEXT_READER) {
+            text->notice = note;
+        } else if (!*note.pin) {
+            memcpy(text->readers, text->heard, sizeof text->readers);
+            text->reader_count = text->heard_count;
+            text->heard_count = 0;
+        } else if (text->heard_count < ROT_READERS) {
+            rot_shelf_reader *reader = &text->heard[text->heard_count++];
+            memcpy(reader->pin, note.pin, sizeof reader->pin);
+            memcpy(reader->name, note.name, sizeof reader->name);
+            snprintf(reader->state, sizeof reader->state, *note.lacks ? "%.20s, not %.31s" : "%.20s", note.terms,
+                     note.lacks);
+        }
         return;
     }
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
@@ -166,6 +219,22 @@ void rot_shelf_text_receive(rot_shelf_text *text) {
     while (waitpid(text->pid, NULL, 0) < 0 && errno == EINTR) {
     }
     text->pid = 0;
+}
+
+void rot_shelf_text_reset(rot_shelf_text *text) {
+    if (text->notice.state == ROT_TEXT_BUSY || *text->pending || text->install) {
+        return;
+    }
+    if (text->fd >= 0) {
+        kill(text->pid, SIGKILL);
+        close(text->fd);
+        text->fd = -1;
+        while (waitpid(text->pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+        text->pid = 0;
+    }
+    text->notice = (rot_shelf_text_notice){0};
+    text->heard_count = 0;
 }
 
 void rot_shelf_text_close(rot_shelf_text *text) {

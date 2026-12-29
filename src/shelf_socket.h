@@ -15,6 +15,7 @@ typedef enum rot_shelf_op {
     ROT_SHELF_SHOW,
     ROT_SHELF_REFRESH,
     ROT_SHELF_SNIP,
+    ROT_SHELF_CONFIGURE,
 } rot_shelf_op;
 
 typedef struct rot_shelf_message {
@@ -43,6 +44,7 @@ typedef struct rot_shelf_bus {
     rot_rect existing_scroll;
     rot_shelf_arrival arrival; /* What the last message brought, until its reader takes the image. */
     bool hidden, refresh, snip;
+    bool pile, configure; /* What a message asked to see. */
 } rot_shelf_bus;
 
 /* Hold the returned descriptor until capture ends. Pass the selection descriptor

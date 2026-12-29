@@ -61,7 +61,7 @@ Your screenshot joins a pile in the bottom right corner. Drag the pile into a me
 
 <p align="center"><img src="docs/images/pile.webp" width="900" alt="Three pictures above the pile, each with a stripe in one of its own colours. The stripe of the middle one is open and holds Scroll, Copy picture, Save and Remove. Another Scroll button stands below the article."></p>
 
-The stripes take their colours from your pictures. Click the sliders beside the pile to pick another look, colour, size or corner.
+The stripes take their colours from your pictures. Click the sliders beside the pile, or run `rotulus settings`, to pick another look, colour, size or corner, and the languages and reader for text.
 
 Click **Scroll** on the card or beside the box, where the button appears for five seconds if there’s room. Scrolling starts with a fresh view of the same region. If the view still matches, the finished picture replaces the first one.
 

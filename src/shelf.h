@@ -6,6 +6,8 @@
 
 bool rot_shelf_thumbnail(rot_row_source src, rot_image *out);
 void rot_shelf_publish(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview);
+/* Opens the settings card, in the pile if one is open, and returns when it can be seen. */
+int rot_cmd_settings(const rot_cli_opts *opts, const rot_config *cfg);
 int rot_cmd_shelf(const rot_cli_opts *opts, const rot_config *cfg);
 
 #endif

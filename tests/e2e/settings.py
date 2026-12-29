@@ -219,6 +219,13 @@ def check_folder(p):
     saved("output.directory", "")
 
 
+def same(got, clean, what):
+    if got != clean:
+        Path("clean.png").write_bytes(clean)
+        Path("got.png").write_bytes(got)
+        raise AssertionError((what, Path("wait").read_text()))
+
+
 def check_capture(p, w, h):
     rot("config", "set", "shelf.skin", SKIN)
     region = f"{w-700},0 420x{h}"
@@ -240,11 +247,11 @@ def check_capture(p, w, h):
     time.sleep(0.6)
     assert "Copy picture" not in Path("labels").read_text().splitlines()
     seen = [plain(r) for r in beside]
-    assert picture(region) == clean, ("the card reached the picture", Path("wait").read_text())
+    same(picture(region), clean, "the card reached the picture")
     until(lambda: place("Settings"), "card after a capture")
     press(p, "Large")
     saved("shelf.size", "large")
-    assert picture(region) == clean, "the large pile reached the picture"
+    same(picture(region), clean, "the large pile reached the picture")
     press(p, "Medium")
     saved("shelf.size", "medium")
     lock = subprocess.Popen(["flock", CONFIG.parent, "cat"], stdin=subprocess.PIPE)
@@ -308,15 +315,88 @@ def check_small(p, w, h):
         time.sleep(0.02)
     time.sleep(0.3)
     shot("small-bottom")
-    press(p, "In Screenshots")
-    saved("output.directory", os.environ["HOME"] + "/Pictures/Screenshots")
-    for name in ("Back", "Medium", "In Screenshots"):
+    press(p, "Arabic")
+    saved("text.languages", "ar")
+    for name in ("Back", "Arabic"):
         x, y = place(name)
         left, top, width, height = layer()
-        if name != "Medium":
-            assert left <= x < left + width and top <= y < top + height, name
+        assert left <= x < left + width and top <= y < top + height, name
     clear()
     print(f"{SKIN}: every row of the card is reached on {w}x{h}")
+
+
+def down(p):
+    """Scroll the card to its end."""
+    x, y = until(lambda: place("Settings"), "no card")
+    move(p, int(x), int(y + 80))
+    for _ in range(40):
+        p.event(3, 0, 15 << 8)
+        time.sleep(0.02)
+    time.sleep(0.3)
+
+
+def opened(what):
+    began = time.monotonic()
+    rot("settings")
+    print(f"settings {what} after {1000 * (time.monotonic() - began):.0f} ms")
+    assert layer() and place("Settings"), "the command returned before the card was there"
+
+
+def check_alone(p, w, h):
+    rot("config", "set", "shelf.skin", SKIN)
+    opened("opened without a picture")
+    first = pid()
+    time.sleep(0.3)
+    shot("alone")
+    assert place("Close") and not place("Back")
+    opened("found the open card")
+    assert pid() == first
+    press(p, "Small")
+    saved("shelf.size", "small")
+    press(p, "Medium")
+    saved("shelf.size", "medium")
+    time.sleep(1)
+    shelf.check_idle()
+    region = f"{w-500},0 500x{h}"
+    press(p, "Close")
+    until(lambda: not pid(), "the card stayed")
+    time.sleep(0.4)
+    clean = plain(region)
+    # Pictures from before do not bring the pile along, and a new one does.
+    snip("40,60 320x240")
+    until(pid, "pile")
+    os.kill(pid(), 15)
+    until(lambda: not pid(), "old shelf")
+    opened("opened beside older pictures")
+    time.sleep(0.3)
+    assert "Copy picture" not in Path("labels").read_text().splitlines()
+    same(plain(region), clean, "the card alone reached a picture")
+    assert place("Close")
+    snip("400,60 320x240")
+    until(lambda: place("Back"), "the pile did not come with the new picture")
+    shot("joined")
+    press(p, "Back")
+    until(lambda: not place("Settings"), "Back")
+    assert pid(), "the pile left with the card"
+    move(p, 5, h // 2)
+    opened("opened in the pile at rest")
+    assert place("Back")
+    clear()
+    second = lambda: b"rotulus-shelf," in ctl("layers").partition(b"Monitor second:")[2].split(b"Monitor ")[0]
+    ctl("eval", f'hl.monitor({{output="second",mode="1280x720@60",position="{w}x0",scale=1}})')
+    ctl("output", "create", "headless", "second")
+    time.sleep(0.6)
+    for name in ["second", "WAYLAND-1"]:
+        ctl("dispatch", f'hl.dsp.focus({{monitor="{name}"}})')
+        time.sleep(0.2)
+        opened("opened on " + name)
+        assert second() == (name == "second"), "the card is not on the screen in use"
+        os.kill(pid(), 15)
+        until(lambda: not pid(), "the card stayed")
+    ctl("output", "remove", "second")
+    broken = subprocess.run(["./rotulus", "settings"], env=dict(os.environ, WAYLAND_DISPLAY="none"), stderr=subprocess.PIPE)
+    assert broken.returncode == 2 and b"cannot show the settings" in broken.stderr, broken
+    print(f"{SKIN} scale {SCALE}: the card opens alone, in the pile and with a clear refusal")
 
 
 def check_reader(p, w, h):
@@ -327,25 +407,66 @@ def check_reader(p, w, h):
     shutil.copyfile("tests/text_fake.py", program)
     program.chmod(0o700)
     offer = dict(method="text-recognition/1", variant="book", network="none", billing="free", inputs=["image/png"])
-    offer |= dict(languages=["zh"], features=[], download_bytes=38962707, license="MIT")
+    offer |= dict(languages=["en", "zh"], features=[], download_bytes=38962707, license="MIT")
     manifest = dict(schema="provider/1", id="local", name="Local", argv=[str(program)], offers=[offer])
+    other = dict(offer, variant="plain", languages=["en"], download_bytes=0)
+    (directory / "other.json").write_text(json.dumps(dict(manifest, id="other", name="Other", offers=[other])))
     (directory / "local.json").write_text(json.dumps(manifest))
     os.environ.update(TEXT_DELAY="1", TEXT_LARGE="1")
     pictures()
     open_pile(p, w, h)
     time.sleep(0.6)
     open_card(p, w, h, SKIN)
+    down(p)
+    press(p, "Local")
+    saved("text.provider", "local/book")
     until(lambda: place("Licence: MIT"), "offer")
     shot("reader-offer")
     press(p, "Install")
     until(lambda: place("12 of 39 MB"), "progress")
     shot("reader-progress")
-    until(lambda: place("Installed. Copy text is now on every picture."), "installed", 8)
+    until(lambda: place("Ready, with Local."), "installed", 8)
+    until(lambda: not place("39 MB"), "the list still offers the download")
     shot("reader-installed")
     calls = (Path.home() / "calls").read_text()
     assert calls.count("enable") == 1 and "serve" not in calls, calls
-    clear()
+    press(p, "Choose for me")
+    saved("text.provider", "")
+    # A choice made elsewhere arrives when the card is asked for again, and a tag without a button stays.
+    rot("config", "set", "text.languages", "zh-Hant")
+    rot("settings")
+    until(lambda: place("Also in the file: zh-Hant"), "other tag")
+    press(p, "English")
+    saved("text.languages", "zh-Hant,en")
+    rot("config", "set", "text.languages", "")
+    rot("settings")
+    until(lambda: place("With none chosen, the reader decides."), "no languages")
     print("text reader installed from the card without reading a picture")
+    for name, value, reader in [
+        ("English", "en", "Installed"),
+        ("Chinese", "en,zh", "Installed, not Chinese"),
+        ("English", "zh", None),
+        ("Greek", "zh,el", None),
+    ]:
+        press(p, name)
+        saved("text.languages", value)
+        time.sleep(0.6)
+        down(p)  # A longer list goes on below the edge of the card.
+        until(lambda: place("Local"), "no reader")
+        until(lambda: bool(place("Other")) == bool(reader), "the readers do not follow the languages")
+        assert not reader or place(reader), reader
+    until(lambda: place("It does not know Greek."), "no word of what is left out")
+    shot("reader-partly")
+    press(p, "Chinese")
+    saved("text.languages", "el")
+    until(lambda: place("No text reader knows these languages."), "no warning")
+    shot("reader-none")
+    press(p, "Chinese")
+    press(p, "Greek")
+    saved("text.languages", "zh")
+    until(lambda: place("Ready, with Local."), "ready again")
+    clear()
+    print("languages chosen in order, and only the readers that know them are offered")
 
 
 def main():
@@ -355,7 +476,7 @@ def main():
     assert client.stdout.readline().startswith(b"READY")
     w, h = output(*MODE, SCALE)
     p = Drag(w, h)
-    dict(choices=check_choices, capture=check_capture, small=check_small, reader=check_reader)[part](p, w, h)
+    dict(choices=check_choices, capture=check_capture, small=check_small, reader=check_reader, alone=check_alone)[part](p, w, h)
     client.kill()
 
 

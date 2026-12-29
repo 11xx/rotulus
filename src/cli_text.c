@@ -203,7 +203,7 @@ static bool output(const rot_cli_opts *opts, json_t *result) {
 static bool run(const rot_cli_opts *opts, const rot_config *cfg, const rot_item *snip, json_t *catalog, json_t *refused,
                 json_t *languages, const char *pin) {
     if (opts->providers) {
-        return rot_text_list(catalog, refused, pin, opts->print_json);
+        return rot_text_list(catalog, refused, pin, languages, opts->print_json);
     }
     provider_choice choice;
     if (!rot_text_choose(catalog, pin, languages, &choice)) {

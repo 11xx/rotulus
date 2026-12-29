@@ -311,7 +311,9 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     snprintf(c.title, sizeof c.title, "%s shot%s", c.number, m->count == 1 ? "" : "s");
     snprintf(c.hint, sizeof c.hint, m->count == 1 ? "Drag to take this picture" : "Drag the pile to take all %s",
              c.number);
-    l->skin->draw(&c);
+    if (!m->alone || l->skin->card.glass) {
+        l->skin->draw(&c);
+    }
     if (l->hint.w) {
         l->skin->caption(&c, m->departure);
     }

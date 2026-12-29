@@ -26,7 +26,7 @@ static bool contains(json_t *languages, const char *tag) {
     return false;
 }
 
-bool rot_text_choose(json_t *catalog, const char *pin, json_t *languages, provider_choice *choice) {
+static bool choose(json_t *catalog, const char *pin, json_t *languages, provider_choice *choice, bool quiet) {
     json_t *empty = json_array();
     const char *selected = *pin ? pin : NULL;
     bool found = provider_select(catalog, PROVIDER_TEXT, languages, empty, selected, choice);
@@ -41,18 +41,24 @@ bool rot_text_choose(json_t *catalog, const char *pin, json_t *languages, provid
                 if (contains(coverage, lang)) {
                     i++;
                 } else {
-                    fprintf(stderr, "rotulus: %s/%s leaves out %s\n", field(choice->manifest, "id"),
-                            field(choice->offer, "variant"), lang);
+                    if (!quiet) {
+                        fprintf(stderr, "rotulus: %s/%s leaves out %s\n", field(choice->manifest, "id"),
+                                field(choice->offer, "variant"), lang);
+                    }
                     json_array_remove(languages, i);
                 }
             }
         }
     }
     json_decref(empty);
-    if (!found) {
+    if (!found && !quiet) {
         fprintf(stderr, "rotulus: no matching text provider (see rotulus text --providers)\n");
     }
     return found;
+}
+
+bool rot_text_choose(json_t *catalog, const char *pin, json_t *languages, provider_choice *choice) {
+    return choose(catalog, pin, languages, choice, false);
 }
 
 static json_int_t rounded(json_int_t bytes, json_int_t unit) {
@@ -185,6 +191,59 @@ static bool ready(provider_choice choice, json_t *languages) {
     return ok;
 }
 
+void rot_text_name(provider_choice choice, char *out, size_t capacity) {
+    bool several = json_array_size(json_object_get(choice.manifest, "offers")) > 1;
+    snprintf(out, capacity, "%s%s%s", field(choice.manifest, "name"), several ? " " : "",
+             several ? field(choice.offer, "variant") : "");
+}
+
+json_t *rot_text_missing(provider_choice choice, json_t *languages) {
+    json_t *missing = json_array(), *known = json_object_get(choice.offer, "languages");
+    size_t i;
+    json_t *lang;
+    json_array_foreach(languages, i, lang) {
+        if (!contains(known, json_string_value(lang))) {
+            json_array_append(missing, lang);
+        }
+    }
+    return missing;
+}
+
+void rot_text_survey(json_t *catalog, json_t *languages, rot_text_seen *seen, void *user) {
+    json_t *empty = json_array(), *first = json_array();
+    if (json_array_size(languages)) {
+        json_array_append(first, json_array_get(languages, 0));
+    }
+    const char *id;
+    json_t *manifest;
+    json_object_foreach(catalog, id, manifest) {
+        size_t i;
+        json_t *offer;
+        json_array_foreach(json_object_get(manifest, "offers"), i, offer) {
+            char pin[258];
+            int n = snprintf(pin, sizeof pin, "%s/%s", id, field(offer, "variant"));
+            provider_choice choice;
+            if (n <= 0 || (size_t)n >= sizeof pin || strcmp(field(offer, "network"), "none") ||
+                !provider_select(catalog, PROVIDER_TEXT, first, empty, pin, &choice)) {
+                continue;
+            }
+            json_t *missing = rot_text_missing(choice, languages), *kept = json_array();
+            size_t k;
+            json_t *lang;
+            json_array_foreach(languages, k, lang) {
+                if (!contains(missing, json_string_value(lang))) {
+                    json_array_append(kept, lang);
+                }
+            }
+            seen(user, choice, ready(choice, kept), missing);
+            json_decref(kept);
+            json_decref(missing);
+        }
+    }
+    json_decref(first);
+    json_decref(empty);
+}
+
 bool rot_text_ready(json_t *catalog, const char *pin, json_t *languages, provider_choice *choice) {
     if (ready(*choice, languages)) {
         return true;
@@ -274,7 +333,21 @@ static void print_offer(const char *id, json_t *offer) {
     putchar('\n');
 }
 
-bool rot_text_list(json_t *catalog, json_t *refused, const char *pin, bool as_json) {
+/* What a reading uses now: {"provider", "variant"}, or null. */
+static json_t *selected(json_t *catalog, const char *pin, json_t *languages) {
+    json_t *wanted = json_copy(languages);
+    provider_choice choice;
+    bool found = choose(catalog, pin, wanted, &choice, true);
+    if (found) {
+        rot_text_ready(catalog, pin, wanted, &choice);
+    }
+    json_decref(wanted);
+    return found ? json_pack("{s:s,s:s}", "provider", field(choice.manifest, "id"), "variant",
+                             field(choice.offer, "variant"))
+                 : json_null();
+}
+
+bool rot_text_list(json_t *catalog, json_t *refused, const char *pin, json_t *languages, bool as_json) {
     json_t *list = json_array();
     const char *id;
     json_t *manifest;
@@ -307,7 +380,8 @@ bool rot_text_list(json_t *catalog, json_t *refused, const char *pin, bool as_js
         json_array_append_new(list, entry);
     }
     if (as_json) {
-        json_t *report = json_pack("{s:o,s:O}", "providers", list, "refused", refused);
+        json_t *report = json_pack("{s:o,s:O,s:o}", "providers", list, "refused", refused, "selected",
+                                   selected(catalog, pin, languages));
         bool ok = json_dumpf(report, stdout, JSON_COMPACT) == 0 && putchar('\n') != EOF;
         json_decref(report);
         return ok;

@@ -195,7 +195,8 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     size_t first = m->first < m->count ? m->first : 0;
     int used = s->start;
     int available = height - s->start - s->tail;
-    while (m->expanded && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS && l->rows < m->count) {
+    while (m->expanded && !m->alone && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS &&
+           l->rows < m->count) {
         bool backfill = first + l->rows == m->count;
         size_t i = backfill ? first - 1 : first + l->rows;
         rot_shelf_box b = shape(&m->items[i], s->card_width, available);
@@ -237,6 +238,10 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         actions(l, m);
     }
     s->layout(l, m);
+    if (m->alone) {
+        memset(l->pile, 0, sizeof l->pile);
+        l->badge = l->close = (rot_shelf_box){0};
+    }
     if (!l->rows) {
         l->settings = (rot_shelf_box){0};
     } else if (!l->settings.w) {

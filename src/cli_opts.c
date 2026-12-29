@@ -32,13 +32,14 @@ enum {
     CMD_CONFIG = 1U << 9,
     CMD_TEXT = 1U << 10,
     CMD_SHELF = 1U << 11,
+    CMD_SETTINGS = 1U << 12,
 };
 
 #define CMD_CAPTURE (CMD_SHOT | CMD_SCROLL)
 #define CMD_PICTURE (CMD_SNIP | CMD_SHOT)
 #define CMD_ALL                                                                                                        \
     (CMD_SHOT | CMD_SCROLL | CMD_FINISH | CMD_CANCEL | CMD_STATUS | CMD_UNMARK | CMD_DOCTOR | CMD_SNIP | CMD_RECENT |  \
-     CMD_CONFIG | CMD_TEXT | CMD_SHELF)
+     CMD_CONFIG | CMD_TEXT | CMD_SHELF | CMD_SETTINGS)
 
 typedef enum opt_id {
     OPT_CONFIG = 0,
@@ -140,6 +141,7 @@ void rot_cli_print_usage(void) {
          "  rotulus shot                 take a picture without offering Scroll or finishing a scroll\n"
          "  rotulus text [ID|FILE]       read text from a recent picture or PNG (default last)\n"
          "  rotulus shelf                reopen the corner pile of recent pictures\n"
+         "  rotulus settings             open the settings card\n"
          "  rotulus recent list          list temporary pictures, newest first\n"
          "  rotulus finish               finish the active scroll capture and save the picture\n"
          "  rotulus cancel               discard the active scroll capture\n"
@@ -342,6 +344,9 @@ static uint32_t command_bit(const char *cmd) {
     }
     if (!strcmp(cmd, "shelf")) {
         return CMD_SHELF;
+    }
+    if (!strcmp(cmd, "settings")) {
+        return CMD_SETTINGS;
     }
     if (!strcmp(cmd, "snip")) {
         return CMD_SNIP;

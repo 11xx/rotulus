@@ -18,9 +18,11 @@ typedef enum rot_setting {
     ROT_SET_CORNER,
     ROT_SET_COPY,
     ROT_SET_FOLDER,
+    ROT_SET_LANGUAGES,
+    ROT_SET_READER,
 } rot_setting;
 
-enum { ROT_SETTING_COUNT = ROT_SET_FOLDER + 1 };
+enum { ROT_SETTING_COUNT = ROT_SET_READER + 1 };
 
 typedef enum rot_part_kind {
     ROT_PART_NONE,
@@ -39,7 +41,7 @@ typedef struct rot_part {
     rot_part_kind kind;
     rot_setting setting;
     int value;
-    const char *label;
+    const char *label, *aside; /* Smaller words at the right end of a choice. */
     rot_shelf_box box;
 } rot_part;
 
@@ -49,13 +51,16 @@ typedef struct rot_shelf_settings {
     int scroll, reach; /* Card units above the visible rows, and the most there can be. */
     float fit; /* Surface pixels for each card unit. */
     rot_shelf_box body;
-    rot_part parts[48], hover, pressed;
+    rot_part parts[80], hover, pressed;
     size_t count;
     rot_hsv hue;
     const char *home, *error;
     rot_shelf_text_notice reader;
-    bool reader_seen, can_choose;
-    char keep[32], folder[512], offer[256];
+    const rot_shelf_reader *readers;
+    size_t reader_count;
+    bool ask_readers; /* A choice was made that changes what they answer. */
+    bool can_choose, alone; /* ALONE is the card without a pile. */
+    char keep[32], folder[512], offer[256], others[80], lacks[64];
     rot_config saved; /* The file as last read. */
     uint32_t pending; /* Settings shown but not yet sent, one bit each. */
     bool saving;
@@ -82,6 +87,13 @@ rot_part_kind rot_settings_pointer(rot_shelf_settings *st, rot_config *shown, co
                                    rot_panel_event event, int x, int y);
 /* The pointer was taken away. A colour being dragged stays as it is shown. */
 void rot_settings_leave(rot_shelf_settings *st);
+/* A language that the card offers, or NULL past the last. */
+const char *rot_settings_language(int index);
+/* The tags in the settings file that the card has no button for. */
+void rot_settings_other_languages(const rot_config *cfg, char *out, size_t cap);
+/* The name of a tag, or the tag itself. */
+const char *rot_settings_language_name(const char *tag);
+bool rot_settings_reads(const rot_config *cfg, int index);
 int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_setting setting);
 
 /* Saving. SHOWN always equals the file plus the settings not yet confirmed. */

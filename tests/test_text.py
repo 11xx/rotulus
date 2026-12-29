@@ -77,7 +77,7 @@ def test(home):
     assert "requires --provider" in run("text", "--enable", "away/net", code=2).stderr
     listing = json.loads(run("text", "--providers", "--json").stdout)
     assert "schema" in listing["refused"][str(directory / "bad.json")]
-    assert listing["providers"][0]["offers"][0]["state"] == "unchecked"
+    assert listing["providers"][0]["offers"][0]["state"] == "unchecked" and listing["selected"] is None
     assert not calls.exists()
 
     add("local", [offer("book", ["zh", "en"]), offer("east", ["ja", "zh", "en"])])
@@ -86,6 +86,12 @@ def test(home):
     message = run("text", source, code=2).stderr
     assert len(message.splitlines()) == 1 and "rotulus text --enable local/book" in message
     assert not (home / "book").exists() and "away" not in calls.read_text()
+    selected = lambda *more: json.loads(run("text", "--providers", "--json", *more).stdout)["selected"]
+    assert selected() == dict(provider="local", variant="book")
+    run("config", "set", "text.languages", "zh")
+    assert selected() == dict(provider="local", variant="east")
+    run("config", "set", "text.languages", "")
+    assert selected("--provider", "local/east") == dict(provider="local", variant="east")
     # The default stays explicit without a language. For a requested language a ready sibling can answer.
     ready = json.loads(run("text", source, "--lang", "zh", "--json").stdout)
     assert ready["provider"]["variant"] == "east" and ready["requested"] == ["zh"]

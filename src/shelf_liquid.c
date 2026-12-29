@@ -72,6 +72,9 @@ static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     static const float pile[] = {-2, 5, -9}, rows[] = {-1, 2, 1, -2};
     material(c);
+    if (c->m->alone) {
+        return;
+    }
     rot_shelf_box top = rot_place(l, 27, 24, 150, 100);
     for (size_t i = c->m->count < 3 ? c->m->count : 3; i-- > 0;) {
         if (i != 1) {
