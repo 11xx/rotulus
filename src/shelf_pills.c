@@ -9,8 +9,8 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     }
     l->badge = rot_place(l, 16, 120, m->count < 100 ? 32 : 58, 32);
     if (l->rows) {
-        l->close = rot_place(l, 182, 88, 32, 32);
-        l->settings = rot_place(l, 182, 50, 32, 32);
+        l->close = rot_place(l, 182, 50, 32, 32);
+        l->settings = rot_place(l, 182, 88, 32, 32);
         l->hint = rot_place(l, 224, 69, 224, 32);
     }
 }

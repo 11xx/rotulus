@@ -13,8 +13,8 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->badge = rot_place(l, 38, 34, 52, 52);
     /* These two wait for the sample, because it cannot see beneath them once they are drawn. */
     if (l->rows && !m->sampling) {
-        l->close = rot_place(l, 197, 84, 36, 36);
-        l->settings = rot_place(l, 197, 42, 36, 36);
+        l->close = rot_place(l, 197, 42, 36, 36);
+        l->settings = rot_place(l, 197, 84, 36, 36);
         l->hint = rot_place(l, 243, 58, 222, 46);
     }
     if (l->terms.w > 320) {

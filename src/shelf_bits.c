@@ -12,8 +12,8 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     for (int i = 0; i < 3 && (size_t)i < m->count; i++) {
         l->pile[i] = rot_place(l, 25 + 6 * i, 22 + 6 * i, 154, 126);
     }
-    l->close = rot_place(l, 201, 94, 30, 30);
-    l->settings = rot_place(l, 201, 58, 30, 30);
+    l->close = rot_place(l, 201, 58, 30, 30);
+    l->settings = rot_place(l, 201, 94, 30, 30);
     l->hint = rot_place(l, 243, 74, 226, 34);
 }
 

@@ -94,8 +94,8 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     if (!l->rows) {
         return;
     }
-    l->close = rot_place(l, x + w + stripes, 94, 30, 30);
-    l->settings = rot_place(l, x + w + stripes, 64, 30, 30);
+    l->close = rot_place(l, x + w + stripes, 64, 30, 30);
+    l->settings = rot_place(l, x + w + stripes, 94, 30, 30);
     l->hint = rot_place(l, x + w + stripes, 24, 152, 30);
     for (size_t i = 0; i < l->rows; i++) {
         rot_shelf_box *b = &l->cards[i];
