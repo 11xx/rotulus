@@ -101,6 +101,14 @@ static void draw(rot_canvas *c) {
     int hidden = l->rows ? (int)((float)(s.h - 107) * (1 - open)) : 0;
     s.y += l->top ? 0 : hidden;
     s.h -= hidden;
+    /* The pictures that follow a scroll that is carried are loose slips. */
+    for (size_t i = rot_sheets(c, 1); i-- > 1;) {
+        rot_shelf_box b = rot_area(s.x + 13, l->top ? 55 : l->height - 135, s.w - 26, 80);
+        rot_carry_sheet(c, i);
+        slip(c, rot_expand(b, 5));
+        rot_draw_picture(c, i, b, 0, false);
+    }
+    rot_carry_none(c);
     rot_shadow(c, s, 0, 4, 16, 0x69000000U);
     if (l->rows) {
         actions(c);

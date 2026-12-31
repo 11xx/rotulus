@@ -833,7 +833,7 @@ void rot_settings_draw(rot_canvas *c) {
     c->clip[1] += (int)top;
     c->clip[8] += (int)left;
     c->clip[9] += (int)top;
-    if (c->m->carried) {
+    if (c->m->carried && c->m->carried->carried) {
         guides(c, c->m->carried, style, unit);
     }
     const rot_shelf_settings *st = c->m->settings;

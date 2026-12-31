@@ -51,12 +51,11 @@ static void draw(rot_canvas *c) {
         rot_sheen(c, index, rot_expand(l->cards[i], -3), 6);
     }
     rot_carry_none(c);
-    for (size_t i = m->count < 3 ? m->count : 3; i-- > 0;) {
-        if (!i) {
-            rot_carry_newest(c);
-        }
-        rot_shadow(c, l->pile[i], 8, 3, 10, 0x79000000U);
-        rot_draw_card(c, i, l->pile[i], (rot_card){.radius = 8, .degrees = angles[i], .place = ROT_CARD_PILE});
+    for (size_t i = rot_sheets(c, 3); i-- > 0;) {
+        size_t at = i < 2 ? i : 2;
+        rot_carry_sheet(c, i);
+        rot_shadow(c, l->pile[at], 8, 3, 10, 0x79000000U);
+        rot_draw_card(c, i, l->pile[at], (rot_card){.radius = 8, .degrees = angles[at], .place = ROT_CARD_PILE});
     }
     rot_carry_none(c);
     rot_put(c, l->badge, UMBER_FILL, blue, 16);

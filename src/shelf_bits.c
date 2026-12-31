@@ -62,6 +62,13 @@ static void plate(rot_canvas *c, rot_shelf_box b, int line) {
     rot_put(c, b, UMBER_BORDER, black, 0)->p[0] = (float)line * c->scale;
 }
 
+/* The bar at the top of a window. */
+static void stripes(rot_canvas *c, rot_shelf_box w) {
+    for (int i = 0; i < 5; i++) {
+        rot_put(c, rot_area(w.x + 5, w.y + 5 + i * 3, w.w - 10, 1), UMBER_FILL, black, 0);
+    }
+}
+
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
     rot_shelf_box w = l->pile[0];
@@ -72,16 +79,18 @@ static void draw(rot_canvas *c) {
         rot_draw_picture(c, l->first + i, l->cards[i], 0, !active);
     }
     rot_carry_none(c);
-    for (int i = 2; i > 0; i--) {
-        if (l->pile[i].w) {
-            rot_put(c, l->pile[i], UMBER_FILL, white, 0);
-            rot_put(c, l->pile[i], UMBER_BORDER, black, 0)->p[0] = 2 * c->scale;
+    for (size_t i = rot_sheets(c, 3); i-- > 1;) {
+        rot_shelf_box sheet = l->pile[i < 2 ? i : 2];
+        rot_carry_sheet(c, i);
+        rot_put(c, sheet, UMBER_FILL, white, 0);
+        rot_put(c, sheet, UMBER_BORDER, black, 0)->p[0] = 2 * c->scale;
+        if (c->m->moves && c->m->moves->trailing) {
+            stripes(c, sheet);
         }
     }
+    rot_carry_none(c);
     plate(c, w, 2);
-    for (int i = 0; i < 5; i++) {
-        rot_put(c, rot_area(w.x + 5, w.y + 5 + i * 3, w.w - 10, 1), UMBER_FILL, black, 0);
-    }
+    stripes(c, w);
     int tw = c->m->count >= 100 ? 94 : c->m->count >= 10 ? 76 : 64;
     rot_shelf_box title = rot_area(w.x + 83 - tw / 2, w.y + 2, tw, 20);
     rot_put(c, title, UMBER_FILL, white, 0);

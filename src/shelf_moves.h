@@ -7,6 +7,9 @@
 /* Where the pile is drawn while it is on its way to its layout. The layout itself changes at once, and the pointer
  * always meets that, so nothing ever waits for a movement. Every value approaches its aim by the same share in the same
  * time, which needs no plan and turns around at any moment. Distances are layout units. */
+/* How many pictures follow a pile that is carried. */
+enum { ROT_TRAIL = 7 };
+
 typedef struct rot_shelf_moves {
     int64_t last; /* the last step, or 0 at rest */
     int64_t next; /* when to draw again at the latest, or 0 at rest */
@@ -21,6 +24,9 @@ typedef struct rot_shelf_moves {
     float slide_x, slide_y; /* what the pile still lacks to a new place, in surface pixels, with the card open */
     int home_x, home_y;
     bool homed; /* they are known */
+    float trail[ROT_TRAIL][2]; /* how far each picture is behind the pile, in surface pixels, the nearest first */
+    int trail_x, trail_y; /* where the pile was then, across all outputs */
+    bool carried, trailing; /* those are known, and not all have arrived */
     float near; /* the control of the card under the pointer */
     float glow[ROT_SHELF_LAST_PROGRAM + 1]; /* how much each action is lit */
     size_t rows;

@@ -77,6 +77,10 @@ void rot_carry_open(rot_canvas *c);
 void rot_carry_newest(rot_canvas *c);
 void rot_carry_row(rot_canvas *c, size_t row);
 void rot_carry_bar(rot_canvas *c);
+/* How many pictures the pile shows: REST, or as many as follow it while it is carried. */
+size_t rot_sheets(const rot_canvas *c, size_t rest);
+/* What follows is picture I of them, which may be behind the pile. */
+void rot_carry_sheet(rot_canvas *c, size_t i);
 /* A second colour of what is drawn. rot_put does this to the first one. */
 uint32_t rot_faded(const rot_canvas *c, uint32_t colour);
 /* From 0 to 1, how much ACTION is lit. */

@@ -282,7 +282,7 @@ static void lit(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
     }
 }
 
-static void rows(rot_canvas *c, const uint32_t colours[4]) {
+static void rows(rot_canvas *c, const uint32_t *colours) {
     const rot_shelf_layout *l = c->l;
     uint32_t rgb = colours[3];
     for (size_t i = 0; i < l->rows; i++) {
@@ -305,16 +305,23 @@ static void rows(rot_canvas *c, const uint32_t colours[4]) {
 
 static void draw(rot_canvas *c) {
     const rot_shelf_layout *l = c->l;
-    uint32_t colours[4] = {0};
+    uint32_t colours[ROT_TRAIL + 1] = {0};
     uint32_t rgb = 0;
-    size_t count = c->m->count < 4 ? c->m->count : 4;
+    size_t count = rot_sheets(c, 4);
     for (size_t i = 0; i < count; i++) {
         rgb = dye(c, i, rgb);
         colours[i] = rgb;
     }
     rows(c, colours);
-    for (size_t i = 0; i < count; i++) {
-        rot_put(c, beside(l->pile[0], l->left, 12 * (int)i, 12), UMBER_FILL, rot_paint(colours[i]), 0);
+    /* A picture that is behind the others has a spine as thick as all in front of it, so that no gap shows. */
+    for (size_t i = count; i-- > 0;) {
+        rot_carry_sheet(c, i);
+        if (i && c->m->moves && c->m->moves->trailing) {
+            rot_draw_picture(c, i, l->pile[0], 0, false);
+        } else {
+            rot_carry_none(c);
+        }
+        rot_put(c, beside(l->pile[0], l->left, 0, 12 * (i < 3 ? (int)i + 1 : 4)), UMBER_FILL, rot_paint(colours[i]), 0);
     }
     rot_carry_newest(c);
     rot_draw_picture(c, 0, l->pile[0], 0, false);

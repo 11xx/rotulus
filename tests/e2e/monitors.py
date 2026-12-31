@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -127,6 +128,7 @@ def scroll_part(first, second, turns):
         time.sleep(0.2)
     rot("finish")
     until(lambda: recent()[0]["id"] != before and recent()[0]["kind"] == "scroll", "no scroll picture")
+    Path(f"beside-{len(turns)}-{turns[0] is second}.png").write_bytes(Path(recent()[0]["path"]).read_bytes())
     width, height, data = pixels(recent()[0]["path"])
     assert width == 800 * SCALE, width
     return height, [data[y * width * 4 : (y + 1) * width * 4] for y in range(height)]
@@ -154,6 +156,72 @@ def check_scroll_beside(first, second):
     print("one output scrolls beside a still one, and both one after the other")
 
 
+def check_carry_over(p):
+    """The right button takes the pile to the other output, where it stays when the next picture is of the first."""
+    until(lambda: subprocess.run(["./rotulus", "status"], capture_output=True).returncode == 1, "a scroll is left")
+    time.sleep(0.5)
+    rot("recent", "clear")
+    until(lambda: not pile_on(), "a pile without pictures")
+    ctl("eval", "hl.config({animations={enabled=true}})")
+    first = json.loads(ctl("monitors", "-j"))
+    first = next(m["name"] for m in first if m["x"] == 0)
+    snip("40,40 300x200")
+    snip("80,60 300x200")
+    until(pile_on, "no pile")
+    time.sleep(1)
+    place = lambda: rot("config", "get", "shelf.place")
+
+    def pull(start, end, steps=20):
+        p.position(*start)
+        time.sleep(2)
+        p.event(2, 273, 1)
+        for i in range(1, steps + 1):
+            p.position(*(int(a + (b - a) * i / steps) for a, b in zip(start, end)))
+            time.sleep(0.02)
+
+    def looks(name):
+        return subprocess.check_output(["grim", "-o", name, "-t", "ppm", "-"])
+
+    p.position(5, 5)
+    time.sleep(1)
+    empty = looks("second")
+    pull((W - 100, H - 80), (W + 500, 300))
+    time.sleep(0.5)
+    shown = looks("second")
+    assert shown != empty, "the pile does not show on the other output during the drag"
+    p.event(2, 273, 0)
+    until(lambda: place() != "bottom-right", "the place was not saved")
+    until(lambda: ctl("layers").count(b"namespace: rotulus-shelf,") == 1, "two surfaces are left")
+    assert pile_on() == "second"
+    p.position(W + 20, 700)
+    time.sleep(1)
+    snip("120,60 300x200")
+    time.sleep(0.6)
+    assert pile_on() == "second", "the next picture takes the pile away"
+    # It opens there, and goes back the same way.
+    x, y = W + 500, 300
+    p.position(x, y)
+    time.sleep(1)
+    width = lambda: max(int(w) for w in re.findall(r"xywh: \S+ \S+ (\d+) \d+, [^\n]*rotulus-shelf,", ctl("layers").decode()))
+    assert width() > 400, "the pile does not open on the other output"
+    pull((x, y), (W - 1, H - 1))
+    p.event(2, 273, 0)
+    until(lambda: place() == "bottom-right" and pile_on() == first, "the pile does not come back")
+    # There and back in one go.
+    pull((W - 100, H - 80), (W + 300, 400), 6)
+    pull_back = [(W + 300 - 60 * i, 400) for i in range(1, 10)]
+    for at in pull_back:
+        p.position(*at)
+        time.sleep(0.02)
+    p.event(2, 273, 0)
+    until(lambda: place() != "bottom-right", "the second place was not saved")
+    until(lambda: ctl("layers").count(b"namespace: rotulus-shelf,") == 1, "two surfaces are left")
+    assert pile_on() == first and len(recent()) == 3
+    rot("config", "set", "shelf.place", "bottom-right")
+    ctl("eval", "hl.config({animations={enabled=false}})")
+    print("the pile is carried to the other output and back")
+
+
 def main():
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert client.stdout.readline().startswith(b"READY")
@@ -176,6 +244,7 @@ def main():
     time.sleep(0.5)
     check_stays()
     check_stop_beside()
+    check_carry_over(p)
     rot("recent", "clear")
     client.kill()
 

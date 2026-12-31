@@ -1582,9 +1582,52 @@ static void moving(const rot_skin *skin) {
     }
 }
 
+/* The pictures follow a pile that is carried, each behind the one before it, also from one output to the next. */
+static void trailing(const rot_skin *skin) {
+    rot_item items[3] = {0};
+    rot_config cfg = rot_config_default();
+    rot_shelf_settings st = {.carried = true};
+    rot_shelf_model m = {.skin = skin, .items = items, .count = 3, .selected = ROT_SHELF_NO_ROW, .carried = &st};
+    m.shown = &cfg;
+    for (int i = 0; i < 3; i++) {
+        snprintf(items[i].id, sizeof items[i].id, "%d", i);
+    }
+    rot_shelf_moves v = {.whole = 1, .land = 1, .newest = "0"};
+    rot_shelf_layout l;
+    int64_t now = 1000;
+    static const char *const places[] = {"50% 50%", "44% 50%", "38% 50%", "32% 50%"};
+    for (int i = 0; i < 4; i++, now += 48) {
+        rot_shelf_arrange(&l, &m, 1280, 720, places[i]);
+        assert(l.surface_width == 1280 && l.surface_height == 720 && !l.rows);
+        rot_shelf_move(&v, &l, &m, now);
+        assert(v.trailing == (i > 0));
+    }
+    for (int i = 0; i < ROT_TRAIL; i++) {
+        assert(v.trail[i][0] > (i ? v.trail[i - 1][0] : 0) && v.trail[i][1] == 0);
+        assert(v.trail[i][0] < 220 && l.travel.x + l.travel.w <= 1280);
+    }
+    /* The same place on the screen, counted from another output. */
+    int x = v.trail_x, y = v.trail_y;
+    m.desk_x = 1280;
+    rot_shelf_move(&v, &l, &m, now);
+    assert(v.trail_x == x + 1280 && v.trail_y == y && v.trail[ROT_TRAIL - 1][0] < -200);
+    int64_t began = now;
+    while (v.next) {
+        now = v.next;
+        rot_shelf_move(&v, &l, &m, now);
+    }
+    assert(!v.trailing && now - began < 1200 && !l.travel.w);
+    /* Nothing follows for somebody who wants no movement. */
+    m.still = true;
+    rot_shelf_arrange(&l, &m, 1280, 720, "0% 0%");
+    rot_shelf_move(&v, &l, &m, now + 16);
+    assert(!v.trailing && !v.next);
+}
+
 int main(void) {
     for (size_t i = 0; rot_skin_at(i); i++) {
         moving(rot_skin_at(i));
+        trailing(rot_skin_at(i));
     }
     folding();
     hint_clock();

@@ -51,6 +51,24 @@ void rot_carry_newest(rot_canvas *c) {
     rot_carry(c, 0, (c->l->top ? 26 : -26) * (1 - land), land);
 }
 
+size_t rot_sheets(const rot_canvas *c, size_t rest) {
+    size_t most = c->m->moves && c->m->moves->trailing ? ROT_TRAIL + 1 : rest;
+    return c->m->count < most ? c->m->count : most;
+}
+
+void rot_carry_sheet(rot_canvas *c, size_t i) {
+    if (!i) {
+        rot_carry_newest(c);
+        return;
+    }
+    rot_carry_none(c);
+    const rot_shelf_moves *v = c->m->moves;
+    if (v && v->trailing && i <= ROT_TRAIL) {
+        c->shift_x = roundf(c->shift_x + v->trail[i - 1][0] * c->surface);
+        c->shift_y = roundf(c->shift_y + v->trail[i - 1][1] * c->surface);
+    }
+}
+
 void rot_carry_row(rot_canvas *c, size_t row) {
     const rot_shelf_moves *v = c->m->moves;
     rot_carry(c, 0, v ? rot_shelf_card_drift(v, c->l, row) : 0, v ? v->cards[row].show : 1);

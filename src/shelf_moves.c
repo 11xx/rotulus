@@ -90,6 +90,42 @@ static bool move_bar(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_sh
     return moving;
 }
 
+static void middle_of(const rot_shelf_layout *l, int *x, int *y) {
+    int half_x = (int)((float)l->skin->center * l->size), half_y = (int)((float)l->skin->middle * l->size);
+    *x = l->left ? l->corner_x + half_x : l->corner_x - half_x;
+    *y = l->top ? l->corner_y + half_y : l->corner_y - half_y;
+}
+
+/* Each picture goes after the one before it, so a fast pile draws a long trail and a slow one none. */
+static bool move_trail(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_shelf_model *m, float ms) {
+    if (!m->carried) {
+        v->carried = v->trailing = false;
+        return false;
+    }
+    int x, y;
+    middle_of(l, &x, &y);
+    x += m->desk_x;
+    y += m->desk_y;
+    if (!v->carried || m->still) {
+        memset(v->trail, 0, sizeof v->trail);
+        v->trail_x = x;
+        v->trail_y = y;
+        v->carried = true;
+    }
+    const float moved[2] = {(float)(v->trail_x - x), (float)(v->trail_y - y)};
+    v->trail_x = x;
+    v->trail_y = y;
+    v->trailing = false;
+    for (size_t i = 0; i < ROT_TRAIL; i++) {
+        for (int axis = 0; axis < 2; axis++) {
+            v->trail[i][axis] += moved[axis];
+            shift(&v->trail[i][axis], i ? v->trail[i - 1][axis] : 0, .5f, ms, 24);
+            v->trailing |= v->trail[i][axis] != 0;
+        }
+    }
+    return v->trailing;
+}
+
 /* A place that was chosen is reached in a glide, and one that is dragged at once. */
 static bool move_home(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_shelf_model *m, float ms) {
     if (!m->settings) {
@@ -98,9 +134,8 @@ static bool move_home(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_s
         return false;
     }
     const rot_shelf_settings *st = m->settings;
-    int half_x = (int)((float)l->skin->center * l->size), half_y = (int)((float)l->skin->middle * l->size);
-    int x = l->left ? l->corner_x + half_x : l->corner_x - half_x;
-    int y = l->top ? l->corner_y + half_y : l->corner_y - half_y;
+    int x, y;
+    middle_of(l, &x, &y);
     if (st->carried || st->pressed.kind == ROT_PART_MAP) {
         v->slide_x = v->slide_y = 0;
     } else if (v->homed) {
@@ -135,6 +170,13 @@ static rot_shelf_box reach(const rot_shelf_moves *v, const rot_shelf_layout *l) 
     right += (int)fmaxf(0, v->slide_x);
     top += (int)fminf(0, v->slide_y);
     bottom += (int)fmaxf(0, v->slide_y);
+    const float *last = v->trail[ROT_TRAIL - 1];
+    if (v->trailing) {
+        left += (int)fminf(0, last[0]);
+        right += (int)fmaxf(0, last[0]);
+        top += (int)fminf(0, last[1]);
+        bottom += (int)fmaxf(0, last[1]);
+    }
     left = left > pad ? left - pad : 0;
     top = top > pad ? top - pad : 0;
     right = right + pad < l->surface_width ? right + pad : l->surface_width;
@@ -154,6 +196,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
             move_rows(v, l, m, 0);
             move_bar(v, l, m, 0);
             move_home(v, l, m, 0);
+            move_trail(v, l, m, 0);
             l->travel = reach(v, l);
             return;
         }
@@ -173,6 +216,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
     moving |= move_rows(v, l, m, ms);
     moving |= move_bar(v, l, m, ms);
     moving |= move_home(v, l, m, ms);
+    moving |= move_trail(v, l, m, ms);
     v->last = moving ? now : 0;
     v->paced = stepped || !moving;
     v->next = moving ? now + (stepped ? STEP_MS : 16) : reading ? now + 33 : 0;

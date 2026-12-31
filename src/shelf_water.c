@@ -169,11 +169,10 @@ static void draw(rot_canvas *c) {
         rot_sheen(c, l->first + i, rot_expand(l->cards[i], -2), 18);
     }
     rot_carry_none(c);
-    for (int i = c->m->count < 3 ? (int)c->m->count : 3; i-- > 0;) {
-        if (!i) {
-            rot_carry_newest(c);
-        }
-        slab(c, (size_t)i, rot_place(l, 27 + 5 * i, 24 + 7 * i, 150, 100), false, true);
+    for (size_t i = rot_sheets(c, 3); i-- > 0;) {
+        int at = i < 2 ? (int)i : 2;
+        rot_carry_sheet(c, i);
+        slab(c, i, rot_place(l, 27 + 5 * at, 24 + 7 * at, 150, 100), false, true);
     }
     rot_carry_none(c);
     rot_shelf_box n = l->badge;
