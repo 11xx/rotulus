@@ -30,7 +30,7 @@ The border turns rose when rotulus has lost its place. Scroll back until somethi
 
 Drag one into a message, or drag the pile to take them all. Nothing lands in your Pictures folder or on your clipboard until you save or copy it. What you don't save is gone after a day, or sooner once there are more than 500 MB.
 
-Would you rather have every picture copied right away? `rotulus settings` changes that, and the look, colour and corner of the pile.
+Would you rather have every picture copied right away? `rotulus settings` changes that, and the look, colour and place of the pile.
 
 ## Read the words in a picture
 

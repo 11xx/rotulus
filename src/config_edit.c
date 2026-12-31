@@ -38,7 +38,7 @@ static const setting settings[] = {
     {.key = "shelf.colour", .quoted = true},
     {.key = "shelf.skin", .quoted = true},
     {.key = "shelf.size", .quoted = true},
-    {.key = "shelf.corner", .quoted = true},
+    {.key = "shelf.place", .quoted = true},
     {.key = "scroll.button", .quoted = true},
     {.key = "text.languages", .quoted = true},
     {.key = "text.provider", .quoted = true},
@@ -51,6 +51,9 @@ static const setting settings[] = {
 static const setting *lookup(const char *key) {
     if (!strcmp(key, "shelf.color")) {
         key = "shelf.colour";
+    }
+    if (!strcmp(key, "shelf.corner")) {
+        key = "shelf.place";
     }
     if (strcmp(key, "overlay.colour") == 0) {
         key = "overlay.color";
@@ -110,8 +113,8 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->shelf_skin);
     } else if (!strcmp(key, "shelf.size")) {
         puts(cfg->shelf_size);
-    } else if (!strcmp(key, "shelf.corner")) {
-        puts(cfg->shelf_corner);
+    } else if (!strcmp(key, "shelf.place")) {
+        puts(cfg->shelf_place);
     } else if (!strcmp(key, "scroll.button")) {
         puts(cfg->scroll_button);
     } else if (!strcmp(key, "capture.notify") || !strcmp(key, "snip.notify")) {

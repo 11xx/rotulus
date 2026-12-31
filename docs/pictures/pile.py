@@ -22,7 +22,7 @@ def check_picture():
     # Each thumbnail needs both paper and ink, including the top picture of the pile.
     for name, box in [
         ("title", (725, 178, 144, 90)),
-        ("upright roll", (777, 295, 92, 90)),
+        ("upright roll", (725, 295, 92, 90)),
         ("horizontal roll", (725, 413, 144, 90)),
         ("pile", (725, 540, 112, 90)),
     ]:
@@ -32,10 +32,10 @@ def check_picture():
             raise SystemExit(f"Missing picture in pile capture: {name}")
 
     for label, box in [
-        ("Scroll", (674, 353, 54, 26)),
-        ("Copy picture", (638, 355, 22, 22)),
-        ("Save", (607, 355, 22, 22)),
-        ("Remove", (576, 355, 22, 22)),
+        ("Scroll", (622, 353, 54, 26)),
+        ("Copy picture", (586, 355, 22, 22)),
+        ("Save", (555, 355, 22, 22)),
+        ("Remove", (524, 355, 22, 22)),
         ("Close", (656, 540, 22, 22)),
         ("Settings", (656, 570, 22, 22)),
         ("Drag to take all 3", (553, 610, 115, 22)),
@@ -56,7 +56,7 @@ def check_picture():
     def warm(box):
         return sum(r > 100 and 10 * r > 13 * g and g > 2 * b for r, g, b in area(*box))
 
-    if warm((572, 293, 200, 96)) < 60000:
+    if warm((520, 293, 200, 96)) < 60000:
         raise SystemExit("The stripe of the upright roll is not open in pile capture")
     for name, y in [("title", 175), ("horizontal roll", 411)]:
         if warm((572, y, 130, 96)) > 4000:

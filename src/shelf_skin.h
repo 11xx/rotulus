@@ -18,6 +18,7 @@ typedef struct rot_canvas {
     uint32_t count;
     int32_t clip[12]; /* The drag tip, then the rows of the settings card, then a sheet that unrolls. */
     float shift_x, shift_y; /* output pixels that everything is drawn away from its place, */
+    bool aside; /* what is drawn does not go along with the pile */
     float gone; /* and how much of it is missing, up to 1 */
     const rot_shelf_layout *l;
     const rot_shelf_model *m;
@@ -48,7 +49,8 @@ typedef struct rot_skin {
     void (*sample)(rot_canvas *, rot_shelf_box); /* NULL for a sample in the colours of the card. */
     umber_face faces[2];
     int button_height;
-    int fonts, margin, closed, open, start, gap, center, card_width, tail, bar, inset, bar_height;
+    /* CENTER and MIDDLE are those of the pile, from the edges it hangs at. */
+    int fonts, margin, closed, open, start, gap, center, middle, card_width, tail, bar, inset, bar_height;
     int widths[5]; /* of the actions in their order; 0 for a look that folds them up */
     bool stepped; /* moves in a few hard steps, and never fades */
     bool coarse; /* icons are made of large pixels */

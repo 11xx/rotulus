@@ -7,6 +7,8 @@
 #include "shelf_skin.h"
 #include "shelf_socket.h"
 
+enum { BUTTON_W = 112, BUTTON_H = 58 };
+
 static int minimum(int a, int b) {
     return a < b ? a : b;
 }
@@ -225,28 +227,50 @@ static int whole(int units, float size) {
     return size == 1 ? units : (units + 19) / 20 * 20;
 }
 
-static float choose_size(const char *name, const rot_skin *s, int *width, int *height) {
-    float size = !name ? 1 : !strcmp(name, "small") ? .8f : !strcmp(name, "large") ? 1.25f : 1;
-    int w = (int)((float)*width / size) / 20 * 20, h = (int)((float)*height / size) / 20 * 20;
-    /* A pile that cannot open cannot offer its settings either. */
-    if (size == 1 || w < 500 || h < s->start + 100 + s->tail) {
-        return 1;
-    }
-    *width = w;
-    *height = h;
-    return size;
+/* How far the pile stands from the edge that it hangs at, for SHARE of the way across LENGTH. It keeps NEED pixels to
+ * open in. MIDDLE is that of the pile, counted from the same edge. */
+static int stand_off(float share, int length, float middle, float need) {
+    float room = (float)length - 2 * middle;
+    float at = fminf(room * fminf(share, 1 - share), (float)length - need);
+    return at > 0 ? (int)roundf(at) : 0;
 }
 
-void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width, int height, const char *corner) {
+static int units(int length, float size) {
+    return size == 1 ? length : (int)((float)length / size) / 20 * 20;
+}
+
+/* Sets the size, and how much of the output the pile has from where it hangs, in units. */
+static void hang(rot_shelf_layout *l, const char *name, rot_spot at, int *width, int *height) {
+    const rot_skin *s = l->skin;
+    float size = !name ? 1 : !strcmp(name, "small") ? .8f : !strcmp(name, "large") ? 1.25f : 1;
+    int full_width = *width, full_height = *height;
+    int least = s->start + 100 + s->tail;
+    /* A pile that cannot open cannot offer its settings either. */
+    if (size != 1 && (units(full_width, size) < 500 || units(full_height, size) < least)) {
+        size = 1;
+    }
+    l->size = size;
+    /* Twenty units more, because the rest is rounded to whole pixels. */
+    float spare = size == 1 ? 0 : 20;
+    l->corner_x = stand_off(at.across, full_width, (float)s->center * size, (500 + spare) * size);
+    l->corner_y = stand_off(at.down, full_height, (float)s->middle * size, ((float)least + spare) * size);
+    *width = units(full_width - l->corner_x, size);
+    *height = units(full_height - l->corner_y, size);
+}
+
+void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width, int height, const char *place) {
     const rot_skin *s = m->skin ? m->skin : &rot_spines;
-    *l = (rot_shelf_layout){.skin = s, .left = strstr(corner, "-left") != NULL, .top = !strncmp(corner, "top-", 4)};
+    rot_spot at = {.across = 1, .down = 1};
+    rot_parse_spot(place, &at);
+    *l = (rot_shelf_layout){.skin = s, .left = at.across < .5f, .top = at.down < .5f};
     int full_width = width, full_height = height;
-    l->size = choose_size(m->size, s, &width, &height);
+    hang(l, m->size, at, &width, &height);
     size_t first = m->first < m->count ? m->first : 0;
     int used = s->start;
     int available = height - s->start - s->tail;
-    while (m->expanded && !m->alone && !m->stop && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS &&
-           l->rows < m->count) {
+    bool placing = m->settings && m->settings->tab == ROT_TAB_PLACE;
+    while (m->expanded && !m->alone && !m->stop && !placing && width >= 500 && available >= 100 &&
+           l->rows < ROT_SHELF_ROWS && l->rows < m->count) {
         bool backfill = first + l->rows == m->count;
         size_t i = backfill ? first - 1 : first + l->rows;
         rot_shelf_box b = shape(&m->items[i], s->card_width, available);
@@ -264,17 +288,19 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     l->height = minimum(height, whole(l->height, l->size));
     l->surface_width = (int)roundf((float)l->width * l->size);
     l->surface_height = (int)roundf((float)l->height * l->size);
+    int own_width = l->surface_width, own_height = l->surface_height;
     if (m->settings) {
-        rot_shelf_box room = rot_settings_room(m->settings, m);
-        int across = minimum(full_width, room.w) - l->surface_width;
-        int down = minimum(full_height, room.h) - l->surface_height;
-        across = across > 0 ? across : 0;
-        down = down > 0 ? down : 0;
-        l->surface_width += across;
-        l->surface_height += down;
-        l->origin_x = l->left ? 0 : across;
-        l->origin_y = l->top ? 0 : down;
+        /* Then the pile can stand anywhere, and the card stays where it is meanwhile. */
+        l->surface_width = full_width;
+        l->surface_height = full_height;
+        l->origin_x = l->left ? l->corner_x : full_width - l->corner_x - own_width;
+        l->origin_y = l->top ? l->corner_y : full_height - l->corner_y - own_height;
+    } else {
+        l->screen_x = l->left ? l->corner_x : full_width - l->corner_x - own_width;
+        l->screen_y = l->top ? l->corner_y : full_height - l->corner_y - own_height;
     }
+    l->corner_x = l->origin_x + (l->left ? 0 : own_width);
+    l->corner_y = l->origin_y + (l->top ? 0 : own_height);
     l->first = first;
     bool open = !m->settings && m->selected >= first && m->selected - first < l->rows;
     l->selected = open ? m->selected : ROT_SHELF_NO_ROW;
@@ -311,6 +337,10 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     l->leaving = m->departure > 0;
     if (m->settings) {
         rot_settings_arrange(m->settings, l, m);
+        rot_spot fixed;
+        if (m->settings->tab == ROT_TAB_SCROLL && rot_parse_spot(m->shown->scroll_button, &fixed)) {
+            l->sample = rot_shelf_button_at(fixed, full_width, full_height);
+        }
     }
     if (!l->rows || m->departure >= 1) {
         l->hint = (rot_shelf_box){0};
@@ -383,8 +413,19 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
     if (rot_shelf_inside(l->settings, x, y)) {
         return ROT_SHELF_SETTINGS;
     }
+    for (size_t i = 0; i < l->actions; i++) {
+        if (rot_shelf_inside(l->controls[i].box, x, y)) {
+            return l->controls[i].action;
+        }
+    }
+    /* A narrow picture has the whole width of the widest, and half of the way to its neighbours. */
+    rot_shelf_box column = {0};
     for (size_t i = 0; i < l->rows; i++) {
-        if (rot_shelf_inside(l->cards[i], x, y)) {
+        column = around(column, l->cards[i]);
+    }
+    for (size_t i = 0; i < l->rows; i++) {
+        int half = l->skin->gap / 2;
+        if (rot_shelf_inside(rot_area(column.x, l->cards[i].y - half, column.w, l->cards[i].h + 2 * half), x, y)) {
             *index = l->first + i;
             return ROT_SHELF_CARD;
         }
@@ -397,15 +438,8 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
     if (rot_shelf_inside(l->badge, x, y) || (!l->leaving && rot_shelf_inside(l->hint, x, y))) {
         return ROT_SHELF_PILE;
     }
-    for (size_t i = 0; i < l->actions; i++) {
-        if (rot_shelf_inside(l->controls[i].box, x, y)) {
-            return l->controls[i].action;
-        }
-    }
     return ROT_SHELF_NONE;
 }
-
-enum { BUTTON_W = 112, BUTTON_H = 58 };
 
 static bool beside(rot_rect region, rot_rect output, rot_rect *out) {
     enum { W = BUTTON_W, H = BUTTON_H };
@@ -444,10 +478,8 @@ bool rot_shelf_button_position(rot_rect region, rot_rect output, const char *pla
     rot_spot at;
     bool fixed = rot_parse_spot(place, &at);
     if (fixed) {
-        *out = (rot_rect){.x = output.x + (int32_t)roundf(at.across * (float)(output.width - BUTTON_W)),
-                          .y = output.y + (int32_t)roundf(at.down * (float)(output.height - BUTTON_H)),
-                          .width = BUTTON_W,
-                          .height = BUTTON_H};
+        rot_shelf_box b = rot_shelf_button_at(at, (int)output.width, (int)output.height);
+        *out = (rot_rect){.x = output.x + b.x, .y = output.y + b.y, .width = BUTTON_W, .height = BUTTON_H};
         if (!rot_shelf_intersects(*out, region)) {
             return true;
         }
@@ -466,4 +498,28 @@ bool rot_shelf_button_position(rot_rect region, rot_rect output, const char *pla
     }
     *out = inside;
     return over && inside.x >= output.x && inside.y >= output.y;
+}
+
+static float share_of(float at, float half, int length, float snap, bool *snapped) {
+    float room = (float)length - 2 * half, share = room > 0 ? (at - half) / room : 0;
+    share = fminf(1, fmaxf(0, share));
+    float near = roundf(2 * share) / 2;
+    *snapped = fabsf(share - near) * room <= snap;
+    return *snapped ? near : share;
+}
+
+rot_spot rot_spot_near(const float half[2], int width, int height, float x, float y, float snap, bool snapped[2]) {
+    return (rot_spot){.across = share_of(x, half[0], width, snap, &snapped[0]),
+                      .down = share_of(y, half[1], height, snap, &snapped[1])};
+}
+
+rot_spot rot_shelf_spot(const rot_shelf_layout *l, int width, int height, float x, float y, float snap,
+                        bool snapped[2]) {
+    const float half[2] = {(float)l->skin->center * l->size, (float)l->skin->middle * l->size};
+    return rot_spot_near(half, width, height, x, y, snap, snapped);
+}
+
+rot_shelf_box rot_shelf_button_at(rot_spot spot, int width, int height) {
+    return rot_area((int)roundf(spot.across * (float)(width - BUTTON_W)),
+                    (int)roundf(spot.down * (float)(height - BUTTON_H)), BUTTON_W, BUTTON_H);
 }

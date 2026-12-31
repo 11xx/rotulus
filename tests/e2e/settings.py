@@ -56,6 +56,18 @@ def get(key):
     return rot("config", "get", key)
 
 
+def tab(p, name):
+    press(p, name)
+    time.sleep(0.2)
+
+
+def align(p, heading, i):
+    """Press one of the six buttons beneath the map: left, centre, right, top, middle, bottom."""
+    x, y = start(heading)
+    down = 211 if heading == "Where the pile stands" else 251
+    click(p, int(x + 52 * i + 25), int(y + down))
+
+
 def saved(key, value):
     until(lambda: get(key) == value, f"{key} is {get(key)}, expected {value}")
 
@@ -169,6 +181,7 @@ def check_choices(p, w, h):
     assert 0 < len(frames) <= 4, frames
     press(p, "On")
     saved("interface.motion", "true")
+    tab(p, "Capture")
     for name, value in [("Picture", "image"), ("File path", "path"), ("Nothing", "none"), ("Automatic", "auto")]:
         press(p, name)
         saved("capture.copy", value)
@@ -176,15 +189,9 @@ def check_choices(p, w, h):
         press(p, name)
         saved("capture.layers", value)
     check_folder(p)
-    corners = ["top-left", "top-right", "bottom-left", "bottom-right"]
-    for i in [0, 1, 2]:
-        x, y = start("Corner")
-        click(p, int(x + 52 * i + 25), int(y + 26))
-        saved("shelf.corner", corners[i])
-        time.sleep(0.2)
-        left, top, width, height = layer()
-        assert (left == 0) == (i % 2 == 0) and (place("4")[1] < h / 2) == (i < 2), layer()
-        shot("corner-" + corners[i])
+    check_scroll_tab(p, w, h)
+    check_place(p, w, h)
+    tab(p, "Look")
     press(p, "Small")
     saved("shelf.size", "small")
     last = dict(looks[3:] if SKIN in ("liquid-glass", "water") else looks[:1])
@@ -205,6 +212,99 @@ def check_choices(p, w, h):
     clear()
     assert shelf_process.wait(timeout=3) == 0
     print(f"scale {SCALE} every setting chosen, shown and saved, and a fresh pile looks the same")
+
+
+def middle():
+    """The number on the pile, which stands with it."""
+    return until(lambda: still("4"), "the pile does not come to rest")
+
+
+def check_place(p, w, h):
+    tab(p, "Place")
+    shot("place")
+    title = "Where the pile stands"
+    seen = {}
+    for i, value in [(0, "bottom-left"), (3, "top-left"), (2, "top-right"), (4, "100.0% 50.0%"), (1, "50.0% 50.0%")]:
+        align(p, title, i)
+        saved("shelf.place", value)
+        assert get("shelf.corner") == value
+        time.sleep(0.4)
+        seen[value] = middle()
+        shot("place-" + value.replace("% ", "x").replace("%", ""))
+    assert seen["bottom-left"][0] < w / 4 and seen["bottom-left"][1] > h * 3 / 4, seen
+    assert seen["top-right"][0] > w * 3 / 4 and seen["top-right"][1] < h / 4, seen
+    assert abs(seen["100.0% 50.0%"][1] - h / 2) < 70 and abs(seen["50.0% 50.0%"][0] - w / 2) < 90, seen
+    # On the map, with the middle of the height as a stop, and nothing written before the release.
+    x, y = start(title)
+    before = get("shelf.place")
+    move(p, int(x + 156), int(y + 103))
+    p.event(2, 272, 1)
+    for dx in (20, 60, 78):
+        move(p, int(x + 156 + dx), int(y + 104))
+    shot("place-dragging")
+    assert get("shelf.place") == before
+    p.event(2, 272, 0)
+    until(lambda: get("shelf.place") != before, "the place was not saved")
+    across, down = (float(share.strip("%")) for share in get("shelf.place").split())
+    assert 74 < across < 84 and down == 50, (across, down)
+    # The pile itself, which moves with the pointer.
+    time.sleep(0.4)
+    x, y = middle()
+    aim = w * 0.3, h * 0.75
+    move(p, int(x), int(y))
+    p.event(2, 272, 1)
+    for share in (0.2, 0.6, 1):
+        move(p, int(x + (aim[0] - x) * share), int(y + (aim[1] - y) * share))
+    shot("place-carried")
+    p.event(2, 272, 0)
+    until(lambda: get("shelf.place") != f"{across}% {down}%", "the pile was not carried")
+    time.sleep(0.4)
+    at = middle()
+    # In the other half of the screen the pile is the other way round, and the number on its other side.
+    assert abs(at[0] - aim[0]) < 130 and abs(at[1] - aim[1]) < 60, (at, aim)
+    kept = get("shelf.place")
+    move(p, 5, 5)
+    press(p, "Back")
+    until(lambda: not place("Settings"), "Back")
+    move(p, 6, 6)
+    time.sleep(1.2)  # until the pile has folded
+    left, top, width, height = layer()
+    assert width < 400 and left <= at[0] < left + width and top <= at[1] < top + height, (layer(), at)
+    now = middle()
+    assert abs(now[0] - at[0]) < 2 and abs(now[1] - at[1]) < 2, "the pile moved as its settings closed"
+    # It opens where it stands, and brings the card back on the same tab.
+    move(p, int(at[0]), int(at[1]))
+    time.sleep(0.4)
+    shot("place-opened")
+    rot("settings")
+    until(lambda: place(title), "the card forgot its tab")
+    assert get("shelf.place") == kept
+    align(p, title, 0)
+    align(p, title, 5)
+    saved("shelf.place", "bottom-left")
+
+
+def check_scroll_tab(p, w, h):
+    tab(p, "Scroll")
+    for name, value in [("Thick", "8"), ("Thin", "2"), ("Medium", "4")]:
+        press(p, name)
+        saved("overlay.width", value)
+    press(p, "Hide")
+    saved("overlay.enabled", "false")
+    press(p, "Show")
+    saved("overlay.enabled", "true")
+    x, y = start("Colour of the border")
+    click(p, int(x + 52 * 2 + 25), int(y + 25))
+    saved("overlay.color", "#3E8FB0FF")
+    shot("scroll-tab")
+    press(p, "Fixed place")
+    saved("scroll.button", "50.0% 100.0%")
+    time.sleep(0.3)
+    shot("scroll-fixed")
+    align(p, "Scroll and Stop button", 3)
+    saved("scroll.button", "50.0% 0.0%")
+    press(p, "Beside the box")
+    saved("scroll.button", "box")
 
 
 def check_folder(p):
@@ -323,7 +423,8 @@ def check_small(p, w, h):
     open_card(p, w, h, SKIN)
     shot("small-top")
     x, y = until(lambda: place("Settings"), "small card")
-    move(p, int(x), int(y + 80))
+    tab(p, "Text")
+    move(p, int(x), int(y + 100))
     for _ in range(30):
         p.event(3, 0, 15 << 8)
         time.sleep(0.02)
@@ -341,8 +442,9 @@ def check_small(p, w, h):
 
 def down(p):
     """Scroll the card to its end."""
+    tab(p, "Text")
     x, y = until(lambda: place("Settings"), "no card")
-    move(p, int(x), int(y + 80))
+    move(p, int(x), int(y + 120))
     for _ in range(40):
         p.event(3, 0, 15 << 8)
         time.sleep(0.02)
@@ -557,12 +659,13 @@ def press_here(p):
 def check_programs(p, w, h):
     rot("config", "set", "shelf.skin", SKIN)
     opened("opened without programs")
-    time.sleep(0.3)
+    tab(p, "Capture")
     assert not place("Buttons of other programs")
     press(p, "Close")
     until(lambda: not pid(), "the card stayed")
     register("reader", "Read aloud", f'cp "$1" {Path.cwd()}/given\n', icon="sound")
     opened("opened with a program")
+    tab(p, "Capture")
     until(lambda: place("Buttons of other programs"), "the program is not listed")
     assert place("Read aloud") and place("example")
     shot("off")

@@ -29,8 +29,9 @@ void rot_carry(rot_canvas *c, float dx, float dy, float show) {
     const rot_shelf_moves *v = c->m ? c->m->moves : NULL;
     float whole = v ? v->whole : 1;
     dx += (c->l->left ? -36 : 36) * (1 - whole);
-    c->shift_x = roundf(dx * c->scale);
-    c->shift_y = roundf(dy * c->scale);
+    bool slides = v && !c->aside;
+    c->shift_x = roundf(dx * c->scale + (slides ? v->slide_x * c->surface : 0));
+    c->shift_y = roundf(dy * c->scale + (slides ? v->slide_y * c->surface : 0));
     c->gone = 1 - show * whole;
     if (c->l->skin->stepped) {
         c->gone = c->gone > .65f;
@@ -243,6 +244,9 @@ size_t rot_shelf_boxes(const rot_shelf_layout *l, rot_shelf_box *out) {
     if (l->panel.w) {
         out[n++] = l->panel;
     }
+    if (l->sample.w) {
+        out[n++] = l->sample;
+    }
     return n;
 }
 
@@ -251,8 +255,7 @@ int rot_shelf_reach(const rot_shelf_layout *l) {
 }
 
 static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects) {
-    static_assert((int)ROT_SHELF_BOXES <= (int)USH_LAYER_MAX_INPUT_RECTS, "shelf input");
-    static_assert((int)ROT_SHELF_TOUCHED <= (int)ROT_SHELF_BOXES, "shelf input");
+    static_assert((int)ROT_SHELF_TOUCHED <= (int)USH_LAYER_MAX_INPUT_RECTS, "shelf input");
     rot_shelf_box areas[ROT_SHELF_BOXES];
     size_t n = input ? rot_shelf_touched(l, areas) : rot_shelf_boxes(l, areas);
     for (size_t i = 0; i < n; i++) {
@@ -266,7 +269,7 @@ bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *lay
     if (strcmp(pile->output.name, button->output.name) != 0) {
         return false;
     }
-    ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
+    ush_layer_rect rects[ROT_SHELF_BOXES];
     size_t count = boxes(layout, false, rects);
     uint32_t width, height;
     ush_layer_surface_logical_size(button->target.surface, &width, &height);
@@ -297,7 +300,7 @@ bool rot_shelf_passes(const rot_shelf_bus *bus, const rot_shelf_view *view, cons
 }
 
 bool rot_shelf_overlap(const rot_shelf_bus *bus, const rot_shelf_view *view, const rot_shelf_layout *layout) {
-    ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
+    ush_layer_rect rects[ROT_SHELF_BOXES];
     size_t count = boxes(layout, false, rects);
     float scale = ush_layer_surface_scale(view->target.surface);
     /* At a fractional scale the pile and an area beside it can share a pixel. */
@@ -414,7 +417,7 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
         l->skin->caption(&c, m->departure);
     }
     rot_settings_draw(&c);
-    ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
+    ush_layer_rect rects[ROT_SHELF_BOXES];
     size_t len = boxes(l, true, rects);
     return commit(v, &c, rects, len);
 }

@@ -221,6 +221,7 @@ const rot_skin rot_roll = {
     .gap = 18,
     .card_width = 150,
     .center = 117,
+    .middle = 87,
     .tail = 40,
     .bar = 205,
     .inset = 4,

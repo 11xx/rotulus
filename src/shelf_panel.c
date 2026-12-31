@@ -6,10 +6,21 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "shelf_button.h"
 #include "shelf_colour.h"
 #include "shelf_skin.h"
 
-enum { WIDTH = 336, PAD = 12, INNER = WIDTH - 2 * PAD, HEAD = 42, EDGE = 12, TILES = 3, LINE = 24 };
+enum {
+    WIDTH = 336,
+    PAD = 12,
+    INNER = WIDTH - 2 * PAD,
+    TABS = 42,
+    HEAD = 80,
+    EDGE = 12,
+    TILES = 3,
+    LINE = 24,
+    MAP = 176
+};
 
 static rot_part *put(rot_shelf_settings *st, rot_part_kind kind, rot_shelf_box box, const char *label) {
     assert(st->count < sizeof st->parts / sizeof *st->parts);
@@ -193,9 +204,76 @@ static int reader(rot_shelf_settings *st, const rot_config *cfg, int y) {
     return y + 6;
 }
 
-static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
+static void two(rot_shelf_settings *st, int y, const char *left, const char *right) {
+    heading(st, PAD, y, 190, left);
+    heading(st, PAD + 202, y, 110, right);
+}
+
+static int look_tab(rot_shelf_settings *st, bool dyed, int y) {
     static const char *const sizes[] = {"Small", "Medium", "Large"}, *const hints[] = {"Show", "Hide"};
     static const char *const movement[] = {"On", "Off"};
+    y = looks(st, y);
+    if (dyed) {
+        y = colours(st, y);
+    }
+    two(st, y, "Size", "Drag tip");
+    choices(st, ROT_SET_SIZE, rot_area(PAD, y + 20, 190, 28), sizes, 3);
+    choices(st, ROT_SET_HINT, rot_area(PAD + 202, y + 20, 110, 28), hints, 2);
+    y = heading(st, PAD, y + 58, 110, "Movement");
+    choices(st, ROT_SET_MOTION, rot_area(PAD, y, 110, 28), movement, 2);
+    return y + 38;
+}
+
+static void describe(char *out, size_t cap, rot_spot spot) {
+    static const char *const across[] = {"left", "centre", "right"}, *const down[] = {"Top", "Middle", "Bottom"};
+    char words[2][24];
+    float shares[] = {spot.down, spot.across};
+    for (int i = 0; i < 2; i++) {
+        float twice = 2 * shares[i];
+        if (twice == roundf(twice)) {
+            snprintf(words[i], sizeof words[i], "%s", (i ? across : down)[(int)twice]);
+        } else {
+            snprintf(words[i], sizeof words[i], "%.1f%% %s", (double)(100 * shares[i]), i ? "across" : "down");
+        }
+    }
+    snprintf(out, cap, "%s, %s", words[0], words[1]);
+}
+
+/* A map of the output, a button for each way to align, and the place in words. */
+static int map(rot_shelf_settings *st, rot_setting setting, bool fixed, const char *place, const char *hint, int y) {
+    int w = INNER, h = st->screen_w ? INNER * st->screen_h / st->screen_w : MAP;
+    if (h > MAP) {
+        w = w * MAP / h;
+        h = MAP;
+    }
+    rot_part *part = put(st, ROT_PART_MAP, rot_area(PAD + (INNER - w) / 2, y + (MAP - h) / 2, w, h), NULL);
+    part->setting = setting;
+    y += MAP + 6;
+    if (!fixed) {
+        put(st, ROT_PART_NOTE, rot_area(PAD, y, INNER, LINE), hint);
+        return y + 72;
+    }
+    for (int i = 0; i < 6; i++) {
+        int x = (INNER + 2) * i / 6;
+        part = put(st, ROT_PART_ALIGN, rot_area(PAD + x, y, (INNER + 2) * (i + 1) / 6 - x - 2, 28), NULL);
+        part->setting = setting;
+        part->value = i;
+    }
+    rot_spot spot = {0};
+    rot_parse_spot(place, &spot);
+    describe(st->where, sizeof st->where, spot);
+    put(st, ROT_PART_NOTE, rot_area(PAD, y + 30, INNER, LINE), st->where);
+    put(st, ROT_PART_NOTE, rot_area(PAD, y + 48, INNER, LINE), hint);
+    return y + 78;
+}
+
+static int place_tab(rot_shelf_settings *st, const rot_config *cfg, int y) {
+    y = heading(st, PAD, y, INNER, "Where the pile stands") + 4;
+    return map(st, ROT_SET_PLACE, true, cfg->shelf_place,
+               st->alone ? "Drag the pile here." : "Drag the pile here, or the real one on your screen.", y);
+}
+
+static int capture_tab(rot_shelf_settings *st, const rot_config *cfg, int y) {
     static const char *const copies[] = {"Automatic", "Picture", "File path", "Nothing"};
     static const char *const notes[] = {
         "Copies the picture only while the pile is turned off.",
@@ -208,23 +286,6 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
         "Pictures show the screen as you see it.",
         "Pictures show the window beneath. Hyprland only.",
     };
-    st->count = 0;
-    put(st, ROT_PART_BACK, rot_area(PAD, 10, 64, 26), st->alone ? "Close" : "Back");
-    put(st, st->error ? ROT_PART_WARNING : ROT_PART_HEADING, rot_area(PAD + 72, 11, INNER - 72, LINE),
-        st->error ? st->error : "Settings");
-    int y = looks(st, HEAD - st->scroll);
-    if (dyed) {
-        y = colours(st, y);
-    }
-    heading(st, PAD, y, 190, "Size");
-    y = heading(st, PAD + 202, y, 110, "Drag tip");
-    choices(st, ROT_SET_SIZE, rot_area(PAD, y, 190, 28), sizes, 3);
-    choices(st, ROT_SET_HINT, rot_area(PAD + 202, y, 110, 28), hints, 2);
-    heading(st, PAD, y + 38, 190, "Corner");
-    y = heading(st, PAD + 202, y + 38, 110, "Movement");
-    choices(st, ROT_SET_CORNER, rot_area(PAD, y, 190, 28), NULL, 4);
-    choices(st, ROT_SET_MOTION, rot_area(PAD + 202, y, 110, 28), movement, 2);
-    y = programs(st, cfg, y + 40);
     y = heading(st, PAD, y, INNER, "Copy after each capture");
     choices(st, ROT_SET_COPY, rot_area(PAD, y, INNER, 28), copies, 4);
     put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), notes[rot_setting_value(st, cfg, ROT_SET_COPY)]);
@@ -232,67 +293,134 @@ static void rows(rot_shelf_settings *st, bool dyed, const rot_config *cfg) {
     choices(st, ROT_SET_LAYERS, rot_area(PAD, y, 206, 28), layers, 2);
     put(st, ROT_PART_NOTE, rot_area(PAD, y + 29, INNER, LINE), covers[rot_setting_value(st, cfg, ROT_SET_LAYERS)]);
     y = folders(st, cfg, y + 60);
-    y = reader(st, cfg, y);
+    return programs(st, cfg, y);
+}
+
+static int scroll_tab(rot_shelf_settings *st, const rot_config *cfg, int y) {
+    static const char *const border[] = {"Show", "Hide"}, *const widths[] = {"Thin", "Medium", "Thick"};
+    static const char *const places[] = {"Beside the box", "Fixed place"};
+    two(st, y, "Thickness", "Border");
+    choices(st, ROT_SET_BORDER_WIDTH, rot_area(PAD, y + 20, 190, 28), widths, 3);
+    choices(st, ROT_SET_BORDER, rot_area(PAD + 202, y + 20, 110, 28), border, 2);
+    y = heading(st, PAD, y + 58, INNER, "Colour of the border");
+    int count = 0;
+    while (rot_settings_border(count) >= 0) {
+        count++;
+    }
+    choices(st, ROT_SET_BORDER_COLOUR, rot_area(PAD, y, INNER, 28), NULL, count);
+    y = heading(st, PAD, y + 38, INNER, "Scroll and Stop button");
+    choices(st, ROT_SET_BUTTON, rot_area(PAD, y, INNER, 28), places, 2);
+    bool fixed = strcmp(cfg->scroll_button, "box") != 0;
+    return map(st, ROT_SET_BUTTON, fixed, cfg->scroll_button,
+               fixed ? "Beside the box if the box lies there." : "Drag the button to give it a fixed place.", y + 36);
+}
+
+static void rows(rot_shelf_settings *st, rot_tab tab, bool dyed, const rot_config *cfg) {
+    static const char *const tabs[] = {"Look", "Place", "Capture", "Scroll", "Text"};
+    static_assert(sizeof tabs / sizeof *tabs == ROT_TAB_COUNT, "one name for each tab");
+    st->count = 0;
+    put(st, ROT_PART_BACK, rot_area(PAD, 10, 64, 26), st->alone ? "Close" : "Back");
+    put(st, st->error ? ROT_PART_WARNING : ROT_PART_HEADING, rot_area(PAD + 72, 11, INNER - 72, LINE),
+        st->error ? st->error : "Settings");
+    choices(st, ROT_SET_TAB, rot_area(PAD, TABS, INNER, 28), tabs, ROT_TAB_COUNT);
+    int y = HEAD - st->scroll;
+    switch (tab) {
+    case ROT_TAB_PLACE:
+        y = place_tab(st, cfg, y);
+        break;
+    case ROT_TAB_CAPTURE:
+        y = capture_tab(st, cfg, y);
+        break;
+    case ROT_TAB_SCROLL:
+        y = scroll_tab(st, cfg, y);
+        break;
+    case ROT_TAB_TEXT:
+        y = reader(st, cfg, y);
+        break;
+    default:
+        y = look_tab(st, dyed, y);
+    }
     st->reach = y + st->scroll;
 }
 
-/* With every section, so a look without colours leaves the card where it is. */
+/* Every tab has the height of the tallest of those that never grow, so the card stays as it is. */
 static int full_height(rot_shelf_settings *st, const rot_config *cfg) {
-    rows(st, true, cfg);
-    return st->reach;
+    int most = 0;
+    static const rot_tab still[] = {ROT_TAB_LOOK, ROT_TAB_PLACE, ROT_TAB_SCROLL};
+    for (size_t i = 0; i < sizeof still / sizeof *still; i++) {
+        rows(st, still[i], true, cfg);
+        most = st->reach > most ? st->reach : most;
+    }
+    return most;
 }
 
-rot_shelf_box rot_settings_room(rot_shelf_settings *st, const rot_shelf_model *m) {
-    return rot_area(0, 0, 760, full_height(st, m->shown) + 140);
+static bool overlaps(rot_shelf_box a, rot_shelf_box b) {
+    return a.w && b.w && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 }
 
+/* Between B and the corner that the pile hangs in, how far B reaches from it. */
 static int extent(const rot_shelf_layout *l, rot_shelf_box b, bool across) {
     b = rot_shelf_outer(l, b);
     if (!b.w) {
         return 0;
     }
-    return across ? l->left ? b.x + b.w : l->surface_width - b.x : l->top ? b.y + b.h : l->surface_height - b.y;
+    return across   ? l->left ? b.x + b.w - l->corner_x : l->corner_x - b.x
+           : l->top ? b.y + b.h - l->corner_y
+                    : l->corner_y - b.y;
+}
+
+static int clamp(int value, int most) {
+    return value < EDGE ? EDGE : value > most ? (most > EDGE ? most : EDGE) : value;
+}
+
+/* Beside the pile, on the side where the output has more room. */
+static void settle(rot_shelf_settings *st, const rot_shelf_layout *l, const rot_shelf_box *places, size_t count) {
+    int offset = 0, lift = extent(l, l->hint, false) + 6 + l->skin->margin;
+    for (size_t i = 0; i < count; i++) {
+        int reach = extent(l, places[i], true);
+        offset = reach > offset ? reach : offset;
+    }
+    offset += 6 + l->skin->margin;
+    int spare = (l->left ? l->surface_width - l->corner_x : l->corner_x) - EDGE - offset;
+    st->fit = spare < WIDTH ? (float)spare / (float)WIDTH : 1;
+    int w = (int)((float)WIDTH * st->fit), h = (int)ceilf((float)st->reach * st->fit);
+    st->at_x = l->left ? l->corner_x + offset : l->corner_x - offset - w;
+    st->at_y = clamp(l->top ? l->corner_y + lift : l->corner_y - lift - h, l->surface_height - EDGE - h);
+    st->set = true;
 }
 
 void rot_settings_arrange(rot_shelf_settings *st, rot_shelf_layout *l, const rot_shelf_model *m) {
     const rot_config *cfg = m->shown;
     rot_shelf_box places[5 + ROT_SHELF_ROWS] = {l->pile[0], l->pile[1], l->pile[2], l->close, l->settings};
+    size_t count = 5 + l->rows;
     memcpy(places + 5, l->cards, l->rows * sizeof *l->cards);
-    int offset = 0, lift = extent(l, l->hint, false);
-    for (size_t i = 0; i < 5 + l->rows; i++) {
-        int reach = extent(l, places[i], true);
-        offset = reach > offset ? reach : offset;
+    st->screen_w = l->surface_width;
+    st->screen_h = l->surface_height;
+    st->half[0] = st->tab == ROT_TAB_SCROLL ? 56 : (float)l->skin->center * l->size;
+    st->half[1] = st->tab == ROT_TAB_SCROLL ? 29 : (float)l->skin->middle * l->size;
+    int scroll = st->scroll;
+    st->scroll = 0;
+    int full = full_height(st, cfg);
+    st->reach = full;
+    bool clear = st->set;
+    for (size_t i = 0; i < count; i++) {
+        rot_shelf_box card = rot_area(st->at_x, st->at_y, (int)((float)WIDTH * st->fit), (int)((float)full * st->fit));
+        clear &= !overlaps(rot_shelf_outer(l, places[i]), card);
     }
-    offset += 6 + l->skin->margin;
-    lift += 6 + l->skin->margin;
-    if (st->held && st->offset) {
-        offset = st->offset;
-        lift = st->lift;
+    if (!st->set || (!clear && !st->held)) {
+        settle(st, l, places, count);
     }
-    int spare = l->surface_width - EDGE - offset;
-    st->fit = spare < WIDTH ? (float)spare / (float)WIDTH : 1;
-    int full = (int)ceilf((float)full_height(st, cfg) * st->fit);
-    if (lift + full + EDGE > l->surface_height) {
-        lift = l->surface_height - full - EDGE;
-        lift = lift < EDGE ? EDGE : lift;
+    int room = l->surface_height - st->at_y - EDGE, tall = (int)ceilf((float)full * st->fit);
+    int height = tall < room ? full : (int)((float)room / st->fit);
+    st->scroll = scroll;
+    rows(st, st->tab, l->skin->dyed, cfg);
+    if (st->scroll && st->scroll > st->reach - height) {
+        st->scroll = st->reach > height ? st->reach - height : 0;
+        rows(st, st->tab, l->skin->dyed, cfg);
     }
-    st->offset = offset;
-    st->lift = lift;
-    int room = l->surface_height - lift - EDGE;
-    full = full < room ? full : room;
-    int units = (int)((float)room / st->fit);
-    rows(st, l->skin->dyed, cfg);
-    int height = st->reach < units ? st->reach : units;
-    if (st->scroll > st->reach - height) {
-        st->scroll = st->reach - height;
-        rows(st, l->skin->dyed, cfg);
-    }
-    st->body = rot_area(0, HEAD, WIDTH, height - HEAD);
-    int w = (int)((float)WIDTH * st->fit), h = (int)ceilf((float)height * st->fit);
-    int y = l->top ? lift : l->surface_height - lift - full;
-    l->panel = rot_area(l->left ? offset : l->surface_width - offset - w, y, w, h);
-    rot_shelf_box tip = rot_shelf_outer(l, l->hint), p = l->panel;
-    if (tip.x < p.x + p.w && p.x < tip.x + tip.w && tip.y < p.y + p.h && p.y < tip.y + tip.h) {
+    st->body = rot_area(0, HEAD - 6, WIDTH, height - HEAD + 6);
+    l->panel = rot_area(st->at_x, st->at_y, (int)((float)WIDTH * st->fit), tall < room ? tall : room);
+    if (overlaps(rot_shelf_outer(l, l->hint), l->panel)) {
         l->hint = (rot_shelf_box){0};
     }
 }
@@ -359,7 +487,7 @@ static void plate(rot_canvas *c, rot_shelf_box b, uint32_t fill, const rot_card_
 
 /* The choices of these settings stand side by side, so the mark of the chosen one can go from one to the next. */
 static bool glides(rot_setting setting) {
-    return setting != ROT_SET_ACTIONS && setting != ROT_SET_LANGUAGES;
+    return setting != ROT_SET_ACTIONS && setting != ROT_SET_LANGUAGES && setting != ROT_SET_PLACE;
 }
 
 static const rot_part *choice_of(const rot_shelf_settings *st, int setting, int value) {
@@ -374,7 +502,7 @@ static const rot_part *choice_of(const rot_shelf_settings *st, int setting, int 
 
 bool rot_settings_glide(rot_shelf_settings *st, const rot_config *shown, float ms) {
     bool moving = false;
-    for (int i = 0; i < ROT_SETTING_COUNT; i++) {
+    for (int i = 0; i <= ROT_SET_TAB; i++) {
         if (!glides((rot_setting)i)) {
             continue;
         }
@@ -442,8 +570,17 @@ static void bed(rot_canvas *c, const rot_part *part, int layer, const rot_card_s
     const rot_shelf_settings *st = c->m->settings;
     bool on = rot_settings_chose(st, c->m->shown, part);
     rot_shelf_box b = part->box, at = on ? mark(c, part) : b;
+    if (part->setting == ROT_SET_TAB) {
+        if (on && layer == MARKS) {
+            rot_put(c, rot_area(at.x + 6, at.y + at.h - 4, at.w - 12, 2), UMBER_FILL, rot_paint(accent), 1);
+        }
+        return;
+    }
     if (layer == MARKS) {
-        if (on && part->setting == ROT_SET_SKIN) {
+        if (on && part->setting == ROT_SET_BORDER_COLOUR) {
+            rot_put(c, rot_expand(at, -1), UMBER_BORDER, rot_paint(style->ink), round_of(style, at))->p[0] =
+                2 * c->scale;
+        } else if (on && part->setting == ROT_SET_SKIN) {
             at = swatch(at);
             rot_put(c, at, UMBER_BORDER, rot_paint(style->ink), round_of(style, at))->p[0] = 2 * c->scale;
         } else if (on) {
@@ -474,11 +611,14 @@ static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *st
     }
     uint32_t ink = on ? rot_stripe_ink(accent) : style->ink;
     rot_shelf_box b = part->box;
-    if (part->setting == ROT_SET_CORNER) {
-        int in = style->radius > 12 ? 10 : 5, down = in / 2 + 3;
-        int x = part->value % 2 ? b.x + b.w - 16 - in : b.x + in,
-            y = part->value > 1 ? b.y + b.h - 10 - down : b.y + down;
-        rot_put(c, rot_area(x, y, 16, 10), UMBER_FILL, rot_paint(ink), 0);
+    if (part->setting == ROT_SET_TAB) {
+        bool near = c->m->settings->hover.setting == ROT_SET_TAB && c->m->settings->hover.value == part->value;
+        words(c, b, part->label, style->text, on || near ? style->ink : style->quiet, true);
+    } else if (part->setting == ROT_SET_BORDER_COLOUR) {
+        rot_shelf_box spot = rot_expand(b, -7);
+        float r = round_of(style, spot);
+        rot_put(c, spot, UMBER_FILL, rot_paint((uint32_t)rot_settings_border(part->value)), r);
+        rot_put(c, spot, UMBER_BORDER, 0x40000000U, r)->p[0] = c->scale;
     } else if (part->aside) {
         int split = b.w / 2;
         words(c, rot_area(b.x + 8, b.y, split - 8, b.h), part->label, style->text, ink, false);
@@ -487,6 +627,80 @@ static void choice(rot_canvas *c, const rot_part *part, const rot_card_style *st
     } else {
         words(c, b, part->label, style->text, ink, true);
     }
+}
+
+/* A line, and two bars that keep to it. */
+static void align_icon(rot_canvas *c, rot_shelf_box b, int value, uint32_t ink) {
+    int x = b.x + b.w / 2, y = b.y + b.h / 2, side = value % 3 - 1;
+    bool upright = value < 3;
+    for (int i = -1; i < 2; i++) {
+        int length = !i ? 16 : i < 0 ? 12 : 7, thick = i ? 4 : 2;
+        int along = !i         ? -8
+                    : side < 0 ? -5
+                    : side > 0 ? 5 - length
+                               : -length / 2,
+            across = i ? 5 * i - 2 : 7 * side - 1;
+        /* The line lies across the bars. */
+        bool flat = upright == (i != 0);
+        rot_shelf_box bar =
+            flat ? rot_area(x + along, y + across, length, thick) : rot_area(x + across, y + along, thick, length);
+        rot_put(c, bar, UMBER_FILL, ink, 0);
+    }
+}
+
+static int across_map(float at, int screen, int length) {
+    return (int)roundf(at * (float)length / (float)screen);
+}
+
+/* The output in small, with what is dragged in it. */
+static void screen(rot_canvas *c, const rot_part *part, const rot_card_style *style, uint32_t accent) {
+    const rot_shelf_settings *st = c->m->settings;
+    const rot_config *cfg = c->m->shown;
+    rot_shelf_box b = part->box;
+    float r = style->radius ? 6 : 0;
+    rot_put(c, b, UMBER_FILL, style->glass ? 0x24ffffffU : rot_paint(style->field), r);
+    rot_put(c, b, UMBER_BORDER, rot_paint(style->quiet), r)->p[0] = c->scale;
+    bool button = part->setting == ROT_SET_BUTTON;
+    float w = (float)st->screen_w, h = (float)st->screen_h, x, y;
+    rot_spot spot;
+    rot_shelf_box mark = rot_area(0, 0, 24, 16);
+    if (!button) {
+        mark.w = across_map(150 * c->l->size, st->screen_w, b.w);
+        mark.h = across_map(100 * c->l->size, st->screen_w, b.w);
+    }
+    mark.w = mark.w < 14 ? 14 : mark.w;
+    mark.h = mark.h < 10 ? 10 : mark.h;
+    if (button) {
+        rot_shelf_box region = rot_area(b.x + b.w * 3 / 10, b.y + b.h / 5, b.w * 2 / 5, b.h / 2);
+        rot_put(c, region, UMBER_FILL, rot_paint(style->paper), 0);
+        if (cfg->overlay_enabled) {
+            int line = cfg->overlay_width > 6 ? 3 : cfg->overlay_width > 3 ? 2 : 1;
+            rot_put(c, rot_expand(region, line), UMBER_BORDER, rot_paint(cfg->overlay_color_rgba >> 8), 0)->p[0] =
+                (float)line * c->scale;
+        }
+        mark.x = region.x + region.w - mark.w;
+        mark.y = region.y + region.h + 5;
+    }
+    if (rot_parse_spot(button ? cfg->scroll_button : cfg->shelf_place, &spot)) {
+        x = st->half[0] + spot.across * (w - 2 * st->half[0]);
+        y = st->half[1] + spot.down * (h - 2 * st->half[1]);
+        mark.x = b.x + across_map(x, st->screen_w, b.w) - mark.w / 2;
+        mark.y = b.y + across_map(y, st->screen_h, b.h) - mark.h / 2;
+        mark.x = mark.x < b.x + 2 ? b.x + 2 : mark.x > b.x + b.w - mark.w - 2 ? b.x + b.w - mark.w - 2 : mark.x;
+        mark.y = mark.y < b.y + 2 ? b.y + 2 : mark.y > b.y + b.h - mark.h - 2 ? b.y + b.h - mark.h - 2 : mark.y;
+        bool held = st->pressed.kind == ROT_PART_MAP;
+        if (held && st->snapped[0]) {
+            int at = spot.across < .5f ? mark.x : spot.across > .5f ? mark.x + mark.w - 1 : mark.x + mark.w / 2;
+            rot_put(c, rot_area(at, b.y + 1, 1, b.h - 2), UMBER_FILL, rot_paint(accent), 0);
+        }
+        if (held && st->snapped[1]) {
+            int at = spot.down < .5f ? mark.y : spot.down > .5f ? mark.y + mark.h - 1 : mark.y + mark.h / 2;
+            rot_put(c, rot_area(b.x + 1, at, b.w - 2, 1), UMBER_FILL, rot_paint(accent), 0);
+        }
+    }
+    float round = fminf(r, (float)mark.h / 2);
+    rot_put(c, mark, UMBER_FILL, rot_paint(accent), round);
+    rot_put(c, mark, UMBER_BORDER, rot_paint(style->ink), round)->p[0] = c->scale;
 }
 
 static void draw_part(rot_canvas *c, const rot_part *part, const rot_card_style *style, uint32_t accent) {
@@ -523,6 +737,19 @@ static void draw_part(rot_canvas *c, const rot_part *part, const rot_card_style 
     case ROT_PART_CHOICE:
         choice(c, part, style, accent);
         break;
+    case ROT_PART_MAP:
+        screen(c, part, style, accent);
+        break;
+    case ROT_PART_ALIGN: {
+        rot_spot spot = {.across = -1, .down = -1};
+        rot_parse_spot(part->setting == ROT_SET_BUTTON ? c->m->shown->scroll_button : c->m->shown->shelf_place, &spot);
+        bool on = 2 * (part->value < 3 ? spot.across : spot.down) == (float)(part->value % 3);
+        near &= st->hover.value == part->value;
+        uint32_t fill = on ? accent : rot_mix(style->field, accent, near ? .5f : 0);
+        plate(c, part->box, on || near ? fill : style->field, style);
+        align_icon(c, part->box, part->value, rot_paint(on ? rot_stripe_ink(accent) : style->ink));
+        break;
+    }
     case ROT_PART_BACK:
     case ROT_PART_READER:
         plate(c, part->box, near ? rot_mix(style->field, accent, c->m->moves ? c->m->moves->near : 1) : style->field,
@@ -594,6 +821,28 @@ void rot_settings_draw(rot_canvas *c) {
     if (!st) {
         return;
     }
+    c->aside = true;
+    if (st->carried) {
+        float x = roundf(((float)c->l->corner_x + (c->l->left ? st->half[0] : -st->half[0])) * unit);
+        float y = roundf(((float)c->l->corner_y + (c->l->top ? st->half[1] : -st->half[1])) * unit);
+        c->scale = 1;
+        rot_carry(c, 0, 0, 1);
+        uint32_t line = rot_paint(chosen(c, style));
+        if (st->snapped[0]) {
+            rot_put(c, rot_area((int)x, 0, 2, (int)((float)c->l->surface_height * unit)), UMBER_FILL, line, 0);
+        }
+        if (st->snapped[1]) {
+            rot_put(c, rot_area(0, (int)y, (int)((float)c->l->surface_width * unit), 2), UMBER_FILL, line, 0);
+        }
+    }
+    if (c->l->sample.w) {
+        /* The button as it will stand there, which only the map moves. */
+        rot_shelf_box b = rot_button_box(c->l->skin), at = c->l->sample;
+        c->scale = unit;
+        c->colour = c->m->shown->overlay_color_rgba >> 8;
+        rot_carry(c, 0, 0, c->m->moves ? c->m->moves->panel : 1);
+        c->l->skin->button(c, rot_area(at.x + b.x, at.y + b.y, b.w, b.h), ROT_SHELF_STOP, "Stop");
+    }
     rot_shelf_box p = c->l->panel;
     uint32_t accent = chosen(c, style), first = c->count, pane = c->pane_count;
     c->scale = unit * st->fit;
@@ -611,7 +860,7 @@ void rot_settings_draw(rot_canvas *c) {
     for (int layer = FIELDS; layer <= WORDS; layer++) {
         for (size_t i = 0; i < st->count; i++) {
             const rot_part *part = &st->parts[i];
-            bool header = i < 2, chosen_one = part->kind == ROT_PART_CHOICE;
+            bool header = i < ROT_HEADER_PARTS, chosen_one = part->kind == ROT_PART_CHOICE;
             if ((layer != WORDS && !chosen_one) || (!header && (part->box.y + part->box.h <= st->body.y - 40 ||
                                                                 part->box.y >= st->body.y + st->body.h + 40))) {
                 continue;

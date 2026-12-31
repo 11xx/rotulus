@@ -34,7 +34,7 @@ rot_config rot_config_default(void) {
         .shelf_hint = true,
         .shelf_skin = "spines",
         .shelf_size = "medium",
-        .shelf_corner = "bottom-right",
+        .shelf_place = "bottom-right",
         .scroll_button = "box",
         .text_ask_download = true,
         .max_age_hours = 24,
@@ -428,13 +428,13 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             memcpy(cfg->shelf_size, val, strlen(val) + 1);
             return true;
         }
-        if (!strcmp(key, "corner")) {
-            if (strcmp(val, "bottom-right") && strcmp(val, "bottom-left") && strcmp(val, "top-right") &&
-                strcmp(val, "top-left")) {
-                set_err(err_buf, err_cap, "invalid shelf.corner", val);
+        if (!strcmp(key, "place") || !strcmp(key, "corner")) {
+            rot_spot spot;
+            if (!rot_parse_spot(val, &spot)) {
+                set_err(err_buf, err_cap, "invalid shelf.place (a corner or a place such as 62% 100%)", val);
                 return false;
             }
-            memcpy(cfg->shelf_corner, val, strlen(val) + 1);
+            rot_print_spot(spot, cfg->shelf_place);
             return true;
         }
     }

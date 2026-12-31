@@ -30,9 +30,7 @@ static const struct {
     [ROT_SET_HINT] = {.key = "shelf.hint",
                       .error = "Drag tip not saved. The old choice is back.",
                       .words = {"true", "false"}},
-    [ROT_SET_CORNER] = {.key = "shelf.corner",
-                        .error = "Corner not saved. The old one is back.",
-                        .words = {"top-left", "top-right", "bottom-left", "bottom-right"}},
+    [ROT_SET_PLACE] = {.key = "shelf.place", .error = "Place not saved. The old one is back."},
     [ROT_SET_MOTION] = {.key = "interface.motion",
                         .error = "Movement not saved. The old choice is back.",
                         .words = {"true", "false"}},
@@ -46,8 +44,22 @@ static const struct {
     [ROT_SET_FOLDER] = {.key = "output.directory", .error = "Folder not saved. The old one is back."},
     [ROT_SET_LANGUAGES] = {.key = "text.languages", .error = "Languages not saved. The old ones are back."},
     [ROT_SET_READER] = {.key = "text.provider", .error = "Reader not saved. The old one is back."},
+    [ROT_SET_BORDER] = {.key = "overlay.enabled",
+                        .error = "Border not saved. The old choice is back.",
+                        .words = {"true", "false"}},
+    [ROT_SET_BORDER_WIDTH] = {.key = "overlay.width",
+                              .error = "Thickness not saved. The old one is back.",
+                              .words = {"2", "4", "8"}},
+    [ROT_SET_BORDER_COLOUR] = {.key = "overlay.color", .error = "Colour not saved. The old one is back."},
+    [ROT_SET_BUTTON] = {.key = "scroll.button", .error = "Place not saved. The old one is back."},
 };
 static_assert(sizeof table / sizeof *table == ROT_SETTING_COUNT, "one row for each setting");
+
+static const int borders[] = {0xF6C177, 0x9CCFD8, 0x3E8FB0, 0xC4A7E7, 0x8FD694, 0xFFFFFF};
+
+int rot_settings_border(int index) {
+    return index >= 0 && (size_t)index < sizeof borders / sizeof *borders ? borders[index] : -1;
+}
 
 /* The longest is a list of languages. */
 typedef struct setting_text {
@@ -170,8 +182,22 @@ static setting_text describe(const rot_config *cfg, rot_setting setting) {
     case ROT_SET_HINT:
         text = cfg->shelf_hint ? "true" : "false";
         break;
-    case ROT_SET_CORNER:
-        text = cfg->shelf_corner;
+    case ROT_SET_PLACE:
+        text = cfg->shelf_place;
+        break;
+    case ROT_SET_BORDER:
+        text = cfg->overlay_enabled ? "true" : "false";
+        break;
+    case ROT_SET_BORDER_WIDTH:
+        snprintf(out.text, sizeof out.text, "%u", cfg->overlay_width);
+        return out;
+    case ROT_SET_BORDER_COLOUR:
+        snprintf(out.text, sizeof out.text, "#%08X", cfg->overlay_color_rgba);
+        return out;
+    case ROT_SET_BUTTON:
+        text = cfg->scroll_button;
+        break;
+    case ROT_SET_TAB:
         break;
     case ROT_SET_MOTION:
         text = cfg->motion ? "true" : "false";
@@ -209,6 +235,19 @@ static bool screenshots(const rot_shelf_settings *st, char *path, size_t cap) {
 
 int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_setting setting) {
     setting_text now = describe(cfg, setting), path;
+    if (setting == ROT_SET_TAB) {
+        return (int)st->tab;
+    }
+    if (setting == ROT_SET_BUTTON) {
+        return strcmp(now.text, "box") != 0;
+    }
+    if (setting == ROT_SET_BORDER_COLOUR) {
+        int i = 0;
+        while (rot_settings_border(i) >= 0 && (uint32_t)rot_settings_border(i) != cfg->overlay_color_rgba >> 8) {
+            i++;
+        }
+        return rot_settings_border(i) >= 0 ? i : -1;
+    }
     if (setting == ROT_SET_COLOUR) {
         return cfg->shelf_colour_rgba != 0;
     }
@@ -227,7 +266,7 @@ int rot_setting_value(const rot_shelf_settings *st, const rot_config *cfg, rot_s
         const rot_skin *skin = rot_skin_at((size_t)i);
         const char *word = setting == ROT_SET_SKIN ? skin ? skin->name : NULL : i < 4 ? table[setting].words[i] : NULL;
         if (!word || !strcmp(word, now.text)) {
-            return word ? i : 0;
+            return word ? i : setting == ROT_SET_BORDER_WIDTH ? -1 : 0;
         }
     }
 }
@@ -250,15 +289,20 @@ static void sync_hue(rot_shelf_settings *st, const rot_config *shown) {
 }
 
 static bool dragging(const rot_shelf_settings *st) {
-    return st->pressed.kind == ROT_PART_FIELD || st->pressed.kind == ROT_PART_HUE;
+    return st->pressed.kind == ROT_PART_FIELD || st->pressed.kind == ROT_PART_HUE || st->pressed.kind == ROT_PART_MAP;
+}
+
+/* What the pointer is changing now, which is saved once it lets go. */
+static rot_setting dragged(const rot_shelf_settings *st) {
+    return st->pressed.kind == ROT_PART_MAP ? st->pressed.setting : ROT_SET_COLOUR;
 }
 
 void rot_settings_reload(rot_shelf_settings *st, rot_config *shown, const rot_config *file) {
     rot_config next = *file;
     for (int i = 0; i < ROT_SETTING_COUNT; i++) {
         rot_setting setting = (rot_setting)i;
-        if (st->pending & 1U << i || (st->saving && st->sent == setting) ||
-            (setting == ROT_SET_COLOUR && dragging(st))) {
+        if (st->pending & 1U << i || (st->saving && st->sent == setting) || (dragging(st) && setting == dragged(st)) ||
+            (st->carried && setting == ROT_SET_PLACE)) {
             setting_text text = describe(shown, setting);
             rot_config_apply(&next, table[setting].key, text.text);
         }
@@ -322,6 +366,7 @@ void rot_settings_open(rot_shelf_settings *st, rot_config *shown) {
     st->open = true;
     st->held = false;
     st->scroll = 0;
+    st->set = st->carried = false;
     st->error = NULL;
     st->hover = st->pressed = (rot_part){0};
     memset(st->marks, 0, sizeof st->marks);
@@ -446,7 +491,30 @@ void rot_settings_chosen(rot_shelf_settings *st, rot_config *shown) {
     }
 }
 
+void rot_settings_place(rot_config *shown, rot_setting setting, rot_spot spot) {
+    rot_print_spot(spot, setting == ROT_SET_BUTTON ? shown->scroll_button : shown->shelf_place);
+}
+
+static rot_spot placed(const rot_config *shown, rot_setting setting) {
+    rot_spot spot;
+    return rot_parse_spot(setting == ROT_SET_BUTTON ? shown->scroll_button : shown->shelf_place, &spot)
+               ? spot
+               : (rot_spot){.across = .5f, .down = 1};
+}
+
+static void align(rot_shelf_settings *st, rot_config *shown, rot_part part) {
+    rot_spot spot = placed(shown, part.setting);
+    *(part.value < 3 ? &spot.across : &spot.down) = (float)(part.value % 3) / 2;
+    rot_settings_place(shown, part.setting, spot);
+    rot_settings_change(st, part.setting);
+}
+
 static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
+    if (part.setting == ROT_SET_TAB) {
+        st->tab = (rot_tab)part.value;
+        st->scroll = 0;
+        return;
+    }
     if (part.setting == ROT_SET_FOLDER && part.value == 2) {
         choose_folder(st);
         return;
@@ -463,6 +531,10 @@ static void choose(rot_shelf_settings *st, rot_config *shown, rot_part part) {
     if (part.setting == ROT_SET_COLOUR) {
         shown->shelf_colour_rgba = part.value ? rot_from_hsv(st->hue) << 8 | 255 : 0;
         next = describe(shown, ROT_SET_COLOUR);
+    } else if (part.setting == ROT_SET_BORDER_COLOUR) {
+        snprintf(next.text, sizeof next.text, "#%06X", (unsigned)rot_settings_border(part.value));
+    } else if (part.setting == ROT_SET_BUTTON) {
+        snprintf(next.text, sizeof next.text, "%s", part.value ? "50% 100%" : "box");
     } else if (part.setting == ROT_SET_FOLDER) {
         if (part.value && !screenshots(st, next.text, sizeof next.text)) {
             return;
@@ -498,7 +570,7 @@ void rot_settings_wheel(rot_shelf_settings *st, double value) {
 static rot_part part_at(const rot_shelf_settings *st, float x, float y) {
     for (size_t i = 0; i < st->count; i++) {
         rot_part part = st->parts[i];
-        bool shown = i < 2 || rot_shelf_inside(st->body, (int)x, (int)y);
+        bool shown = i < ROT_HEADER_PARTS || rot_shelf_inside(st->body, (int)x, (int)y);
         rot_shelf_box b = part.kind == ROT_PART_HUE ? rot_expand(part.box, 4) : part.box;
         if (shown && part.kind >= ROT_PART_BACK && rot_shelf_inside(b, (int)x, (int)y)) {
             return part;
@@ -512,6 +584,14 @@ static bool same_part(rot_part a, rot_part b) {
 }
 
 static void pick(rot_shelf_settings *st, rot_config *shown, float x, float y) {
+    if (st->pressed.kind == ROT_PART_MAP) {
+        rot_shelf_box map = st->pressed.box;
+        float one = (float)st->screen_w / (float)map.w;
+        rot_spot spot = rot_spot_near(st->half, st->screen_w, st->screen_h, (x - (float)map.x) * one,
+                                      (y - (float)map.y) * one, 4 * one, st->snapped);
+        rot_settings_place(shown, st->pressed.setting, spot);
+        return;
+    }
     if (st->pressed.kind == ROT_PART_HUE) {
         rot_pick_hue(&st->hue, st->pressed.box, x);
     } else {
@@ -531,8 +611,8 @@ rot_part_kind rot_settings_pointer(rot_shelf_settings *st, rot_config *shown, co
     if (dragging(st)) {
         pick(st, shown, x, y);
         if (event == ROT_PANEL_RELEASE) {
+            rot_settings_change(st, dragged(st));
             st->pressed = (rot_part){0};
-            rot_settings_change(st, ROT_SET_COLOUR);
         }
         return ROT_PART_NONE;
     }
@@ -547,13 +627,15 @@ rot_part_kind rot_settings_pointer(rot_shelf_settings *st, rot_config *shown, co
     }
     if (hit.kind == ROT_PART_CHOICE) {
         choose(st, shown, hit);
+    } else if (hit.kind == ROT_PART_ALIGN) {
+        align(st, shown, hit);
     }
     return hit.kind;
 }
 
 void rot_settings_leave(rot_shelf_settings *st) {
     if (dragging(st)) {
-        rot_settings_change(st, ROT_SET_COLOUR);
+        rot_settings_change(st, dragged(st));
     }
     st->pressed = st->hover = (rot_part){0};
     st->held = false;

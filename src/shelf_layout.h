@@ -48,6 +48,9 @@ typedef struct rot_shelf_layout {
     const struct rot_skin *skin;
     float size;
     int width, height, surface_width, surface_height, origin_x, origin_y;
+    int screen_x, screen_y; /* the surface on the output */
+    int corner_x, corner_y; /* where the pile hangs, on the surface, from which everything counts */
+    rot_shelf_box sample; /* the Scroll button that the settings show in its fixed place, in surface pixels */
     bool left, top, leaving;
     rot_shelf_box travel; /* what a movement can pass over, in surface pixels */
     rot_shelf_box pile[3], badge, close, settings, hint, bar, terms, panel;
@@ -107,7 +110,7 @@ typedef struct rot_shelf_hint {
 } rot_shelf_hint;
 
 void rot_shelf_tick(rot_shelf_hint *hint, bool open, bool held, int64_t now);
-enum { ROT_SHELF_BOXES = ROT_SHELF_ROWS + 8 };
+enum { ROT_SHELF_BOXES = ROT_SHELF_ROWS + 9 };
 /* Every box a frame draws in, in surface pixels. */
 size_t rot_shelf_boxes(const rot_shelf_layout *layout, rot_shelf_box *boxes);
 /* Where the pointer stays with the pile, in surface pixels: also between two pictures, and between a picture and its
@@ -126,8 +129,17 @@ void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
 /* Where the Scroll button for REGION stands on an output: at PLACE if that is one clear of the region, and else beside
  * the region. With OVER it may cover the region if there is no room beside it. */
 bool rot_shelf_button_position(rot_rect region, rot_rect output, const char *place, bool over, rot_rect *out);
+/* PLACE is that of the pile on an output of WIDTH by HEIGHT. The surface covers all of it with the settings open. */
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,
-                       const char *corner);
+                       const char *place);
+/* The place for a pile whose middle is at X and Y of an output, in surface pixels. Within SNAP of an edge or of the
+ * middle of the output it takes that, and SNAPPED tells of it for each direction. */
+rot_spot rot_shelf_spot(const rot_shelf_layout *layout, int width, int height, float x, float y, float snap,
+                        bool snapped[2]);
+/* The same for a box of which HALF is from its middle to its sides. */
+rot_spot rot_spot_near(const float half[2], int width, int height, float x, float y, float snap, bool snapped[2]);
+/* The box of the Scroll button in a fixed place, on the output. */
+rot_shelf_box rot_shelf_button_at(rot_spot spot, int width, int height);
 /* Carry the open row and the scroll position over to a changed list. A picture that left is followed by its
  * replacement, or by the next older one, which takes its place on screen. */
 void rot_shelf_follow(rot_shelf_model *model, const rot_item *items, size_t count);

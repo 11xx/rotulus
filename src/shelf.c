@@ -70,6 +70,8 @@ typedef struct shelf {
     bool inside; /* the pointer */
     int64_t awaited; /* Until then a scroll is expected to begin or its picture to come. */
     char place[64]; /* The output for the card alone, empty for any. */
+    char hung[ROT_SPOT_TEXT]; /* where the pile stands, as in the settings */
+    float grip_x, grip_y; /* from the pointer to the middle of a pile that is carried */
 } shelf;
 
 static void free_items(shelf *s) {
@@ -255,8 +257,8 @@ static bool arrange(shelf *s) {
     if (!s->dirty && v->target.surface) {
         return true;
     }
-    const char *corner = s->cfg.shelf_corner;
-    bool turned = s->layout.left != (strstr(corner, "-left") != NULL) || s->layout.top != !strncmp(corner, "top-", 4);
+    bool turned = strcmp(s->hung, s->cfg.shelf_place) != 0;
+    memcpy(s->hung, s->cfg.shelf_place, sizeof s->hung);
     if (!s->model.expanded || !s->layer.skin->samples || turned) {
         rot_ground_reset(&s->ground);
     }
@@ -283,11 +285,11 @@ static bool arrange(shelf *s) {
     for (int pass = s->aim && v->target.surface ? 0 : 1; pass < 2; pass++) {
         s->model.hover = s->hover;
         s->model.terms = rot_shelf_text_terms(&s->text.notice, s->hover);
-        rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, corner);
+        rot_shelf_arrange(&s->layout, &s->model, (int)output.logical_w, (int)output.logical_h, s->cfg.shelf_place);
         w = s->layout.surface_width;
         h = s->layout.surface_height;
-        left = strstr(corner, "-left") ? 0 : (int)output.logical_w - w;
-        top = !strncmp(corner, "top-", 4) ? 0 : (int)output.logical_h - h;
+        left = s->layout.screen_x;
+        top = s->layout.screen_y;
         if (!pass) {
             aim(s, left, top);
         }
@@ -522,6 +524,26 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     }
 }
 
+/* With the settings for its place open, the pile goes where it is dragged. */
+static void carry(shelf *s, bool pressed) {
+    rot_shelf_settings *st = &s->settings;
+    const rot_shelf_layout *l = &s->layout;
+    if (!pressed) {
+        st->carried = false;
+        rot_settings_change(st, ROT_SET_PLACE);
+    } else if (!st->carried) {
+        st->carried = true;
+        s->grip_x = (float)l->corner_x + (l->left ? st->half[0] : -st->half[0]) - (float)s->press_x;
+        s->grip_y = (float)l->corner_y + (l->top ? st->half[1] : -st->half[1]) - (float)s->press_y;
+    }
+    if (pressed) {
+        rot_spot spot = rot_shelf_spot(l, l->surface_width, l->surface_height, (float)s->pointer_x + s->grip_x,
+                                       (float)s->pointer_y + s->grip_y, 14, st->snapped);
+        rot_settings_place(&s->cfg, ROT_SET_PLACE, spot);
+    }
+    s->dirty = true;
+}
+
 /* True if the card took the event. */
 static bool on_card(shelf *s, const ush_layer_pointer_event *ev, int x, int y) {
     rot_shelf_settings *st = &s->settings;
@@ -590,6 +612,9 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     }
     if (ev->kind == USH_LAYER_POINTER_LEAVE) {
         s->inside = false;
+        if (s->settings.carried) {
+            carry(s, false);
+        }
         s->collapse = s->settings.open || s->model.stop ? 0 : rot_shelf_now() + ROT_LINGER_MS;
         if (s->settings.open) {
             rot_settings_leave(&s->settings);
@@ -647,6 +672,13 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         s->dirty = true;
         return;
     }
+    if (s->settings.carried) {
+        carry(s, ev->kind != USH_LAYER_POINTER_BUTTON || ev->button != BTN_LEFT || ev->pressed);
+        if (!s->settings.carried) {
+            s->pressed = ROT_SHELF_NONE;
+        }
+        return;
+    }
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
         s->dirty = true;
         if (ev->pressed) {
@@ -665,6 +697,10 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         if (ev->kind == USH_LAYER_POINTER_MOTION &&
             (abs(s->pointer_x - s->press_x) >= 5 || abs(s->pointer_y - s->press_y) >= 5)) {
             bool all = s->pressed == ROT_SHELF_PILE;
+            if (s->settings.open && s->settings.tab == ROT_TAB_PLACE && all) {
+                carry(s, true);
+                return;
+            }
             uint32_t scale = ush_layer_surface_scale_num(ev->surface);
             s->dragging =
                 rot_shelf_drag(s->layer.host, scale, &s->images, &s->cfg, all ? s->items : &s->items[s->model.selected],

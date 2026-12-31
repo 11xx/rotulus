@@ -6,16 +6,16 @@
 
 enum { COVERED = 128, STEP = 2 };
 
-/* The cell at AT along an axis of LENGTH pixels with COUNT cells, or -1. FORWARD: they count from its start. */
-static int along(int at, int length, bool forward, int count) {
-    int n = (forward ? at : length - 1 - at) / ROT_GROUND_CELL;
-    return at >= 0 && at < length && n < count ? n : -1;
+/* The cell at AT along an axis with COUNT cells, or -1. They count from CORNER on, FORWARD or not. */
+static int along(int at, int corner, bool forward, int count) {
+    int away = forward ? at - corner : corner - 1 - at;
+    return away >= 0 && away / ROT_GROUND_CELL < count ? away / ROT_GROUND_CELL : -1;
 }
 
 /* The index of the cell at X and Y, or -1. */
 static int cell(const rot_shelf_layout *l, int x, int y) {
-    int row = along(y, l->surface_height, l->top, ROT_GROUND_ROWS);
-    int column = along(x, l->surface_width, l->left, ROT_GROUND_COLUMNS);
+    int row = along(y, l->corner_y, l->top, ROT_GROUND_ROWS);
+    int column = along(x, l->corner_x, l->left, ROT_GROUND_COLUMNS);
     return row >= 0 && column >= 0 ? row * ROT_GROUND_COLUMNS + column : -1;
 }
 
@@ -101,11 +101,11 @@ void rot_ground_read(rot_shelf_ground *g, const uint32_t *pixels, int width, int
     const rot_shelf_layout *l = &g->sampled;
     for (int row = 0; row < height; row++) {
         int y = g->area.y + (2 * row + 1) * g->area.h / (2 * height);
-        int cells = along(y, l->surface_height, l->top, ROT_GROUND_ROWS) * ROT_GROUND_COLUMNS;
+        int cells = along(y, l->corner_y, l->top, ROT_GROUND_ROWS) * ROT_GROUND_COLUMNS;
         /* X is the middle of the sample: area.w * (2 * i + 1) / (2 * width), carried from one to the next. */
         int x = g->area.x + g->area.w / (2 * width), part = g->area.w % (2 * width);
         for (int i = 0; i < width && cells >= 0; i++) {
-            int column = along(x, l->surface_width, l->left, ROT_GROUND_COLUMNS);
+            int column = along(x, l->corner_x, l->left, ROT_GROUND_COLUMNS);
             if (column >= 0 && !(g->cells[cells + column] & COVERED)) {
                 uint32_t p = pixels[row * width + i];
                 sum[cells + column] += (54 * (p >> 16 & 255) + 183 * (p >> 8 & 255) + 19 * (p & 255)) >> 9;

@@ -40,7 +40,7 @@ typedef struct rot_config {
     uint32_t shelf_colour_rgba;
     char shelf_skin[16];
     char shelf_size[7];
-    char shelf_corner[13];
+    char shelf_place[ROT_SPOT_TEXT];
     char scroll_button[ROT_SPOT_TEXT]; /* "box" for beside the region, or a place. */
     char text_languages[1024];
     char text_provider[258];

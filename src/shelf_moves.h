@@ -18,6 +18,9 @@ typedef struct rot_shelf_moves {
     float land; /* from 0, the newest picture above the pile, to 1 */
     float bar, bar_rise; /* the row of buttons: how much it shows, and its distance from the corner */
     float panel; /* the settings card */
+    float slide_x, slide_y; /* what the pile still lacks to a new place, in surface pixels, with the card open */
+    int home_x, home_y;
+    bool homed; /* they are known */
     float near; /* the control of the card under the pointer */
     float glow[ROT_SHELF_LAST_PROGRAM + 1]; /* how much each action is lit */
     size_t rows;

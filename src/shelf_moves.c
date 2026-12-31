@@ -90,6 +90,30 @@ static bool move_bar(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_sh
     return moving;
 }
 
+/* A place that was chosen is reached in a glide, and one that is dragged at once. */
+static bool move_home(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_shelf_model *m, float ms) {
+    if (!m->settings) {
+        v->homed = false;
+        v->slide_x = v->slide_y = 0;
+        return false;
+    }
+    const rot_shelf_settings *st = m->settings;
+    int half_x = (int)((float)l->skin->center * l->size), half_y = (int)((float)l->skin->middle * l->size);
+    int x = l->left ? l->corner_x + half_x : l->corner_x - half_x;
+    int y = l->top ? l->corner_y + half_y : l->corner_y - half_y;
+    if (st->carried || st->pressed.kind == ROT_PART_MAP) {
+        v->slide_x = v->slide_y = 0;
+    } else if (v->homed) {
+        v->slide_x += (float)(v->home_x - x);
+        v->slide_y += (float)(v->home_y - y);
+    }
+    v->home_x = x;
+    v->home_y = y;
+    v->homed = true;
+    bool moving = shift(&v->slide_x, 0, .5f, ms, 50);
+    return shift(&v->slide_y, 0, .5f, ms, 50) || moving;
+}
+
 /* Everything that a movement can pass over, so that a capture there asks the pile to step aside. */
 static rot_shelf_box reach(const rot_shelf_moves *v, const rot_shelf_layout *l) {
     rot_shelf_box boxes[ROT_SHELF_BOXES];
@@ -107,6 +131,10 @@ static rot_shelf_box reach(const rot_shelf_moves *v, const rot_shelf_layout *l) 
         top = y < top ? y : top;
         bottom = y + l->cards[i].h > bottom ? y + l->cards[i].h : bottom;
     }
+    left += (int)fminf(0, v->slide_x);
+    right += (int)fmaxf(0, v->slide_x);
+    top += (int)fminf(0, v->slide_y);
+    bottom += (int)fmaxf(0, v->slide_y);
     left = left > pad ? left - pad : 0;
     top = top > pad ? top - pad : 0;
     right = right + pad < l->surface_width ? right + pad : l->surface_width;
@@ -125,6 +153,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
             /* Rows can still change between two steps. */
             move_rows(v, l, m, 0);
             move_bar(v, l, m, 0);
+            move_home(v, l, m, 0);
             l->travel = reach(v, l);
             return;
         }
@@ -143,6 +172,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
     moving |= m->settings && rot_settings_glide(m->settings, m->shown, ms);
     moving |= move_rows(v, l, m, ms);
     moving |= move_bar(v, l, m, ms);
+    moving |= move_home(v, l, m, ms);
     v->last = moving ? now : 0;
     v->paced = stepped || !moving;
     v->next = moving ? now + (stepped ? STEP_MS : 16) : reading ? now + 33 : 0;

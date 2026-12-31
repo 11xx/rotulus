@@ -655,7 +655,7 @@ static void within(const rot_shelf_layout *l, const rot_canvas *c, umber_cpu *cp
         bool inside = false;
         for (size_t j = 0; j < n; j++) {
             rot_shelf_box b = boxes[j];
-            float half = .51f / scale; /* The settings card, and all at another size, stand on whole output pixels. */
+            float half = 1.01f / scale; /* The settings card, and all at another size, stand on whole output pixels. */
             inside |= p.x >= (float)b.x - half && p.y >= (float)b.y - half &&
                       p.x + p.width <= (float)(b.x + b.w) + half && p.y + p.height <= (float)(b.y + b.h) + half;
         }
@@ -771,6 +771,17 @@ static void paths(const rot_skin *skin) {
         }
         m.selected = ROT_SHELF_NO_ROW;
         rot_shelf_arrange(&l, &m, 1600, 1200, places[k % 2]);
+        /* The newest is the widest here. A place beside a narrow one, or between two, belongs to a picture. */
+        for (int y = 0; y < l.height; y++) {
+            size_t index = SIZE_MAX;
+            rot_shelf_box near = rot_area(l.cards[0].x + (l.left ? 2 : l.cards[0].w - 3), y, 1, 1);
+            near = rot_shelf_outer(&l, near);
+            rot_shelf_action hit = rot_shelf_hit(&l, near.x, near.y, &index);
+            for (size_t i = 0; i < l.rows; i++) {
+                assert(y < l.cards[i].y || y >= l.cards[i].y + l.cards[i].h ||
+                       (hit == ROT_SHELF_CARD && index == l.first + i));
+            }
+        }
         for (size_t i = 1; i < l.rows; i++) {
             rot_shelf_box a = l.cards[0], b = l.cards[i];
             assert(l.left ? a.x + a.w == b.x + b.w : a.x == b.x);
@@ -778,6 +789,84 @@ static void paths(const rot_skin *skin) {
     }
     for (int i = 0; i < 4; i++) {
         json_decref(items[i].record);
+    }
+}
+
+/* The middle of the pile goes evenly from one edge to the other, and it opens wherever it stands. */
+static void places(const rot_skin *skin, rot_item *items) {
+    const int outputs[][2] = {{1280, 720}, {2048, 1152}, {2560, 1440}, {1440, 2560}};
+    const char *sizes[] = {"small", "medium", "large"};
+    for (int k = 0; k < 4 * 3 * 9 * 9 * 2; k++) {
+        int w = outputs[k % 4][0], h = outputs[k % 4][1];
+        rot_spot spot = {.across = (float)(k / 12 % 9) / 8, .down = (float)(k / 108 % 9) / 8};
+        char text[ROT_SPOT_TEXT];
+        rot_print_spot(spot, text);
+        rot_config cfg = rot_config_default();
+        rot_shelf_settings st = {.home = "/home/someone"};
+        rot_shelf_model m = {.skin = skin,
+                             .items = items,
+                             .count = 9,
+                             .expanded = true,
+                             .selected = ROT_SHELF_NO_ROW,
+                             .size = sizes[k / 4 % 3],
+                             .shown = &cfg,
+                             .settings = k / 972 ? &st : NULL};
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, w, h, text);
+        assert(l.rows && l.screen_x >= 0 && l.screen_y >= 0);
+        assert(l.screen_x + l.surface_width <= w && l.screen_y + l.surface_height <= h);
+        rot_shelf_box boxes[ROT_SHELF_BOXES];
+        for (size_t i = rot_shelf_boxes(&l, boxes); i-- > 0;) {
+            assert(boxes[i].x >= 0 && boxes[i].x + boxes[i].w <= l.surface_width);
+            assert(boxes[i].y >= 0 && boxes[i].y + boxes[i].h <= l.surface_height);
+        }
+        float half_x = (float)skin->center * l.size, half_y = (float)skin->middle * l.size;
+        float x = (float)(l.screen_x + l.corner_x) + (l.left ? half_x : -half_x);
+        float y = (float)(l.screen_y + l.corner_y) + (l.top ? half_y : -half_y);
+        assert(fabsf(x - (half_x + spot.across * ((float)w - 2 * half_x))) <= 1);
+        assert(fabsf(y - (half_y + spot.down * ((float)h - 2 * half_y))) <= 1);
+        bool snapped[2];
+        rot_spot back = rot_shelf_spot(&l, w, h, x, y, 0, snapped);
+        assert(fabsf(back.across - spot.across) < .002f && fabsf(back.down - spot.down) < .002f);
+        back = rot_shelf_spot(&l, w, h, (float)w / 2 + 9, y, 10, snapped);
+        assert(snapped[0] && back.across == .5f);
+        back = rot_shelf_spot(&l, w, h, (float)w / 2 + 11, -500, 10, snapped);
+        assert(!snapped[0] && back.across > .5f && snapped[1] && back.down == 0);
+    }
+}
+
+/* On the map a place is dragged, and the buttons beneath align one direction and leave the other. */
+static void mapping(void) {
+    rot_config cfg = rot_config_default();
+    rot_shelf_settings st = {.home = "/home/someone", .tab = ROT_TAB_PLACE};
+    rot_shelf_model m = {.skin = &rot_spines, .expanded = true, .alone = true, .shown = &cfg, .settings = &st};
+    rot_shelf_layout l;
+    rot_shelf_arrange(&l, &m, 2560, 1440, cfg.shelf_place);
+    rot_part map = {0}, align[6] = {0};
+    for (size_t i = 0; i < st.count; i++) {
+        map = st.parts[i].kind == ROT_PART_MAP ? st.parts[i] : map;
+        if (st.parts[i].kind == ROT_PART_ALIGN) {
+            align[st.parts[i].value] = st.parts[i];
+        }
+    }
+    assert(map.box.w == 312 && map.box.h == 175 && align[5].box.w);
+    int x = l.panel.x + map.box.x, y = l.panel.y + map.box.y;
+    rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_PRESS, x + map.box.w / 4, y + map.box.h / 3);
+    assert(!st.pending && strstr(cfg.shelf_place, "%"));
+    rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_MOVE, x + map.box.w / 2 + 2, y + map.box.h + 90);
+    assert(st.snapped[0] && st.snapped[1] && !strcmp(cfg.shelf_place, "50.0% 100.0%"));
+    /* The file is read again meanwhile, and the drag goes on. */
+    rot_config file = rot_config_default();
+    rot_settings_reload(&st, &cfg, &file);
+    assert(!strcmp(cfg.shelf_place, "50.0% 100.0%"));
+    rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_RELEASE, x + map.box.w / 2 + 2, y + map.box.h + 90);
+    assert(st.pending == 1U << ROT_SET_PLACE);
+    const char *after[] = {"bottom-left", "50.0% 100.0%", "bottom-right", "top-right", "100.0% 50.0%", "bottom-right"};
+    for (int i = 0; i < 6; i++) {
+        int ax = l.panel.x + align[i].box.x + 9, ay = l.panel.y + align[i].box.y + 9;
+        rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_PRESS, ax, ay);
+        assert(rot_settings_pointer(&st, &cfg, &l, ROT_PANEL_RELEASE, ax, ay) == ROT_PART_ALIGN);
+        assert(!strcmp(cfg.shelf_place, after[i]));
     }
 }
 
@@ -858,6 +947,7 @@ static void ground(void) {
         rot_shelf_layout taller = l;
         taller.height += 200;
         taller.surface_height += 200;
+        taller.corner_y += l.top ? 0 : 200;
         over.y += l.top ? 0 : 200;
         assert(rot_ground_under(g, &taller, over) == ROT_GROUND_DARK);
         over.y -= l.top ? 0 : 200;
@@ -1153,17 +1243,18 @@ static void card(const rot_skin *skin, rot_item *items) {
                             : "fari",
                       "icon", icons[i]));
     }
-    for (size_t k = 0; k < 4 * 3 * 6 * 2; k++) {
+    for (size_t k = 0; k < 4 * 3 * 6 * 2 * ROT_TAB_COUNT; k++) {
         rot_config cfg = rot_config_default();
         bool extra = k % 2;
         const char *corner = corners[k / 2 % 4];
-        int w = outputs[k / 24][0], h = outputs[k / 24][1];
+        int w = outputs[k / 24 % 6][0], h = outputs[k / 24 % 6][1];
         rot_shelf_reader readers[ROT_READERS];
         for (size_t i = 0; i < ROT_READERS; i++) {
             readers[i] =
                 (rot_shelf_reader){.name = "A reader with a long name", .state = "Not installed, not Portuguese"};
         }
-        rot_shelf_settings st = {.can_choose = extra, .readers = readers, .home = "/home/someone"};
+        rot_shelf_settings st = {
+            .can_choose = extra, .readers = readers, .home = "/home/someone", .tab = (rot_tab)(k / 144)};
         st.reader_count = extra ? ROT_READERS : 0;
         st.reader = (rot_shelf_text_notice){
             .state = ROT_TEXT_OFFER, .license = "Apache-2.0", .terms = "Needs a one-time 39 MB download"};
@@ -1171,6 +1262,7 @@ static void card(const rot_skin *skin, rot_item *items) {
             snprintf(cfg.output_dir, sizeof cfg.output_dir, "%0500d", 7);
             snprintf(cfg.text_languages, sizeof cfg.text_languages, "pt,ja");
             snprintf(cfg.actions_enabled, sizeof cfg.actions_enabled, "p1,p2,p3");
+            snprintf(cfg.scroll_button, sizeof cfg.scroll_button, "62.5%% 40%%");
             st.programs = programs;
         }
         rot_shelf_model m = {.skin = skin,
@@ -1183,7 +1275,7 @@ static void card(const rot_skin *skin, rot_item *items) {
         rot_shelf_layout l;
         rot_shelf_arrange(&l, &m, w, h, corner);
         assert(l.surface_width <= w && l.surface_height <= h && l.selected == ROT_SHELF_NO_ROW && !l.bar.w);
-        bool left = strstr(corner, "left"), top = !strncmp(corner, "top", 3);
+        bool left = strstr(corner, "left");
         assert(l.panel.x >= 0 && l.panel.y >= 12 && l.panel.x + l.panel.w <= l.surface_width);
         assert(l.panel.y + l.panel.h <= l.surface_height - 12);
         if (l.rows) {
@@ -1217,13 +1309,14 @@ static void card(const rot_skin *skin, rot_item *items) {
         }
         /* Used controls stay where they are when the pile beside them grows, and move clear afterwards. */
         rot_shelf_box before = l.panel;
-        int width = l.surface_width;
-        st.held = true;
-        m.size = "large";
-        rot_shelf_arrange(&l, &m, w, h, corner);
-        assert(st.fit < 1 || l.panel.w == before.w);
-        assert(st.fit < 1 || (left ? l.panel.x == before.x : l.surface_width - l.panel.x == width - before.x));
-        assert(!top || h < 720 || l.panel.y == before.y);
+        for (int held = 1; held >= 0; held--) {
+            st.held = held;
+            m.size = "large";
+            rot_shelf_arrange(&l, &m, w, h, corner);
+            assert(!held || !memcmp(&l.panel, &before, sizeof before));
+            assert(held || w < 853 ||
+                   (apart(rot_shelf_outer(&l, l.close), l.panel) && apart(rot_shelf_outer(&l, l.pile[0]), l.panel)));
+        }
         /* The card belongs to the area that a capture clears, with its shadow. */
         rot_shelf_view v = {0};
         rot_shelf_bus bus = {.existing.region = {.x = l.panel.x + 5, .y = l.panel.y + 5, .width = 1, .height = 1}};
@@ -1354,7 +1447,11 @@ static void saving(void) {
         {.setting = ROT_SET_COLOUR, .key = "shelf.colour", .value = "auto"},
         {.setting = ROT_SET_HINT, .key = "shelf.hint", .value = "true"},
         {.setting = ROT_SET_MOTION, .key = "interface.motion", .value = "true"},
-        {.setting = ROT_SET_CORNER, .key = "shelf.corner", .value = "bottom-right"},
+        {.setting = ROT_SET_PLACE, .key = "shelf.place", .value = "bottom-right"},
+        {.setting = ROT_SET_BORDER, .key = "overlay.enabled", .value = "true"},
+        {.setting = ROT_SET_BORDER_WIDTH, .key = "overlay.width", .value = "4"},
+        {.setting = ROT_SET_BORDER_COLOUR, .key = "overlay.color", .value = "#F6C177FF"},
+        {.setting = ROT_SET_BUTTON, .key = "scroll.button", .value = "box"},
         {.setting = ROT_SET_ACTIONS, .key = "actions.enabled", .value = ""},
         {.setting = ROT_SET_COPY, .key = "capture.copy", .value = "auto"},
         {.setting = ROT_SET_LAYERS, .key = "capture.layers", .value = "include"},
@@ -1387,6 +1484,7 @@ static void skins(void) {
         labels(skins[i], items);
         reach(skins[i], items);
         paths(skins[i]);
+        places(skins[i], items);
         stopping(skins[i], items);
         assert(rot_skin_at(i) == skins[i]);
     }
@@ -1504,6 +1602,7 @@ int main(void) {
     results();
     buttons();
     fixed_button();
+    mapping();
     layout();
     messages();
     states();

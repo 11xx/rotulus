@@ -137,6 +137,7 @@ const rot_skin rot_pills = {
     .gap = 14,
     .card_width = 160,
     .center = 112,
+    .middle = 82,
     .tail = 18,
     .bar = 204,
     .inset = 5,

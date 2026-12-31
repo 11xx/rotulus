@@ -935,7 +935,7 @@ def more_actions(p):
 def main():
     clear()
     assert rot("config", "get", "shelf.enabled") == "true"
-    assert rot("config", "get", "shelf.corner") == "bottom-right"
+    assert rot("config", "get", "shelf.corner") == rot("config", "get", "shelf.place") == "bottom-right"
     assert rot("config", "get", "shelf.hint") == "true"
     assert rot("config", "get", "shelf.skin") == "spines"
     assert rot("config", "get", "shelf.colour") == "auto"
@@ -946,7 +946,7 @@ def main():
     rot("config", "set", "shelf.skin", SKIN)
     assert rot("config", "get", "shelf.skin") == SKIN
     assert rot("config", "get", "shelf.size") == "medium"
-    for key in ["corner", "enabled", "skin", "hint", "colour", "color", "size"]:
+    for key in ["corner", "place", "enabled", "skin", "hint", "colour", "color", "size"]:
         assert (
             subprocess.run(
                 ["./rotulus", "config", "set", "shelf." + key, "bad"], capture_output=True

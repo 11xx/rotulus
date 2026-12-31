@@ -15,7 +15,7 @@ typedef enum rot_setting {
     ROT_SET_COLOUR,
     ROT_SET_SIZE,
     ROT_SET_HINT,
-    ROT_SET_CORNER,
+    ROT_SET_PLACE, /* A place is changed on a map, and its choices are shares: 0 to 2 across, 3 to 5 down. */
     ROT_SET_MOTION,
     ROT_SET_ACTIONS, /* The value of a choice is twice the place of the program, and one more for on. */
     ROT_SET_COPY,
@@ -23,9 +23,23 @@ typedef enum rot_setting {
     ROT_SET_FOLDER,
     ROT_SET_LANGUAGES,
     ROT_SET_READER,
+    ROT_SET_BORDER,
+    ROT_SET_BORDER_WIDTH,
+    ROT_SET_BORDER_COLOUR,
+    ROT_SET_BUTTON, /* 0 is beside the region, 1 a fixed place. */
+    ROT_SET_TAB, /* What the card shows. It is not saved. */
 } rot_setting;
 
-enum { ROT_SETTING_COUNT = ROT_SET_READER + 1 };
+enum { ROT_SETTING_COUNT = ROT_SET_TAB };
+
+typedef enum rot_tab {
+    ROT_TAB_LOOK,
+    ROT_TAB_PLACE,
+    ROT_TAB_CAPTURE,
+    ROT_TAB_SCROLL,
+    ROT_TAB_TEXT,
+    ROT_TAB_COUNT,
+} rot_tab;
 
 enum { ROT_PROGRAMS_LISTED = 6 };
 
@@ -40,8 +54,13 @@ typedef enum rot_part_kind {
     ROT_PART_CHOICE,
     ROT_PART_FIELD,
     ROT_PART_HUE,
+    ROT_PART_MAP, /* A small screen, on which the place of SETTING is dragged. */
+    ROT_PART_ALIGN,
     ROT_PART_READER,
 } rot_part_kind;
+
+/* Back, the title and the tabs stay while the rest scrolls. */
+enum { ROT_HEADER_PARTS = 2 + ROT_TAB_COUNT };
 
 typedef struct rot_part {
     rot_part_kind kind;
@@ -53,7 +72,13 @@ typedef struct rot_part {
 
 typedef struct rot_shelf_settings {
     bool open, held; /* HELD keeps the card where it is while the pointer uses it. */
-    int offset, lift; /* Surface pixels from the corner to the card. */
+    rot_tab tab;
+    bool set; /* The card has a place, which it keeps while nothing lies beneath it. */
+    int at_x, at_y;
+    int screen_w, screen_h; /* the output, in surface pixels */
+    float half[2]; /* of what is dragged on the map, from its middle to its sides, in surface pixels */
+    bool snapped[2];
+    bool carried; /* the pile itself is being dragged to another place */
     int scroll, reach; /* Card units above the visible rows, and the most there can be. */
     float fit; /* Surface pixels for each card unit. */
     rot_shelf_box body;
@@ -67,13 +92,13 @@ typedef struct rot_shelf_settings {
     json_t *programs; /* By id. The card lists the first ROT_PROGRAMS_LISTED. */
     bool ask_readers; /* A choice was made that changes what they answer. */
     bool can_choose, alone; /* ALONE is the card without a pile. */
-    char keep[32], folder[512], offer[256], others[80], lacks[64];
+    char keep[32], folder[512], offer[256], others[80], lacks[64], where[64];
     /* The mark of the choice in force, on its way from the one before. */
     struct {
         bool known;
         int value;
         float x, y, w, h; /* what its box still lacks to the new one, in card units */
-    } marks[ROT_SETTING_COUNT];
+    } marks[ROT_SETTING_COUNT + 1];
     rot_config saved; /* The file as last read. */
     uint32_t pending; /* Settings shown but not yet sent, one bit each. */
     bool saving;
@@ -88,8 +113,6 @@ typedef enum rot_panel_event {
     ROT_PANEL_RELEASE,
 } rot_panel_event;
 
-/* The largest surface the card needs, before its place is known. */
-rot_shelf_box rot_settings_room(rot_shelf_settings *st, const rot_shelf_model *model);
 void rot_settings_arrange(rot_shelf_settings *st, rot_shelf_layout *layout, const rot_shelf_model *model);
 void rot_settings_draw(struct rot_canvas *canvas);
 /* Moves the marks for MS milliseconds. Returns whether any is still on its way. */
@@ -100,6 +123,10 @@ void rot_settings_wheel(rot_shelf_settings *st, double value);
 /* X and Y are surface pixels. Changes SHOWN at once. Returns the control that the caller has to act on. */
 rot_part_kind rot_settings_pointer(rot_shelf_settings *st, rot_config *shown, const rot_shelf_layout *layout,
                                    rot_panel_event event, int x, int y);
+/* Changes the place that SETTING holds in SHOWN, without saving it. */
+void rot_settings_place(rot_config *shown, rot_setting setting, rot_spot spot);
+/* The colours that the card offers for the border, as 0xRRGGBB, or -1 past the last. */
+int rot_settings_border(int index);
 /* The pointer was taken away. A colour being dragged stays as it is shown. */
 void rot_settings_leave(rot_shelf_settings *st);
 /* A language that the card offers, or NULL past the last. */

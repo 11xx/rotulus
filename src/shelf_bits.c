@@ -190,6 +190,7 @@ const rot_skin rot_bits = {
     .gap = 18,
     .card_width = 150,
     .center = 102,
+    .middle = 85,
     .tail = 14,
     .bar = 202,
     .bar_height = 36,
