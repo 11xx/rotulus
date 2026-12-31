@@ -106,6 +106,10 @@ void rot_shelf_tick(rot_shelf_hint *hint, bool open, bool held, int64_t now);
 enum { ROT_SHELF_BOXES = ROT_SHELF_ROWS + 8 };
 /* Every box a frame draws in, in surface pixels. */
 size_t rot_shelf_boxes(const rot_shelf_layout *layout, rot_shelf_box *boxes);
+/* Where the pointer stays with the pile, in surface pixels: also between two pictures, and between a picture and its
+ * actions. */
+enum { ROT_SHELF_TOUCHED = 5 };
+size_t rot_shelf_touched(const rot_shelf_layout *layout, rot_shelf_box *boxes);
 /* How far a frame reaches beyond those boxes. */
 int rot_shelf_reach(const rot_shelf_layout *layout);
 bool rot_shelf_inside(rot_shelf_box b, int x, int y);

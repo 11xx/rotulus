@@ -34,13 +34,13 @@ static size_t focus(const rot_shelf_layout *l, const rot_shelf_model *m) {
 
 static void accordion(rot_shelf_layout *l, const rot_shelf_model *m) {
     rot_shelf_box b = l->cards[l->selected - l->first];
-    int n = (int)l->actions, room = (l->left ? l->width - b.x : b.x + b.w) - 150;
+    int n = (int)l->actions, room = l->left ? l->width - b.x - b.w : b.x;
     int zone = room < 50 * n ? room / n : 50, total = zone * n;
     l->bar = beside(b, l->left, 0, total);
     if (m->terms && *m->terms) {
         /* Clear of the neighbouring cards, whose stripes reach further out. */
-        int inset = 162 - b.w;
-        l->terms = beside(b, l->left, inset, total - inset < 170 ? 170 : total - inset);
+        enum { INSET = 12 };
+        l->terms = beside(b, l->left, INSET, total - INSET < 170 ? 170 : total - INSET);
         l->terms.y += b.h;
         l->terms.h = 24;
     }
@@ -98,9 +98,13 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     l->settings = rot_place(l, x + w + stripes, 94, 30, 30);
     l->hint = rot_place(l, x + w + stripes, 24, 152, 30);
     for (size_t i = 0; i < l->rows; i++) {
+        /* The stripe stands on the side of the actions, where all pictures end. */
         rot_shelf_box *b = &l->cards[i];
-        b->w += l->first + i == l->selected ? 0 : 12;
-        b->x = l->left ? x : l->width - x - b->w;
+        b->x = l->left ? x + w - b->w : l->width - x - w;
+        if (l->first + i != l->selected) {
+            b->w += 12;
+            b->x -= l->left ? 0 : 12;
+        }
     }
     if (l->actions) {
         accordion(l, m);
@@ -152,8 +156,62 @@ static void program_icon(rot_canvas *c, rot_shelf_action action, int x, int y, u
     }
 }
 
+/* Seven rows of seven large pixels, the first pixel in the highest bit. */
+static const uint8_t *coarse_icon(rot_shelf_action action) {
+    static const uint8_t scroll[] = {0x08, 0x08, 0x08, 0x49, 0x2a, 0x1c, 0x08};
+    static const uint8_t text[] = {0x7f, 0x49, 0x08, 0x08, 0x08, 0x08, 0x1c};
+    static const uint8_t copy[] = {0x7c, 0x44, 0x5f, 0x51, 0x71, 0x11, 0x1f};
+    static const uint8_t save[] = {0x08, 0x08, 0x2a, 0x1c, 0x08, 0x41, 0x7f};
+    static const uint8_t cross[] = {0x41, 0x22, 0x14, 0x08, 0x14, 0x22, 0x41};
+    static const uint8_t plain[] = {0x63, 0x63, 0x00, 0x00, 0x00, 0x63, 0x63};
+    static const uint8_t sound[] = {0x08, 0x1a, 0x79, 0x79, 0x79, 0x1a, 0x08};
+    static const uint8_t send[] = {0x08, 0x04, 0x02, 0x7f, 0x02, 0x04, 0x08};
+    static const uint8_t out[] = {0x1f, 0x03, 0x05, 0x09, 0x10, 0x20, 0x40};
+    static const uint8_t edit[] = {0x02, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0x60};
+    static const uint8_t search[] = {0x38, 0x44, 0x44, 0x44, 0x38, 0x06, 0x03};
+    switch (action) {
+    case ROT_SHELF_START_SCROLL:
+        return scroll;
+    case ROT_SHELF_TEXT:
+        return text;
+    case ROT_SHELF_COPY:
+        return copy;
+    case ROT_SHELF_SAVE:
+        return save;
+    case ROT_ICON_PLAIN:
+        return plain;
+    case ROT_ICON_SOUND:
+        return sound;
+    case ROT_ICON_SEND:
+        return send;
+    case ROT_ICON_OPEN:
+        return out;
+    case ROT_ICON_EDIT:
+        return edit;
+    case ROT_ICON_SEARCH:
+        return search;
+    default:
+        return cross;
+    }
+}
+
+/* Neighbouring pixels of a row are one command. */
+static void draw_coarse(rot_canvas *c, const uint8_t *rows, int x, int y, uint32_t ink) {
+    for (int row = 0; row < 7; row++) {
+        for (int from = 0, to; from < 7; from = to + 1) {
+            for (to = from; to < 7 && rows[row] >> (6 - to) & 1; to++) {
+            }
+            if (to > from) {
+                rot_put(c, rot_area(x - 7 + 2 * from, y - 7 + 2 * row, 2 * (to - from), 2), UMBER_FILL, ink, 0);
+            }
+        }
+    }
+}
+
 void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink) {
-    if (action == ROT_SHELF_COPY) {
+    if (c->l->skin->coarse) {
+        draw_coarse(c, coarse_icon(action), x, y, ink);
+    } else if (action == ROT_SHELF_COPY) {
         rot_put(c, rot_area(x - 3, y - 3, 10, 10), UMBER_BORDER, ink, 1)->p[0] = 2 * c->scale;
         stroke(c, x - 2, y - 6, 10, 2, 0, ink);
         stroke(c, x - 6, y - 2, 2, 10, 0, ink);

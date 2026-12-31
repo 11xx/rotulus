@@ -108,12 +108,12 @@ static size_t programs(const rot_shelf_model *m, json_t *shown[ROT_ACTIONS_SHOWN
 }
 
 /* Room for words that a program chose. East Asian characters take the place of two. */
-static int program_width(const rot_skin *skin, const json_t *program) {
+static int program_width(const json_t *program) {
     int n = 0;
     for (const char *p = json_string_value(json_object_get(program, "name")); *p; p++) {
         n += (*p & 0xc0) == 0x80 ? 0 : (unsigned char)*p > 0xe0 ? 2 : 1;
     }
-    return 30 + 8 * n + (skin->widths[0] ? 12 : 0);
+    return 42 + 8 * n;
 }
 
 /* The rows of buttons grow by as much, whether a picture is open or not. */
@@ -121,7 +121,7 @@ static int programs_width(const rot_skin *skin, const rot_shelf_model *m) {
     json_t *shown[ROT_ACTIONS_SHOWN];
     int width = 0;
     for (size_t i = programs(m, shown); i-- > 0;) {
-        width += skin->bar_height ? program_width(skin, shown[i]) : 50;
+        width += skin->bar_height ? program_width(shown[i]) : 50;
     }
     return width;
 }
@@ -161,7 +161,7 @@ static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
                                 (rot_shelf_control){.action = (rot_shelf_action)(ROT_SHELF_PROGRAM + k),
                                                     .icon = rot_shelf_program_icon(shown[k]),
                                                     .label = json_string_value(json_object_get(shown[k], "name")),
-                                                    .box.w = program_width(skin, shown[k])});
+                                                    .box.w = program_width(shown[k])});
         }
     }
     if (!skin->bar_height) {
@@ -175,13 +175,14 @@ static void actions(rot_shelf_layout *l, const rot_shelf_model *m) {
         int dy = l->top ? l->bar.h + 4 : -34;
         l->terms = rot_area(l->bar.x, l->bar.y + dy, width, 30);
     }
-    int x = l->bar.x + pad, used = 0;
+    /* The first action is the one nearest to the picture, whichever side that is. */
+    int from = pad, used = 0;
     for (size_t i = 0; i < l->actions; i++) {
         rot_shelf_box *b = &l->controls[i].box;
         used += b->w;
-        int end = l->bar.x + pad + (width - 2 * pad) * used / total;
-        *b = rot_area(x, l->bar.y + pad, end - x, l->bar.h - 2 * pad);
-        x = end;
+        int end = pad + (width - 2 * pad) * used / total;
+        *b = rot_area(l->bar.x + (l->left ? from : width - end), l->bar.y + pad, end - from, l->bar.h - 2 * pad);
+        from = end;
     }
 }
 
@@ -279,7 +280,8 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     int y = s->start;
     for (size_t i = 0; i < l->rows; i++) {
         rot_shelf_box b = shape(&m->items[first + i], s->card_width, available);
-        l->cards[i] = rot_place(l, s->center - b.w / 2, y, b.w, b.h);
+        /* All end on the side of the actions. */
+        l->cards[i] = rot_place(l, s->center + s->card_width / 2 - b.w, y, b.w, b.h);
         y += b.h + s->gap;
     }
     if (l->selected != ROT_SHELF_NO_ROW) {
@@ -303,6 +305,48 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     if (!l->rows || m->departure >= 1) {
         l->hint = (rot_shelf_box){0};
     }
+}
+
+static rot_shelf_box around(rot_shelf_box a, rot_shelf_box b) {
+    if (!a.w || !b.w) {
+        return a.w ? a : b;
+    }
+    int x = minimum(a.x, b.x), y = minimum(a.y, b.y);
+    int right = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w;
+    int bottom = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
+    return rot_area(x, y, right - x, bottom - y);
+}
+
+size_t rot_shelf_touched(const rot_shelf_layout *l, rot_shelf_box *out) {
+    rot_shelf_box pile = l->badge, beside = around(l->close, l->settings);
+    for (int i = 0; i < 3; i++) {
+        pile = around(pile, l->pile[i]);
+    }
+    rot_shelf_box column = pile;
+    for (size_t i = 0; i < l->rows; i++) {
+        column = around(column, l->cards[i]);
+    }
+    if (beside.w) {
+        beside = around(beside, pile);
+    }
+    if (l->hint.w && !l->leaving) {
+        beside = around(beside, l->hint);
+    }
+    rot_shelf_box row = {0};
+    if (l->selected != ROT_SHELF_NO_ROW) {
+        row = around(l->cards[l->selected - l->first], l->bar);
+    }
+    rot_shelf_box areas[] = {column, beside, row, l->terms};
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof areas / sizeof *areas; i++) {
+        if (areas[i].w) {
+            out[n++] = rot_shelf_outer(l, areas[i]);
+        }
+    }
+    if (l->panel.w) {
+        out[n++] = l->panel;
+    }
+    return n;
 }
 
 bool rot_shelf_inside(rot_shelf_box b, int x, int y) {

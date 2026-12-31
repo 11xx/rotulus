@@ -5,7 +5,7 @@
 
 #include "shelf_layout.h"
 
-enum { ROT_GROUND_CELL = 8, ROT_GROUND_COLUMNS = 115, ROT_GROUND_ROWS = 250, ROT_GROUND_CELLS = 115 * 250 };
+enum { ROT_GROUND_CELL = 8, ROT_GROUND_COLUMNS = 130, ROT_GROUND_ROWS = 250, ROT_GROUND_CELLS = 130 * 250 };
 
 typedef enum rot_ground_tone {
     ROT_GROUND_MIXED, /* unknown, or light and dark together */

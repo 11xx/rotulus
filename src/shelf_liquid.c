@@ -6,6 +6,7 @@
 #include "shelf_fonts.h"
 
 static const uint32_t white = UINT32_MAX, blue = 0xffff9100U;
+static const rot_type face = {.px = 14, .weight = 600};
 
 static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     /* The box around the outermost picture of the leaning pile. */
@@ -121,11 +122,11 @@ static void draw(rot_canvas *c) {
         } else {
             lit(c, b, glow);
         }
-        rot_worded(c, b, a.icon, a.label, 14, white);
+        rot_worded(c, b, a.icon, a.label, face, white);
     }
     if (l->terms.w) {
         smoke(c, l->terms);
-        rot_worded(c, l->terms, ROT_SHELF_NONE, c->m->terms, 13, white);
+        rot_worded(c, l->terms, ROT_SHELF_NONE, c->m->terms, (rot_type){.px = 13, .weight = 600}, white);
     }
     rot_carry_open(c);
     bead(c, l->close, ROT_SHELF_CLOSE);
@@ -151,7 +152,7 @@ static void caption(rot_canvas *c, float progress) {
     smoke(c, rot_area(b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h));
     uint32_t alpha = (uint32_t)(255 * fmaxf(0, 1 - 6 * progress));
     if (alpha) {
-        rot_worded(c, b, ROT_SHELF_NONE, c->hint, 14, alpha << 24 | 0xffffffU);
+        rot_worded(c, b, ROT_SHELF_NONE, c->hint, face, alpha << 24 | 0xffffffU);
     }
 }
 
@@ -162,7 +163,7 @@ static void button(rot_canvas *c, rot_shelf_box b) {
     if (glow > 0) {
         rot_put(c, b, UMBER_FILL, rot_mix(0xffffffU, 0x47ffffffU, glow), (float)b.h / 2);
     }
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, white);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, white);
 }
 
 const rot_skin rot_liquid = {

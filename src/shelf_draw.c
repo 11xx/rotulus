@@ -165,13 +165,14 @@ void rot_draw_picture(rot_canvas *c, size_t i, rot_shelf_box b, int radius, bool
     }
 }
 
-void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, int px, uint32_t ink) {
-    float size = roundf((float)px * c->scale);
-    umber_extent e = umber_measure(c->core, text, (uint32_t)strlen(text), size, 600, 0, 0, NULL, 0);
+void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, rot_type type, uint32_t ink) {
+    float size = roundf((float)type.px * c->scale);
+    umber_extent e = umber_measure(c->core, text, (uint32_t)strlen(text), size, type.weight, type.family, 0, NULL, 0);
     bool fits = icon && e.width <= (float)(b.w - 34) * c->scale;
-    rot_label(c, rot_area(b.x + (fits ? 19 : 2), b.y, b.w - (fits ? 19 : 4), b.h), text, px, 600, 0, ink);
+    rot_label(c, rot_area(b.x + (fits ? 19 : 2), b.y, b.w - (fits ? 19 : 4), b.h), text, type.px, type.weight,
+              type.family, ink);
     if (fits) {
-        rot_icon(c, icon, (int)(c->commands[c->count - 1].x / c->scale) - 12, b.y + b.h / 2, ink);
+        rot_icon(c, icon, (int)((c->commands[c->count - 1].x - c->shift_x) / c->scale) - 12, b.y + b.h / 2, ink);
     }
 }
 
@@ -213,14 +214,6 @@ umber_command *rot_gradient(rot_canvas *c, rot_shelf_box b, float radius, uint32
     return k;
 }
 
-void rot_arrow(rot_canvas *c, uint32_t colour) {
-    rot_put(c, (rot_shelf_box){.x = 32, .y = 22, .w = 2, .h = 12}, UMBER_FILL, colour, 1);
-    for (int i = 0; i < 5; i++) {
-        rot_put(c, (rot_shelf_box){.x = 28 + i, .y = 29 + i, .w = 2, .h = 2}, UMBER_FILL, colour, 1);
-        rot_put(c, (rot_shelf_box){.x = 36 - i, .y = 29 + i, .w = 2, .h = 2}, UMBER_FILL, colour, 1);
-    }
-}
-
 /* An open card takes the place of the actions, and Settings always sits beside Close. */
 static rot_shelf_box corner(const rot_shelf_layout *l) {
     rot_shelf_box a = l->close, b = l->settings;
@@ -255,12 +248,9 @@ int rot_shelf_reach(const rot_shelf_layout *l) {
 
 static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects) {
     static_assert((int)ROT_SHELF_BOXES <= (int)USH_LAYER_MAX_INPUT_RECTS, "shelf input");
+    static_assert((int)ROT_SHELF_TOUCHED <= (int)ROT_SHELF_BOXES, "shelf input");
     rot_shelf_box areas[ROT_SHELF_BOXES];
-    rot_shelf_layout drawn = *l;
-    if (input && l->leaving) {
-        drawn.hint.w = 0;
-    }
-    size_t n = rot_shelf_boxes(&drawn, areas);
+    size_t n = input ? rot_shelf_touched(l, areas) : rot_shelf_boxes(l, areas);
     for (size_t i = 0; i < n; i++) {
         rot_shelf_box b = areas[i];
         rects[i] = (ush_layer_rect){.x = b.x, .y = b.y, .width = b.w, .height = b.h};

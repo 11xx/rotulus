@@ -30,10 +30,26 @@ HANDLE = 32 if ROLL else 80
 ROW = 121 if ROLL else 222 if BITS or PILLS else 200
 GAP = 118
 CLOSE = (248, 29) if ROLL else (198, 66) if PILLS else (216, 73) if BITS else (210, 55) if LIQUID else (215, 60) if WATER else (204, 79)
+# From the edge of the screen: where the actions start, and how wide each is. The first is nearest to the picture.
+START, *WIDTHS = {
+    "spines": (177, 50, 50, 50, 50, 50),
+    "pills": (209, 86, 122, 140, 80, 104),
+    "one-bit": (202, 88, 126, 140, 80, 104),
+    "roll": (209, 88, 126, 140, 82, 106),
+    "liquid-glass": (204, 82, 116, 130, 76, 96),
+    "water": (200, 96, 134, 148, 92, 114),
+}[SKIN]
+ACTIONS = ["scroll", "text", "copy", "save", "remove"]
 CORNER = f"{W-320},{H-320} 320x320"
 ELSEWHERE = "40,40 320x320"
 SHOTS = Path(f"shots-{SCALE}")
 SHOTS.mkdir(exist_ok=True)
+
+
+def action(name, *missing):
+    """How far the middle of an action is from the edge of the screen. MISSING ones are not on the picture."""
+    before = [w for a, w in zip(ACTIONS, WIDTHS) if a not in missing and ACTIONS.index(a) < ACTIONS.index(name)]
+    return START + sum(before) + WIDTHS[ACTIONS.index(name)] // 2
 
 
 def until(test, what, seconds=10):
@@ -224,7 +240,7 @@ def check_removal(p):
     items = [snip(f"{40+i*60},40 320x320") for i in range(4)]
     pictures = [Path(item["path"]).read_bytes() for item in items]
     until(badge, "pile for removal")
-    copy, remove = (202, 302) if SPINES else (410, 248)
+    copy, remove = action("copy", "text"), action("remove", "text")
     second = H - ROW - GAP
     move(p, W - 100, H - 80)
     move(p, W - 112, second)
@@ -320,11 +336,16 @@ def check_card_actions(p):
     move(p, 50, 50)
     source = snip(ELSEWHERE)
     until(badge, "card actions")
-    copy, save, remove = (202, 252, 302) if SPINES else (410, 322, 248)
+    copy, save, remove = (action(name, "text") for name in ("copy", "save", "remove"))
     move(p, W - 100, H - 80)
     move(p, W - 112, H - ROW)
     move(p, W - copy, H - ROW)
     shot("pointed")
+    if not SPINES:
+        # Between the picture and its actions, for longer than the pile stays open without the pointer.
+        move(p, W - START + 8, H - ROW)
+        time.sleep(1)
+        assert "Copy picture" in shown(), "the pile closed between a picture and its actions"
     click(p, W - copy, H - ROW)
     assert subprocess.check_output(["wl-paste", "-n", "-t", "image/png"]) == Path(source["path"]).read_bytes()
     wait_label("Copied")
@@ -368,7 +389,7 @@ OFFER = "Needs a one-time 39 MB download"
 
 
 def check_text(p):
-    enable = 202 if SPINES else 530
+    enable = action("text")
     home = Path.home()
     os.environ["XDG_AI_HOME"] = "/run/nested/ai"
     directory = Path("/run/nested/ai/providers")
@@ -400,7 +421,7 @@ def check_text(p):
     time.sleep(0.3)
     shot("download-disabled")
     assert "Enable text" not in Path("labels").read_text().splitlines()
-    click(p, W - (620 if LIQUID else 584), H - ROW)
+    click(p, W - START - sum(WIDTHS) + 10, H - ROW)
     assert b"capturing" not in subprocess.run(["./rotulus", "status"], capture_output=True).stdout
     assert not (home / "book").exists() and "enable" not in calls.read_text()
     clear()

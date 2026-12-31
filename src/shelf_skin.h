@@ -14,7 +14,7 @@ typedef struct rot_canvas {
     umber *core;
     ush_layer_cpu_target *target;
     umber_cpu *cpu;
-    umber_command commands[640];
+    umber_command commands[1024];
     uint32_t count;
     int32_t clip[12]; /* The drag tip, then the rows of the settings card, then a sheet that unrolls. */
     float shift_x, shift_y; /* output pixels that everything is drawn away from its place, */
@@ -49,8 +49,9 @@ typedef struct rot_skin {
     umber_face faces[2];
     int button_height;
     int fonts, margin, closed, open, start, gap, center, card_width, tail, bar, inset, bar_height;
-    int widths[5]; /* of the actions in their order; 0 takes the common width */
+    int widths[5]; /* of the actions in their order; 0 for a look that folds them up */
     bool stepped; /* moves in a few hard steps, and never fades */
+    bool coarse; /* icons are made of large pixels */
     bool sheet; /* the pictures stay on one sheet, which unrolls */
     bool samples; /* the look depends on the brightness beneath its controls */
     void (*layout)(rot_shelf_layout *, const rot_shelf_model *);
@@ -82,8 +83,12 @@ float rot_glow(const rot_canvas *c, rot_shelf_action action);
 void rot_sheen(rot_canvas *c, size_t index, rot_shelf_box b, float radius);
 umber_command *rot_put(rot_canvas *c, rot_shelf_box b, uint16_t kind, uint32_t colour, float radius);
 void rot_label(rot_canvas *c, rot_shelf_box b, const char *text, int px, int weight, uint32_t family, uint32_t colour);
-/* LABEL with its icon, both centred. The icon goes when the box is too narrow. */
-void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, int px, uint32_t ink);
+typedef struct rot_type {
+    int px, weight;
+    uint32_t family;
+} rot_type;
+/* TEXT with its icon, both centred. The icon goes when the box is too narrow. */
+void rot_worded(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, rot_type type, uint32_t ink);
 /* Opens the surface for compositor glass of MATERIAL. Boxes become surface units only here. */
 void rot_pane(rot_canvas *c, rot_shelf_box b, float radius, uint32_t material);
 void rot_rim(rot_canvas *c, rot_shelf_box b, float radius, uint32_t lit, uint32_t far, float width);
@@ -103,7 +108,6 @@ float rot_lean(const rot_item *item);
 void rot_draw_card(rot_canvas *c, size_t i, rot_shelf_box b, rot_card card);
 bool rot_shelf_dither(rot_canvas *c, size_t i, rot_shelf_box b, umber_command *img);
 void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink);
-void rot_arrow(rot_canvas *c, uint32_t colour);
 /* The mark of the Settings button in B. */
 void rot_sliders(rot_canvas *c, rot_shelf_box b, uint32_t ink, bool round);
 

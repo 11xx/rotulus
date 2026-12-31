@@ -75,6 +75,22 @@ def check_scroll_across():
     print("a scroll across two scales ends with a picture")
 
 
+def check_stays():
+    """Only a new picture takes the pile to another output, not the removal of the newest one."""
+    rot("recent", "clear")
+    until(lambda: not pile_on(), "the pile stayed")
+    snip("100,100 200x200")
+    until(lambda: pile_on() == "WAYLAND-1", "no pile on the first output")
+    snip(f"{W+100},100 200x200")
+    until(lambda: pile_on() == "second", "the pile did not follow a capture")
+    rot("recent", "remove", recent()[0]["id"])
+    time.sleep(0.5)
+    assert pile_on() == "second", "the pile left with a removed picture"
+    snip("100,300 200x200")
+    until(lambda: pile_on() == "WAYLAND-1", "the pile did not follow the next capture")
+    print("the pile goes to a new picture and stays when one is removed")
+
+
 def main():
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert client.stdout.readline().startswith(b"READY")
@@ -85,6 +101,7 @@ def main():
     p = Drag(W + SECOND[0], max(H, SECOND[1]))
     check_across(p)
     check_scroll_across()
+    check_stays()
     rot("recent", "clear")
     client.kill()
 

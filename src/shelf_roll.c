@@ -73,7 +73,7 @@ static void actions(rot_canvas *c) {
         rot_shelf_box b = a.box;
         bool on = c->hover == a.action;
         float glow = rot_glow(c, a.action);
-        if (i) {
+        if (b.x > l->bar.x + l->skin->inset) {
             rot_put(c, rot_area(b.x, b.y + 8, 1, 18), UMBER_FILL, 0xff608fb0U, 0);
         }
         if (glow > 0) {
@@ -82,7 +82,7 @@ static void actions(rot_canvas *c) {
             rot_put(c, rot_area(b.x + (b.w - w) / 2, b.y + 28, w, 1), UMBER_FILL, red, 0);
         }
         b.y += c->m->pressed == a.action ? 2 : 0;
-        rot_label(c, b, a.label, 17, 400, on ? 0 : 1, on ? red : ink);
+        rot_worded(c, b, a.icon, a.label, (rot_type){.px = 17, .weight = 400, .family = on ? 0 : 1}, on ? red : ink);
     }
     if (l->terms.w) {
         slip(c, l->terms);
@@ -178,9 +178,7 @@ static void caption(rot_canvas *c, float progress) {
 
 static void button(rot_canvas *c, rot_shelf_box b) {
     slip(c, b);
-    rot_arrow(c, red);
-    b.x += 9;
-    rot_label(c, b, "Scroll", 17, 400, 0, red);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", (rot_type){.px = 17, .weight = 400}, red);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {
@@ -218,7 +216,7 @@ const rot_skin rot_roll = {
     .sheet = true,
     .margin = 21,
     .closed = 234,
-    .open = 720,
+    .open = 780,
     .start = 71,
     .gap = 18,
     .card_width = 150,
@@ -227,6 +225,7 @@ const rot_skin rot_roll = {
     .bar = 205,
     .inset = 4,
     .bar_height = 42,
+    .widths = {88, 126, 140, 82, 106},
     .layout = layout,
     .draw = draw,
     .button = button,

@@ -6,6 +6,7 @@
 #include "shelf_fonts.h"
 
 static const uint32_t black = 0xff000000U, white = UINT32_MAX;
+static const rot_type face = {.px = 21, .weight = 400};
 static const int pattern[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
 static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
@@ -107,11 +108,11 @@ static void draw(rot_canvas *c) {
         if (on) {
             rot_put(c, a.box, UMBER_FILL, black, 0);
         }
-        if (i) {
+        if (a.box.x > l->bar.x + l->skin->inset) {
             rot_put(c, rot_area(a.box.x, a.box.y, 2, a.box.h), UMBER_FILL, black, 0);
         }
         a.box.y += c->m->pressed == a.action ? 2 : 0;
-        rot_label(c, a.box, a.label, 21, 400, 0, on ? white : black);
+        rot_worded(c, a.box, a.icon, a.label, face, on ? white : black);
     }
 }
 
@@ -155,7 +156,7 @@ static void button(rot_canvas *c, rot_shelf_box b) {
     rot_put(c, b, UMBER_FILL, white, 10);
     rot_put(c, b, UMBER_BORDER, black, 10)->p[0] = 3 * c->scale;
     rot_put(c, rot_expand(b, -5), UMBER_BORDER, black, 6)->p[0] = roundf(1.5f * c->scale);
-    rot_label(c, b, "Scroll", 21, 400, 0, black);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, black);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {
@@ -179,9 +180,10 @@ const rot_skin rot_bits = {
     .faces = {{.data = fonts_Jersey15_Regular_ttf, .size = sizeof fonts_Jersey15_Regular_ttf, .weight = 400}},
     .fonts = 1,
     .stepped = true,
+    .coarse = true,
     .margin = 9,
     .closed = 196,
-    .open = 720,
+    .open = 780,
     .start = 170,
     .gap = 18,
     .card_width = 150,
@@ -189,6 +191,7 @@ const rot_skin rot_bits = {
     .tail = 14,
     .bar = 202,
     .bar_height = 36,
+    .widths = {88, 126, 140, 80, 104},
     .layout = layout,
     .draw = draw,
     .button = button,

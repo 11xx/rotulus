@@ -667,6 +667,62 @@ static void reach(const rot_skin *skin, rot_item *items) {
     umber_close(core);
 }
 
+/* The pointer never leaves an open pile on its way from the pile to a picture, to the next one or to an action. The
+ * actions stand in one order in every look, counted from the picture, and all pictures end where they start. */
+static void paths(const rot_skin *skin) {
+    static const rot_shelf_action order[] = {ROT_SHELF_START_SCROLL, ROT_SHELF_TEXT, ROT_SHELF_COPY, ROT_SHELF_SAVE,
+                                             ROT_SHELF_REMOVE};
+    rot_item items[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        items[i].record =
+            json_pack("{s:i,s:i,s:s}", "width", (const int[]){900, 200, 400, 90}[i], "height", 400, "kind", "snip");
+    }
+    const char *places[] = {"bottom-right", "top-left"};
+    for (int k = 0; k < 2 * 4; k++) {
+        rot_shelf_model m = {.skin = skin,
+                             .items = items,
+                             .count = 4,
+                             .expanded = true,
+                             .text = "Copy text",
+                             .selected = (size_t)k / 2,
+                             .size = k % 3 ? NULL : "large"};
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1600, 1200, places[k % 2]);
+        assert(l.rows == 4 && l.actions == 5);
+        for (size_t i = 0; i < 5; i++) {
+            assert(l.controls[i].action == order[i]);
+            rot_shelf_box a = l.controls[i ? i - 1 : 0].box, b = l.controls[i].box;
+            assert(!i || (l.left ? b.x > a.x : b.x < a.x));
+        }
+        rot_shelf_box touched[ROT_SHELF_TOUCHED], card = l.cards[l.selected - l.first], pile = l.pile[0];
+        size_t n = rot_shelf_touched(&l, touched);
+        const rot_shelf_box ways[][2] = {{pile, l.cards[0]},        {l.cards[0], l.cards[1]}, {l.cards[2], l.cards[3]},
+                                         {card, l.controls[4].box}, {pile, l.close},          {pile, l.settings}};
+        for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+            for (int step = 0; step <= 100; step++) {
+                rot_shelf_box a = ways[i][0], b = ways[i][1];
+                int x = (a.x + a.w / 2) * (100 - step) / 100 + (b.x + b.w / 2) * step / 100;
+                int y = (a.y + a.h / 2) * (100 - step) / 100 + (b.y + b.h / 2) * step / 100;
+                rot_shelf_box at = rot_shelf_outer(&l, rot_area(x, y, 1, 1));
+                bool inside = false;
+                for (size_t t = 0; t < n; t++) {
+                    inside |= rot_shelf_inside(touched[t], at.x, at.y);
+                }
+                assert(inside);
+            }
+        }
+        m.selected = ROT_SHELF_NO_ROW;
+        rot_shelf_arrange(&l, &m, 1600, 1200, places[k % 2]);
+        for (size_t i = 1; i < l.rows; i++) {
+            rot_shelf_box a = l.cards[0], b = l.cards[i];
+            assert(l.left ? a.x + a.w == b.x + b.w : a.x == b.x);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        json_decref(items[i].record);
+    }
+}
+
 /* What a wheel step, a removal and a frame without news must not cost: a new surface size, or an upload. */
 static void savings(void) {
     rot_item items[9] = {0};
@@ -691,7 +747,7 @@ static void savings(void) {
         int height = l.surface_height;
         for (m.first = 0; m.first < m.count; m.first++) {
             rot_shelf_arrange(&l, &m, 1280, 900, "bottom-right");
-            assert(l.surface_height == height && l.surface_width <= 720);
+            assert(l.surface_height == height && l.surface_width <= skin->open);
         }
         m.first = 0;
         for (m.count = 8; m.count; m.count--) {
@@ -752,9 +808,9 @@ static void ground(void) {
         m.size = "large";
         rot_shelf_arrange(&large, &m, 1280, 720, corners[i]);
         m.size = NULL;
-        assert(large.size == 1.25f && large.surface_width == 900);
-        rot_shelf_box same =
-            rot_area(l.left ? over.x : over.x + 180, over.y + (l.top ? 0 : large.surface_height - l.height), 100, 48);
+        assert(large.size == 1.25f && large.surface_width == rot_water.open * 5 / 4);
+        rot_shelf_box same = rot_area(l.left ? over.x : over.x + rot_water.open / 4,
+                                      over.y + (l.top ? 0 : large.surface_height - l.height), 100, 48);
         same = rot_area(same.x * 4 / 5, same.y * 4 / 5, 80, 38);
         assert(rot_ground_under(g, &large, same) == ROT_GROUND_DARK);
         /* What the pile covers keeps its last clean reading. */
@@ -1272,6 +1328,7 @@ static void skins(void) {
         card(skins[i], items);
         labels(skins[i], items);
         reach(skins[i], items);
+        paths(skins[i]);
         assert(rot_skin_at(i) == skins[i]);
     }
     assert(!rot_skin_find("missing") && !rot_skin_at(6));

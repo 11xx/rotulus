@@ -28,6 +28,8 @@
 
 /* How long a closed pile keeps the buffers it opens with. After that it holds nothing and never wakes. */
 enum { ROT_WARM_MS = 10000 };
+/* How long it stays open without the pointer, which may only have slipped off. */
+enum { ROT_LINGER_MS = 500 };
 
 typedef struct shelf {
     rot_config cfg;
@@ -53,6 +55,7 @@ typedef struct shelf {
     uint32_t serial;
     bool early; /* a frame is due as soon as the compositor has used the last one */
     bool heir; /* the open picture is gone, and the one in its place is selected */
+    bool moves_on; /* a new picture was taken, and the pile goes to the output that shows it */
     bool aim, dirty, dragging, done, on_card;
     pid_t child;
     json_t *programs; /* What other programs offer for a picture. */
@@ -129,6 +132,7 @@ static bool refresh(shelf *s) {
         s->heir |= strcmp(next->id, open) && strcmp(rot_item_string(next, "replaces"), open);
     }
     s->moves.leaving &= !s->bus.pile;
+    s->moves_on |= s->bus.snip;
     s->alone &= !s->bus.pile || !n;
     s->unseen &= s->alone;
     s->bus.pile = false;
@@ -154,7 +158,21 @@ static bool refresh(shelf *s) {
     return true;
 }
 
+/* An open pile stays where it is, whichever picture is the newest one left. */
+static bool keep_output(const shelf *s, ush_layer_output_info *out) {
+    bool stays = s->pile.target.surface && !s->moves_on;
+    for (size_t i = 0; stays && i < ush_layer_output_count(s->layer.host); i++) {
+        if (ush_layer_output_info_at(s->layer.host, i, out) && !strcmp(out->name, s->pile.output.name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool choose_output(shelf *s, ush_layer_output_info *out) {
+    if (keep_output(s, out)) {
+        return true;
+    }
     const char *names = s->alone ? "" : rot_item_string(s->items, "outputs");
     rot_rect r = {0};
     if (!s->alone) {
@@ -185,6 +203,7 @@ static bool choose_output(shelf *s, ush_layer_output_info *out) {
             found = true;
         }
     }
+    s->moves_on &= !found;
     return found;
 }
 
@@ -533,7 +552,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_LEAVE) {
-        s->collapse = s->settings.open ? 0 : rot_shelf_now() + 300;
+        s->collapse = s->settings.open ? 0 : rot_shelf_now() + ROT_LINGER_MS;
         if (s->settings.open) {
             rot_settings_leave(&s->settings);
         }

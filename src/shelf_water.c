@@ -6,6 +6,7 @@
 #include "shelf_fonts.h"
 
 static const uint32_t white = UINT32_MAX, deep = 0xff261c0bU;
+static const rot_type face = {.px = 14, .weight = 600};
 
 static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     int behind = m->count < 3 ? (int)m->count - 1 : 2;
@@ -99,8 +100,28 @@ static void halo(rot_canvas *c, uint32_t ink) {
 }
 
 static void words(rot_canvas *c, rot_shelf_box b, const char *text, int px, uint32_t ink) {
-    rot_worded(c, b, ROT_SHELF_NONE, text, px, ink);
+    rot_worded(c, b, ROT_SHELF_NONE, text, (rot_type){.px = px, .weight = 600}, ink);
     halo(c, ink);
+}
+
+static void mark(rot_canvas *c, rot_shelf_action icon, int x, int y, uint32_t ink) {
+    for (int i = 0; i < 4; i++) {
+        rot_icon(c, icon, x + (i & 1 ? 1 : -1), y + (i & 2 ? 1 : -1), other(ink));
+    }
+    rot_icon(c, icon, x, y, ink);
+}
+
+/* An icon and its words, which share the room of the button. */
+static void named(rot_canvas *c, rot_shelf_box b, rot_shelf_action icon, const char *text, uint32_t ink) {
+    uint32_t first = c->count;
+    rot_worded(c, b, icon, text, face, ink);
+    bool fits = c->count > first + 1;
+    int x = (int)((c->commands[first].x - c->shift_x) / c->scale) - 12;
+    c->count = first + 1;
+    halo(c, ink);
+    if (fits) {
+        mark(c, icon, x, b.y + b.h / 2, ink);
+    }
 }
 
 static void slab(rot_canvas *c, size_t i, rot_shelf_box b, bool on, bool pile) {
@@ -126,14 +147,13 @@ static void bead(rot_canvas *c, rot_shelf_box b, rot_shelf_action action) {
     }
     bool settings = action == ROT_SHELF_SETTINGS;
     uint32_t ink = drop(c, b, settings && c->m->settings ? 1 : rot_glow(c, action));
+    if (!settings) {
+        mark(c, action, b.x + 18, b.y + 18, ink);
+        return;
+    }
     for (int i = 0; i < 5; i++) {
         int x = i == 4 ? 0 : i & 1 ? 1 : -1, y = i == 4 ? 0 : i & 2 ? 1 : -1;
-        uint32_t colour = i == 4 ? ink : other(ink);
-        if (settings) {
-            rot_sliders(c, rot_area(b.x + x, b.y + y, b.w, b.h), colour, true);
-        } else {
-            rot_icon(c, action, b.x + 18 + x, b.y + 18 + y, colour);
-        }
+        rot_sliders(c, rot_area(b.x + x, b.y + y, b.w, b.h), i == 4 ? ink : other(ink), true);
     }
 }
 
@@ -175,7 +195,7 @@ static void draw(rot_canvas *c) {
         rot_shelf_control a = l->controls[i];
         rot_shelf_box b = rot_area(a.box.x + 3, a.box.y, a.box.w - 6, a.box.h);
         b = c->m->pressed == a.action ? rot_expand(b, -1) : b;
-        words(c, b, a.label, 14, drop(c, b, rot_glow(c, a.action)));
+        named(c, b, a.icon, a.label, drop(c, b, rot_glow(c, a.action)));
     }
     if (l->terms.w) {
         words(c, l->terms, c->m->terms, 13, drop(c, l->terms, 0));
@@ -211,7 +231,7 @@ static void caption(rot_canvas *c, float progress) {
 static void button(rot_canvas *c, rot_shelf_box b) {
     material(c);
     uint32_t ink = drop(c, b, rot_glow(c, ROT_SHELF_START_SCROLL));
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, ink);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, ink);
 }
 
 const rot_skin rot_water = {
@@ -233,7 +253,7 @@ const rot_skin rot_water = {
     .margin = 22,
     .samples = true,
     .closed = 225,
-    .open = 720,
+    .open = 820,
     .start = 150,
     .gap = 18,
     .card_width = 150,
@@ -241,7 +261,7 @@ const rot_skin rot_water = {
     .tail = 26,
     .bar = 200,
     .bar_height = 46,
-    .widths = {78, 116, 128, 74, 95},
+    .widths = {96, 134, 148, 92, 114},
     .layout = layout,
     .draw = draw,
     .button = button,

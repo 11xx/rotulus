@@ -1,6 +1,7 @@
 #include "shelf_skin.h"
 
 static const uint32_t blue = 0xffff840aU, pale = 0xfff5f3f2U;
+static const rot_type face = {.px = 13, .weight = 500};
 
 static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     static const int sheets[][2] = {{28, 30}, {23, 34}, {35, 38}};
@@ -79,7 +80,7 @@ static void draw(rot_canvas *c) {
     for (size_t i = 0; i < l->actions; i++) {
         rot_shelf_control a = l->controls[i];
         lit(c, a.box, a.action);
-        label(c, a.box, a.label, 13, 500);
+        rot_worded(c, a.box, a.icon, a.label, face, pale);
     }
 }
 
@@ -96,7 +97,7 @@ static void caption(rot_canvas *c, float progress) {
 static void button(rot_canvas *c, rot_shelf_box b) {
     pill(c, b);
     lit(c, b, ROT_SHELF_START_SCROLL);
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", 14, pale);
+    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, pale);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {
@@ -131,7 +132,7 @@ const rot_skin rot_pills = {
     .sample = sample,
     .margin = 27,
     .closed = 196,
-    .open = 720,
+    .open = 780,
     .start = 172,
     .gap = 14,
     .card_width = 160,
@@ -140,6 +141,7 @@ const rot_skin rot_pills = {
     .bar = 204,
     .inset = 5,
     .bar_height = 42,
+    .widths = {86, 122, 140, 80, 104},
     .layout = layout,
     .draw = draw,
     .button = button,
