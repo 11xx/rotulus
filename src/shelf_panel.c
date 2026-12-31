@@ -805,6 +805,22 @@ static void sheet(rot_canvas *c, rot_shelf_box card, const rot_card_style *style
     }
 }
 
+/* The lines that a carried pile keeps to. */
+static void guides(rot_canvas *c, const rot_shelf_settings *st, const rot_card_style *style, float unit) {
+    float x = roundf(((float)c->l->corner_x + (c->l->left ? st->half[0] : -st->half[0])) * unit);
+    float y = roundf(((float)c->l->corner_y + (c->l->top ? st->half[1] : -st->half[1])) * unit);
+    c->aside = true;
+    c->scale = 1;
+    rot_carry(c, 0, 0, 1);
+    uint32_t line = rot_paint(chosen(c, style));
+    if (st->snapped[0]) {
+        rot_put(c, rot_area((int)x, 0, 2, (int)((float)c->l->surface_height * unit)), UMBER_FILL, line, 0);
+    }
+    if (st->snapped[1]) {
+        rot_put(c, rot_area(0, (int)y, (int)((float)c->l->surface_width * unit), 2), UMBER_FILL, line, 0);
+    }
+}
+
 void rot_settings_draw(rot_canvas *c) {
     const rot_card_style *style = style_of(c->l->skin);
     float unit = c->scale / c->l->size;
@@ -817,24 +833,16 @@ void rot_settings_draw(rot_canvas *c) {
     c->clip[1] += (int)top;
     c->clip[8] += (int)left;
     c->clip[9] += (int)top;
+    if (c->m->carried) {
+        guides(c, c->m->carried, style, unit);
+    }
     const rot_shelf_settings *st = c->m->settings;
     if (!st) {
+        c->scale = unit * c->l->size;
+        rot_carry_none(c);
         return;
     }
     c->aside = true;
-    if (st->carried) {
-        float x = roundf(((float)c->l->corner_x + (c->l->left ? st->half[0] : -st->half[0])) * unit);
-        float y = roundf(((float)c->l->corner_y + (c->l->top ? st->half[1] : -st->half[1])) * unit);
-        c->scale = 1;
-        rot_carry(c, 0, 0, 1);
-        uint32_t line = rot_paint(chosen(c, style));
-        if (st->snapped[0]) {
-            rot_put(c, rot_area((int)x, 0, 2, (int)((float)c->l->surface_height * unit)), UMBER_FILL, line, 0);
-        }
-        if (st->snapped[1]) {
-            rot_put(c, rot_area(0, (int)y, (int)((float)c->l->surface_width * unit), 2), UMBER_FILL, line, 0);
-        }
-    }
     if (c->l->sample.w) {
         /* The button as it will stand there, which only the map moves. */
         rot_shelf_box b = rot_button_box(c->l->skin), at = c->l->sample;

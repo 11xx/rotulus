@@ -90,6 +90,7 @@ typedef struct rot_shelf_model {
     const rot_config *shown;
     json_t *programs; /* What rot_actions_find gave. */
     struct rot_shelf_settings *settings; /* NULL while the settings card is closed. */
+    const struct rot_shelf_settings *carried; /* NULL unless the pile is being dragged to another place. */
     rot_shelf_action pressed;
     float departure;
     const rot_item *items;

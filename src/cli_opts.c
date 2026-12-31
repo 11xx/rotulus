@@ -208,6 +208,7 @@ void rot_cli_print_usage(void) {
          "  rotulus shelf [--hide | --show]  hide or show an open pile\n"
          "  rotulus shelf --toggle       close the pile, or reopen it if none is open\n"
          "    Drag the pile for all PNGs. Hover to drag one, copy text or a picture, save or remove.\n"
+         "    Drag with the right button to put the pile somewhere else.\n"
          "    Closing the pile keeps the pictures. If text reading needs a download, point at\n"
          "    Enable text to see its size. text --providers lists the licences.\n"
          "    Scroll starts a fresh capture of the same region. The button appears beside the region\n"

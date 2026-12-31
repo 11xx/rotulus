@@ -28,11 +28,12 @@ sleep 0.3
 mkdir "$work/broken-lib"
 for library in $(grep -oE 'lib[a-z_]+\.so.*' "$work/doctor.txt"); do
     : >"$work/broken-lib/$library"
-    status=0
+    status=0 word=missing
+    [[ $library != libsystemd* ]] || word=optional
     LD_LIBRARY_PATH="$work/broken-lib" "$rotulus" doctor >"$work/broken.txt" || status=$?
-    test "$status" = 1
-    test "$(grep -c '^missing ' "$work/broken.txt")" = 1
-    grep -q "^missing  $library\$" "$work/broken.txt"
+    test "$status" = $([ $word = missing ] && echo 1 || echo 0)
+    grep -q "^$word  *$library\$" "$work/broken.txt"
+    test "$(grep '^ok ' "$work/doctor.txt" | grep -vxFf "$work/broken.txt" | wc -l)" = 1
     rm "$work/broken-lib/$library"
 done
 echo "e2e: doctor reports each library that cannot load"

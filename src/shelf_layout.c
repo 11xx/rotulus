@@ -289,7 +289,7 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     l->surface_width = (int)roundf((float)l->width * l->size);
     l->surface_height = (int)roundf((float)l->height * l->size);
     int own_width = l->surface_width, own_height = l->surface_height;
-    if (m->settings) {
+    if (m->settings || m->carried) {
         /* Then the pile can stand anywhere, and the card stays where it is meanwhile. */
         l->surface_width = full_width;
         l->surface_height = full_height;

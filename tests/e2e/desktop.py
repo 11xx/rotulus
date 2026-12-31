@@ -57,6 +57,8 @@ def usual():
         yield shelf(look, scale, "pixels")
     for look, scale in [("spines", "1"), ("water", "1.25"), ("one-bit", "2")]:
         yield shelf(look, scale, "stop")
+    for look, scale in [("spines", "1.25"), ("roll", "1"), ("liquid-glass", "2")]:
+        yield shelf(look, scale, "carry")
     yield from basics("1")
     yield from basics("1.25")
     yield "monitors", "tests/e2e/snip.sh", "1.25", MONITORS, ["monitors"]
@@ -76,7 +78,7 @@ def usual():
 def every():
     yield from usual()
     yield beneath("1")
-    for part in ["actions", "removal", "pixels", "text", "stop"]:
+    for part in ["actions", "removal", "pixels", "text", "stop", "carry"]:
         for scale in SCALES:
             for look in LOOKS:
                 yield shelf(look, scale, part)

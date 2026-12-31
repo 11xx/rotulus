@@ -608,6 +608,78 @@ def check_stop(p):
     print("a scroll ends from its own button and from the pile, and neither is in the picture")
 
 
+def check_carry(p):
+    """The right button takes the pile somewhere else, and nothing but the pile."""
+    place = lambda: rot("config", "get", "shelf.place")
+
+    def folded():
+        x, y, w, h = map(int, re.search(rb"xywh: (-?\d+) (-?\d+) (\d+) (\d+), [^\n]*rotulus-shelf,", ctl("layers")).groups())
+        return (x, y) if w < 400 and h < 300 else None
+
+    def pull(start, end, steps=12, wait=2, pause=0):
+        move(p, *start)
+        time.sleep(wait)
+        p.event(2, 273, 1)
+        time.sleep(pause)
+        for i in range(1, steps + 1):
+            p.position(*(int(a + (b - a) * i / steps) for a, b in zip(start, end)))
+            time.sleep(0.012)
+
+    snip(ELSEWHERE)
+    kept = [item["id"] for item in (snip("200,60 240x320"), *recent())]
+    until(badge, "no pile")
+    move(p, 50, 60)
+    before = until(folded, "the pile is not folded")
+    hold = W - 100, H - HANDLE
+    pull(hold, (hold[0] - 170, hold[1] - 90))
+    time.sleep(0.3)
+    shot("carried")
+    assert place() == "bottom-right", "the place was saved before the button was up"
+    p.event(2, 273, 0)
+    until(lambda: place() != "bottom-right", "the place was not saved")
+    after = until(folded, "the pile did not stay folded", 0.6)
+    assert all(abs(b - a - d) <= 2 for a, b, d in zip(before, after, (-170, -90))), (before, after)
+    shot("put-down")
+    # It opens where it is now. A click with the right button does nothing.
+    time.sleep(0.8)
+    x, y = hold[0] - 172, hold[1] - 92
+    move(p, x, y)
+    until(lambda: not folded(), "the pile does not open")
+    there = place()
+    p.event(2, 273, 1)
+    time.sleep(0.1)
+    p.event(2, 273, 0)
+    time.sleep(0.3)
+    assert place() == there and not folded()
+    # From an open picture, across the middle of the screen, and back into the corner with a pointer that goes too far.
+    pull((x, y), (W // 2 - 200, 150), 5)
+    time.sleep(0.2)
+    shot("carried-far")
+    p.event(2, 273, 0)
+    until(lambda: place() != there, "the second place was not saved")
+    across, down = (float(share.strip("%")) for share in place().split())
+    assert across < 50 and down < 50, place()
+    move(p, 5, H - 5)
+    x, y = until(folded, "the pile did not fold")
+    pull((x + 90, y + (HANDLE if ROLL else 96)), (W - 1, H - 1), 5)
+    p.event(2, 273, 0)
+    until(lambda: place() == "bottom-right", "it does not stop in the corner")
+    move(p, 50, 60)
+    assert until(folded, "the pile did not fold in the corner") == before
+    assert [item["id"] for item in recent()] == kept[1:]
+    # A pile that has just appeared, and which the compositor still moves into its place.
+    clear()
+    snip(ELSEWHERE)
+    until(pid, "no pile")
+    pull(hold, (hold[0] - 170, hold[1] - 90), wait=0.2, pause=0.3)
+    time.sleep(0.3)
+    p.event(2, 273, 0)
+    until(lambda: place() != "bottom-right", "the third place was not saved")
+    after = until(folded, "the pile did not stay folded", 0.6)
+    assert all(abs(b - a - d) <= 2 for a, b, d in zip(before, after, (-170, -90))), (before, after)
+    print("the pile goes where the right button drags it")
+
+
 def check_pixels(p, client):
     move(p, 50, 60)
     side = int(320 * SCALE)
@@ -763,6 +835,7 @@ def check_idle():
 def check_selection(p):
     width, height = p.desktop
     move(p, 50, 50)
+    rot("config", "set", "shelf.hint", "false")  # The tip goes away by itself, perhaps between two pictures.
     for x in (40, 180, 320):
         snip(f"{x},40 284x180")
     until(lambda: badge(width, height), "pile for selection")
@@ -785,6 +858,7 @@ def check_selection(p):
     move(p, width - 112, height - ROW)
     assert until(settled, "selection did not return") == (selected, plain)
     clear()
+    rot("config", "set", "shelf.hint", "true")
     print(f"scale {SCALE} unselected card matches fresh drawing")
 
 
@@ -994,6 +1068,10 @@ def main():
         check_glass(p)
     if sys.argv[2:3] == ["text"]:
         check_text(p)
+        client.communicate(b"QUIT\n", timeout=3)
+        return
+    if sys.argv[2:3] == ["carry"]:
+        check_carry(p)
         client.communicate(b"QUIT\n", timeout=3)
         return
     if sys.argv[2:3] == ["stop"]:

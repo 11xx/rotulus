@@ -36,7 +36,7 @@ char *rot_hyprland_ask(const char *request, size_t *len) {
                 }
                 text = more;
             }
-            ssize_t got = read(fd, text + *len, room - *len);
+            ssize_t got = read(fd, text + *len, room - *len - 1);
             if (got <= 0) {
                 whole = !got; /* It closes the socket after the answer. */
                 break;
@@ -49,5 +49,6 @@ char *rot_hyprland_ask(const char *request, size_t *len) {
         free(text);
         return NULL;
     }
+    text[*len] = 0; /* There is room, because every read leaves some. */
     return text;
 }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "shelf.h"
+#include "hyprland.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +32,10 @@
 enum { ROT_WARM_MS = 10000 };
 /* How long it stays open without the pointer, which may only have slipped off. */
 enum { ROT_LINGER_MS = 500 };
+/* How long it stays folded once it was carried somewhere, for the pointer to go. */
+enum { ROT_REST_MS = 700 };
+/* How long a compositor may take to show a surface where it was put. */
+enum { ROT_GLIDE_MS = 1500 };
 
 typedef struct shelf {
     rot_config cfg;
@@ -52,6 +57,7 @@ typedef struct shelf {
     rot_item *items;
     rot_shelf_action hover, pressed;
     int press_x, press_y, pointer_x, pointer_y;
+    int hold_x, hold_y; /* where on the screen the button went down */
     int64_t collapse, expiry, removed, release;
     uint32_t serial;
     bool early; /* a frame is due as soon as the compositor has used the last one */
@@ -72,6 +78,13 @@ typedef struct shelf {
     char place[64]; /* The output for the card alone, empty for any. */
     char hung[ROT_SPOT_TEXT]; /* where the pile stands, as in the settings */
     float grip_x, grip_y; /* from the pointer to the middle of a pile that is carried */
+    uint32_t grip; /* the button that carries it */
+    bool lifted; /* The right button is down on the pile and has not moved yet. */
+    rot_shelf_box placed; /* the surface on its output */
+    int64_t gliding; /* Until then it may still be on the way there. */
+    bool trailing; /* The pointer has moved since the pile followed it. */
+    int64_t adrift; /* Until then the pointer may still be counted from where the surface was. */
+    int64_t rest; /* Until then a pile that was put down stays folded beneath the pointer. */
 } shelf;
 
 static void free_items(shelf *s) {
@@ -246,6 +259,7 @@ static bool arrange(shelf *s) {
         s->model.expanded &= same_output(&v->output, &output);
         rot_ground_reset(&s->ground);
         s->settings.open &= same_output(&v->output, &output);
+        s->settings.carried = false;
         rot_shelf_images_forget(&s->images);
         if (moved) {
             rot_shelf_view_close(v);
@@ -277,6 +291,7 @@ static bool arrange(shelf *s) {
     s->model.shown = &s->cfg;
     s->model.programs = s->settings.programs = s->programs;
     s->model.settings = s->settings.open ? &s->settings : NULL;
+    s->model.carried = s->settings.carried ? &s->settings : NULL;
     s->model.alone = s->settings.alone = s->alone;
     s->settings.reader = s->text.notice;
     s->settings.readers = s->text.readers;
@@ -298,6 +313,11 @@ static bool arrange(shelf *s) {
     s->model.selected = s->layout.selected;
     s->model.first = s->layout.first;
     s->model.standing = s->layout.rows && !s->settings.open ? s->layout.height : 0;
+    rot_shelf_box placed = {.x = left, .y = top, .w = w, .h = h};
+    if (!v->target.surface || memcmp(&placed, &s->placed, sizeof placed)) {
+        s->placed = placed;
+        s->gliding = rot_shelf_now() + ROT_GLIDE_MS;
+    }
     if (!v->target.surface) {
         move(s);
         ush_layer_rect bounds = {.x = left, .y = top, .width = w, .height = h};
@@ -333,7 +353,7 @@ static bool is_reading(const shelf *s) {
 static void leave(shelf *s) {
     s->done = !is_reading(s) && !s->model.stop;
     s->alone = s->unseen = !s->done;
-    s->settings.open = s->text.survey = s->model.expanded = false;
+    s->settings.open = s->settings.carried = s->text.survey = s->model.expanded = false;
     s->model.selected = ROT_SHELF_NO_ROW;
     s->collapse = 0;
     s->moves = (rot_shelf_moves){0};
@@ -524,24 +544,56 @@ static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     }
 }
 
-/* With the settings for its place open, the pile goes where it is dragged. */
+/* Hyprland moves a surface to a new place in a glide and counts the pointer from where it is on the way. The surface
+ * may just have grown, so the pointer is asked for on the screen itself. */
+static void find_pointer(shelf *s) {
+    size_t len;
+    char *answer = rot_hyprland_ask("cursorpos", &len);
+    int x, y;
+    if (answer && sscanf(answer, "%d, %d", &x, &y) == 2) {
+        s->pointer_x = x - s->pile.output.logical_x;
+        s->pointer_y = y - s->pile.output.logical_y;
+    }
+    free(answer);
+}
+
+/* The pile follows the pointer until the button is up. */
 static void carry(shelf *s, bool pressed) {
     rot_shelf_settings *st = &s->settings;
-    const rot_shelf_layout *l = &s->layout;
+    find_pointer(s);
+    s->trailing = false;
+    rot_spot spot = rot_shelf_spot(&s->layout, (int)s->pile.output.logical_w, (int)s->pile.output.logical_h,
+                                   (float)s->pointer_x + s->grip_x, (float)s->pointer_y + s->grip_y, 14, st->snapped);
+    rot_settings_place(&s->cfg, ROT_SET_PLACE, spot);
     if (!pressed) {
         st->carried = false;
+        s->pressed = ROT_SHELF_NONE;
+        s->rest = rot_shelf_now() + ROT_REST_MS;
         rot_settings_change(st, ROT_SET_PLACE);
-    } else if (!st->carried) {
-        st->carried = true;
-        s->grip_x = (float)l->corner_x + (l->left ? st->half[0] : -st->half[0]) - (float)s->press_x;
-        s->grip_y = (float)l->corner_y + (l->top ? st->half[1] : -st->half[1]) - (float)s->press_y;
-    }
-    if (pressed) {
-        rot_spot spot = rot_shelf_spot(l, l->surface_width, l->surface_height, (float)s->pointer_x + s->grip_x,
-                                       (float)s->pointer_y + s->grip_y, 14, st->snapped);
-        rot_settings_place(&s->cfg, ROT_SET_PLACE, spot);
+        ush_layer_set_cursor_shape(s->layer.host, s->serial, USH_LAYER_CURSOR_GRAB);
     }
     s->dirty = true;
+}
+
+/* The left button does this while the settings for the place are open, and the right one always. */
+static void pick_up(shelf *s, uint32_t button) {
+    rot_shelf_settings *st = &s->settings;
+    const rot_shelf_layout *l = &s->layout;
+    st->carried = true;
+    st->half[0] = (float)l->skin->center * l->size;
+    st->half[1] = (float)l->skin->middle * l->size;
+    s->grip = button;
+    s->lifted = false;
+    s->grip_x = (float)(l->screen_x + l->corner_x - s->hold_x) + (l->left ? st->half[0] : -st->half[0]);
+    s->grip_y = (float)(l->screen_y + l->corner_y - s->hold_y) + (l->top ? st->half[1] : -st->half[1]);
+    if (!st->open) { /* The surface grows to the whole output, and the pile folds on the way. */
+        s->adrift = rot_shelf_now() + 100;
+        s->moves.folding = s->model.expanded;
+        s->model.selected = ROT_SHELF_NO_ROW;
+        s->hover = ROT_SHELF_NONE;
+    }
+    ush_layer_set_cursor_shape(s->layer.host, s->serial, USH_LAYER_CURSOR_GRABBING);
+    carry(s, true);
 }
 
 /* True if the card took the event. */
@@ -588,6 +640,22 @@ static bool on_card(shelf *s, const ush_layer_pointer_event *ev, int x, int y) {
     return true;
 }
 
+static void press(shelf *s) {
+    s->press_x = s->pointer_x;
+    s->press_y = s->pointer_y;
+    if (rot_shelf_now() < s->gliding) {
+        find_pointer(s);
+    }
+    s->hold_x = s->pointer_x;
+    s->hold_y = s->pointer_y;
+    s->pointer_x = s->press_x;
+    s->pointer_y = s->press_y;
+}
+
+static bool pulled(const shelf *s) {
+    return abs(s->pointer_x - s->press_x) >= 5 || abs(s->pointer_y - s->press_y) >= 5;
+}
+
 static void pointer(void *data, const ush_layer_pointer_event *ev) {
     shelf *s = data;
     if (s->button.view.drawn && ev->surface == s->button.view.target.surface) {
@@ -611,7 +679,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_LEAVE) {
-        s->inside = false;
+        s->inside = s->lifted = false;
         if (s->settings.carried) {
             carry(s, false);
         }
@@ -629,7 +697,30 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         return;
     }
     s->collapse = 0;
-    if (s->moves.folding) {
+    bool moved = ev->kind == USH_LAYER_POINTER_ENTER || ev->kind == USH_LAYER_POINTER_MOTION;
+    bool released = ev->kind == USH_LAYER_POINTER_BUTTON && !ev->pressed;
+    if (s->settings.carried) {
+        if (moved && rot_shelf_now() >= s->adrift) {
+            s->pointer_x = s->pile.left + (int)floor(ev->x);
+            s->pointer_y = s->pile.top + (int)floor(ev->y);
+        }
+        s->trailing = s->dirty = true;
+        if (released && ev->button == s->grip) {
+            carry(s, false);
+        }
+        return;
+    }
+    if (s->lifted && released && ev->button == BTN_RIGHT) {
+        /* A busy compositor leaves out the movement of a quick pull. */
+        find_pointer(s);
+        s->lifted = false;
+        if (abs(s->pointer_x - s->hold_x) >= 5 || abs(s->pointer_y - s->hold_y) >= 5) {
+            pick_up(s, BTN_RIGHT);
+            carry(s, false);
+        }
+        return;
+    }
+    if (s->moves.folding && rot_shelf_now() >= s->rest) {
         s->moves.folding = false;
         s->dirty = true;
     }
@@ -641,14 +732,14 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
                                    s->model.stop ? USH_LAYER_CURSOR_POINTER : USH_LAYER_CURSOR_GRAB);
     }
     /* After a scroll the pointer may still rest on the pile, which opens as soon as it moves. */
-    if (!s->model.expanded && !s->model.stop && s->inside) {
+    if (!s->model.expanded && !s->model.stop && s->inside && rot_shelf_now() >= s->rest) {
         ush_layer_set_cursor_shape(s->layer.host, s->serial, USH_LAYER_CURSOR_GRAB);
         s->aim = true;
         s->model.expanded = true;
         s->dirty = true;
     }
     /* A button carries the last motion coordinates, even if expansion moved the surface. */
-    if (ev->kind == USH_LAYER_POINTER_ENTER || ev->kind == USH_LAYER_POINTER_MOTION) {
+    if (moved) {
         s->pointer_x = s->pile.left + (int)floor(ev->x);
         s->pointer_y = s->pile.top + (int)floor(ev->y);
     }
@@ -672,10 +763,13 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         s->dirty = true;
         return;
     }
-    if (s->settings.carried) {
-        carry(s, ev->kind != USH_LAYER_POINTER_BUTTON || ev->button != BTN_LEFT || ev->pressed);
-        if (!s->settings.carried) {
-            s->pressed = ROT_SHELF_NONE;
+    if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_RIGHT && ev->pressed && !s->pressed) {
+        s->lifted = !s->alone && !s->model.stop;
+        press(s);
+    }
+    if (s->lifted) {
+        if (pulled(s)) {
+            pick_up(s, BTN_RIGHT);
         }
         return;
     }
@@ -684,8 +778,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         if (ev->pressed) {
             s->model.selected = idx;
             s->pressed = hit;
-            s->press_x = s->pointer_x;
-            s->press_y = s->pointer_y;
+            press(s);
         } else {
             if (hit == s->pressed) {
                 run_action(s, hit, s->layout.selected);
@@ -694,11 +787,10 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         }
     }
     if (s->pressed == ROT_SHELF_PILE || s->pressed == ROT_SHELF_CARD) {
-        if (ev->kind == USH_LAYER_POINTER_MOTION &&
-            (abs(s->pointer_x - s->press_x) >= 5 || abs(s->pointer_y - s->press_y) >= 5)) {
+        if (ev->kind == USH_LAYER_POINTER_MOTION && pulled(s)) {
             bool all = s->pressed == ROT_SHELF_PILE;
             if (s->settings.open && s->settings.tab == ROT_TAB_PLACE && all) {
-                carry(s, true);
+                pick_up(s, BTN_LEFT);
                 return;
             }
             uint32_t scale = ush_layer_surface_scale_num(ev->surface);
@@ -991,6 +1083,11 @@ static int loop(shelf *s) {
     ush_layer_set_pointer_callback(s->layer.host, pointer, s);
     while (!s->done) {
         bool used = rot_shelf_used(&s->pile);
+        ush_layer_geometry shown;
+        if (used && s->settings.carried && ush_layer_surface_applied_geometry(s->pile.target.surface, &shown) &&
+            shown.width == s->pile.output.logical_w) {
+            s->adrift = 0;
+        }
         if (s->motion.next && (used || rot_shelf_now() >= s->motion.next)) {
             s->motion.next = 0;
             s->dirty = true;
@@ -1030,6 +1127,9 @@ static int loop(shelf *s) {
                 ush_layer_cpu_target_resize(s->pile.target.cpu, 0);
                 malloc_trim(0);
             }
+        }
+        if (s->trailing && s->settings.carried && !rot_shelf_wait(&s->pile)) {
+            carry(s, true);
         }
         if (!follow_store(s)) {
             return 2;
