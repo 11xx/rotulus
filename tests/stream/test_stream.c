@@ -597,6 +597,17 @@ static void test_wlr_fallback(client_proc *cli, double scale) {
     rot_wl_close(wcap);
 }
 
+/* A busy compositor may still send a picture from before the change. */
+static rot_status next_after_change(rot_screen_stream *s, uint32_t width, uint32_t height) {
+    rot_frame f = {0};
+    rot_status st = ROT_OK;
+    for (int left = 8; left > 0 && st == ROT_OK; --left) {
+        st = rot_screen_stream_next(s, 1500, &f);
+        assert(st != ROT_OK || (f.width == width && f.height == height));
+    }
+    return st;
+}
+
 static void test_mode_change(rot_wl_capture *cap, double scale) {
     rot_rect reg = {.x = 80, .y = 60, .width = 240, .height = 160};
     rot_screen_stream *s = NULL;
@@ -622,7 +633,7 @@ static void test_mode_change(rot_wl_capture *cap, double scale) {
              "hyprctl eval \"hl.monitor({output='', mode='1000x600@60', position='0x0', scale=%.2f})\" >/dev/null",
              next_scale);
     run_shell_ok(cmd);
-    st = rot_screen_stream_next(s, 1500, &f);
+    st = next_after_change(s, orig_w, orig_h);
     assert(st == ROT_ERR_UNSUPPORTED);
     printf("PASS mode_change: same-scale resize recovered (%ux%u), scale %.2f->%.2f returned ROT_ERR_UNSUPPORTED\n",
            orig_w, orig_h, scale, next_scale);
@@ -671,7 +682,7 @@ static void test_layout_change(client_proc *cli) {
     st = rot_screen_stream_next(s, 1500, &f);
     assert(st == ROT_OK);
     run_shell_ok("hyprctl eval \"hl.monitor({output='', mode='1280x720@60', position='100x20', scale=1})\" >/dev/null");
-    st = rot_screen_stream_next(s, 1500, &f);
+    st = next_after_change(s, reg.width, reg.height);
     assert(st == ROT_ERR_UNSUPPORTED);
     rot_screen_stream_close(s);
     rot_wl_close(cap);

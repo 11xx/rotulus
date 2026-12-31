@@ -128,17 +128,17 @@ build/proto/shelf_fonts.h: $(wildcard fonts/*.ttf) Makefile | build/proto
 
 build/rotulus build/rotulus.asan build/test_shelf build/shelf/rotulus: build/proto/shelf_fonts.h
 
-# The command loads this library when it first calls it. src/lazy_crypto.c stands in for it in its link.
+# The command loads these libraries when it first calls them. src/lazy_*.c stand in for them in its link.
 soname = '"$(shell objdump -p $$(pkg-config --variable=libdir $(1))/$(1).so | awk '/SONAME/ { print $$2 }')"'
-LAZY_CFLAGS := -DROT_SONAME_CRYPTO=$(call soname,libcrypto)
-LAZY_SRCS = src/lazy.c src/lazy_crypto.c
+LAZY_CFLAGS := -DROT_SONAME_CRYPTO=$(call soname,libcrypto) -DROT_SONAME_SYSTEMD=$(call soname,libsystemd)
+LAZY_SRCS = src/lazy.c src/lazy_crypto.c src/lazy_systemd.c
 CLI_LINK_LIBS = -Wl,--as-needed $(PKG_TITELLUS_LIBS) $(PKG_PNG_LIBS) $(shell pkg-config --libs liblz4 jansson) $(PKG_WL_LIBS) $(PKG_USH_LIBS) \
 	-lm -ldl -lpthread
 
 SHELF_SRCS = $(wildcard src/shelf*.c)
-CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_actions.c src/cli_text.c src/text_provider.c src/beneath.c src/selector.c src/layer_clear.c src/overlay.c \
+CLI_SRCS = $(CLI_UNIT_SRCS) $(LAZY_SRCS) $(SHELF_SRCS) src/cli_actions.c src/cli_text.c src/text_provider.c src/hyprland.c src/scroll_end.c src/beneath.c src/selector.c src/layer_clear.c src/overlay.c \
 	src/cli_snip.c src/cli_capture.c src/main.c
-CLI_HDRS = $(wildcard src/shelf*.h) src/motion.h src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/beneath.h src/selector.h \
+CLI_HDRS = $(wildcard src/shelf*.h) src/motion.h src/lazy.h providers/provider_client.h providers/wire.h src/cli_text.h src/text_provider.h src/beneath.h src/hyprland.h src/scroll_end.h src/selector.h \
 	src/layer_clear.h src/store.h src/config_edit.h src/cli_recent.h src/clipboard.h src/cli_snip.h \
 	src/config.h src/session.h src/overlay.h src/overlay_geom.h src/screen_stream.h src/screen_stream_fmt.h \
 	src/wayland_capture.h src/wayland_capture_internal.h src/cli_signals.h src/cli_opts.h src/cli_output.h \
@@ -411,7 +411,7 @@ build/corpus_runner: tests/corpus_runner.c build/librotulus.a
 
 core-test: build/test_rotulus build/rotulus build/test_store
 	test "$$(./build/rotulus --version)" = "rotulus $(VERSION)"
-	! LD_TRACE_LOADED_OBJECTS=1 ./build/rotulus | grep libcrypto
+	! LD_TRACE_LOADED_OBJECTS=1 ./build/rotulus | grep -E 'libcrypto|libsystemd'
 	./build/test_rotulus
 	./build/test_store
 

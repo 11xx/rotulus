@@ -42,6 +42,7 @@ typedef struct rot_config {
     char shelf_size[7];
     char shelf_place[ROT_SPOT_TEXT];
     char scroll_button[ROT_SPOT_TEXT]; /* "box" for beside the region, or a place. */
+    bool scroll_escape, scroll_tray; /* What else ends a scroll: the key and an icon. */
     char text_languages[1024];
     char text_provider[258];
     bool text_ask_download;

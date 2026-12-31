@@ -213,7 +213,7 @@ bool rot_shelf_receive(int fd, uid_t owner, rot_shelf_message *out, int *file) {
     rot_shelf_message msg;
     *file = -1;
     if (!receive_message(fd, owner, &msg, file) || msg.version != VERSION || msg.op < ROT_SHELF_SELECT ||
-        msg.op > ROT_SHELF_BENEATH) {
+        msg.op > ROT_SHELF_TOGGLE) {
         return false;
     }
     rot_rect r = msg.region;
@@ -306,6 +306,11 @@ static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
     peer->request = msg;
     bus->pile |= msg.op == ROT_SHELF_SNIP || msg.op == ROT_SHELF_SHOW;
     bus->configure |= msg.op == ROT_SHELF_CONFIGURE;
+    if (msg.op == ROT_SHELF_TOGGLE) {
+        bus->toggle = true;
+        drop(bus, peer);
+        return;
+    }
     if (msg.op == ROT_SHELF_REFRESH || msg.op == ROT_SHELF_SNIP) {
         bus->refresh = true;
         bus->snip |= msg.op == ROT_SHELF_SNIP;

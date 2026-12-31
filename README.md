@@ -58,7 +58,7 @@ hl.bind("SUPER + S", hl.dsp.exec_cmd("rotulus"))
 
 The same key takes a picture and finishes a scroll. `rotulus --help` shows the rest.
 
-To build it you need a C11 compiler, GNU Make and binutils, `pkg-config`, `xxd`, SDL3, Vulkan headers, FreeType, HarfBuzz, `libjpeg`, `libpng`, `liblz4`, Jansson, OpenSSL, `wayland-scanner` and a recent `wayland-protocols`. Reading text also needs `libarchive` and `curl`, and copying needs `wl-clipboard`.
+To build it you need a C11 compiler, GNU Make and binutils, `pkg-config`, `xxd`, SDL3, Vulkan headers, FreeType, HarfBuzz, `libjpeg`, `libpng`, `liblz4`, Jansson, OpenSSL, libsystemd, `wayland-scanner` and a recent `wayland-protocols`. Reading text also needs `libarchive` and `curl`, and copying needs `wl-clipboard`.
 
 The capture code is a C library too. The headers in [`include/`](include/rotulus) explain it, and `pkg-config --static --cflags --libs rotulus` says how to link it.
 

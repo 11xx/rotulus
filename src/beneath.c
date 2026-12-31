@@ -12,9 +12,10 @@
 #include <jansson.h>
 
 #include "cli_snip.h"
+#include "hyprland.h"
 #include "shelf_socket.h"
 
-enum { ANSWER_MS = 200, FRAME_MS = 500, MAX_LAYERS = 64 };
+enum { FRAME_MS = 500, MAX_LAYERS = 64 };
 
 bool rot_layers_excluded(const rot_cli_opts *opts, const rot_config *cfg) {
     return opts->layers ? !strcmp(opts->layers, "exclude") : cfg->layers_excluded;
@@ -24,42 +25,11 @@ const char *rot_layers_name(bool excluded) {
     return excluded ? "excluded" : "included";
 }
 
-/* Hyprland answers a question on a socket and closes it. */
 static json_t *ask(const char *question) {
-    const char *runtime = getenv("XDG_RUNTIME_DIR"), *instance = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    int n = runtime && instance
-                ? snprintf(addr.sun_path, sizeof addr.sun_path, "%s/hypr/%s/.socket.sock", runtime, instance)
-                : -1;
-    int fd = n > 0 && (size_t)n < sizeof addr.sun_path ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    if (fd < 0) {
-        return NULL;
-    }
-    json_t *answer = NULL;
-    char *text = NULL;
-    size_t len = 0, room = 0;
-    size_t size = strlen(question);
-    if (!connect(fd, (struct sockaddr *)&addr, sizeof addr) &&
-        send(fd, question, size, MSG_NOSIGNAL) == (ssize_t)size) {
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        while (poll(&pfd, 1, ANSWER_MS) > 0) {
-            if (room - len < 65536) {
-                char *more = realloc(text, room = len + 262144);
-                if (!more) {
-                    break;
-                }
-                text = more;
-            }
-            ssize_t got = read(fd, text + len, room - len);
-            if (got <= 0) {
-                answer = got ? NULL : json_loadb(text, len, 0, NULL);
-                break;
-            }
-            len += (size_t)got;
-        }
-    }
+    size_t len = 0;
+    char *text = rot_hyprland_ask(question, &len);
+    json_t *answer = text ? json_loadb(text, len, 0, NULL) : NULL;
     free(text);
-    close(fd);
     return answer;
 }
 

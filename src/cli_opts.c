@@ -80,6 +80,7 @@ typedef enum opt_id {
     OPT_REPLACES,
     OPT_HIDE,
     OPT_SHOW,
+    OPT_TOGGLE,
 } opt_id;
 
 typedef struct opt_spec {
@@ -92,6 +93,7 @@ typedef struct opt_spec {
 static const opt_spec OPT_TABLE[] = {
     {.name = "--hide", .id = OPT_HIDE, .cmds = CMD_SHELF},
     {.name = "--show", .id = OPT_SHOW, .cmds = CMD_SHELF},
+    {.name = "--toggle", .id = OPT_TOGGLE, .cmds = CMD_SHELF},
     {.name = "--monitor", .id = OPT_MONITOR, .takes_value = true, .cmds = CMD_PICTURE},
     {.name = "--screen", .id = OPT_SCREEN, .cmds = CMD_PICTURE},
     {.name = "--boxes", .id = OPT_BOXES, .takes_value = true, .cmds = CMD_PICTURE},
@@ -204,6 +206,7 @@ void rot_cli_print_usage(void) {
          "\n"
          "shelf and recent pictures:\n"
          "  rotulus shelf [--hide | --show]  hide or show an open pile\n"
+         "  rotulus shelf --toggle       close the pile, or reopen it if none is open\n"
          "    Drag the pile for all PNGs. Hover to drag one, copy text or a picture, save or remove.\n"
          "    Closing the pile keeps the pictures. If text reading needs a download, point at\n"
          "    Enable text to see its size. text --providers lists the licences.\n"
@@ -217,6 +220,8 @@ void rot_cli_print_usage(void) {
          "    shelf.enabled defaults to true. shelf.place is a corner (default bottom-right) or a place\n"
          "    such as 62% 100%, across and down.\n"
          "    scroll.button is box, beside the region, or a fixed place such as top-right or 50% 90%.\n"
+         "    A running scroll also ends with Escape (Hyprland) or its tray icon, unless scroll.escape or\n"
+         "    scroll.tray is false.\n"
          "  rotulus recent list|clear [--json]\n"
          "  rotulus recent path|save|copy|remove|protect ID [--json]\n"
          "    Use last for the newest picture. Save to a file with recent save ID -o PATH.\n"
@@ -444,6 +449,9 @@ static int apply_option(const opt_spec *spec, const char *val, rot_cli_opts *opt
     case OPT_HIDE:
         opts->hide = true;
         return 0;
+    case OPT_TOGGLE:
+        opts->toggle = true;
+        return 0;
     case OPT_SCREEN:
         opts->screen = true;
         return 0;
@@ -659,8 +667,8 @@ int rot_cli_parse_args(int argc, char **argv, rot_cli_opts *out) {
         fprintf(stderr, "rotulus: invalid text options (see --help)\n");
         return 2;
     }
-    if (opts.hide && opts.show) {
-        fprintf(stderr, "rotulus: choose --hide or --show\n");
+    if (opts.hide + opts.show + opts.toggle > 1) {
+        fprintf(stderr, "rotulus: choose one of --hide, --show and --toggle\n");
         return 2;
     }
     if (opts.foreground && opts.has_duration) {

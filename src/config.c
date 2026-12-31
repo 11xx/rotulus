@@ -36,6 +36,8 @@ rot_config rot_config_default(void) {
         .shelf_size = "medium",
         .shelf_place = "bottom-right",
         .scroll_button = "box",
+        .scroll_escape = true,
+        .scroll_tray = true,
         .text_ask_download = true,
         .max_age_hours = 24,
         .max_mb = 500,
@@ -437,6 +439,15 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             rot_print_spot(spot, cfg->shelf_place);
             return true;
         }
+    }
+    if (!strcmp(section, "scroll") && (!strcmp(key, "escape") || !strcmp(key, "tray"))) {
+        bool escape = !strcmp(key, "escape");
+        if (!parse_bool_val(val, escape ? &cfg->scroll_escape : &cfg->scroll_tray)) {
+            set_err(err_buf, err_cap,
+                    escape ? "invalid scroll.escape (true or false)" : "invalid scroll.tray (true or false)", val);
+            return false;
+        }
+        return true;
     }
     if (!strcmp(section, "scroll") && !strcmp(key, "button")) {
         rot_spot place;

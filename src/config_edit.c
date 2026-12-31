@@ -40,6 +40,8 @@ static const setting settings[] = {
     {.key = "shelf.size", .quoted = true},
     {.key = "shelf.place", .quoted = true},
     {.key = "scroll.button", .quoted = true},
+    {.key = "scroll.escape"},
+    {.key = "scroll.tray"},
     {.key = "text.languages", .quoted = true},
     {.key = "text.provider", .quoted = true},
     {.key = "text.ask_download"},
@@ -117,6 +119,10 @@ bool rot_config_print(const rot_config *cfg, const char *key) {
         puts(cfg->shelf_place);
     } else if (!strcmp(key, "scroll.button")) {
         puts(cfg->scroll_button);
+    } else if (!strcmp(key, "scroll.escape")) {
+        puts(cfg->scroll_escape ? "true" : "false");
+    } else if (!strcmp(key, "scroll.tray")) {
+        puts(cfg->scroll_tray ? "true" : "false");
     } else if (!strcmp(key, "capture.notify") || !strcmp(key, "snip.notify")) {
         puts(cfg->capture_notify ? "true" : "false");
     } else if (!strcmp(key, "capture.layers")) {

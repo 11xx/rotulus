@@ -24,6 +24,7 @@
 #include "engine/page.h"
 #include "lazy.h"
 #include "overlay.h"
+#include "scroll_end.h"
 #include "screen_stream.h"
 #include "selector.h"
 #include "shelf.h"
@@ -285,6 +286,7 @@ int rot_cmd_doctor(const rot_cli_opts *opts, const rot_config *cfg) {
     printf("%-8s slurp\n", tool_in_path("slurp") ? "ok" : "optional");
     bool crypto_ok = rot_lazy_loads(ROT_SONAME_CRYPTO);
     printf("%-8s %s\n", crypto_ok ? "ok" : "missing", ROT_SONAME_CRYPTO);
+    printf("%-8s %s\n", rot_lazy_loads(ROT_SONAME_SYSTEMD) ? "ok" : "optional", ROT_SONAME_SYSTEMD);
     return (wl_ok && (caps.has_ext_image_copy || caps.has_wlr_screencopy) && cache_ok && cfg_ok && crypto_ok) ? 0 : 1;
 }
 
@@ -926,7 +928,12 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
     }
     bool ready = opts->ready_file == NULL || write_ready_file(opts->ready_file, layers);
     if (ready) {
+        rot_scroll_end end = {0};
+        if (session != NULL) { /* Both ways out end the one capture that has the session. */
+            rot_scroll_end_open(&end, cfg);
+        }
         run_scroll_loop(stream, page, ov, opts, &loop_st);
+        rot_scroll_end_close(&end);
         take_last_look(wl, rect, page, &loop_st);
     } else {
         fprintf(stderr, "rotulus: could not create ready file %s\n", opts->ready_file);

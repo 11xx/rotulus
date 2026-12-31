@@ -965,6 +965,15 @@ static bool wait_events(shelf *s) {
     return ush_layer_dispatch(host) == USH_OK;
 }
 
+static void toggle(shelf *s) {
+    if (s->bus.hidden || s->alone || s->moves.leaving) {
+        s->bus.hidden = false;
+        s->bus.pile = s->bus.refresh = true;
+    } else {
+        run_action(s, ROT_SHELF_CLOSE, 0);
+    }
+}
+
 /* The rows on the screen name pictures by their place, so the pictures change only when the rows can follow. */
 static bool follow_store(shelf *s) {
     s->bus.refresh |= s->model.count && rot_session_now_ms() >= s->expiry;
@@ -1006,6 +1015,10 @@ static int loop(shelf *s) {
             s->collapse = 0;
             s->moves.folding = s->model.expanded;
             s->dirty = true;
+        }
+        if (s->bus.toggle) {
+            s->bus.toggle = false;
+            toggle(s);
         }
         settle(s);
         if (s->done) {
@@ -1220,6 +1233,9 @@ int rot_cmd_settings(const rot_cli_opts *opts, const rot_config *cfg) {
 int rot_cmd_shelf(const rot_cli_opts *opts, const rot_config *cfg) {
     if (opts->hide || opts->show) {
         return rot_shelf_notify(opts->hide ? ROT_SHELF_HIDE : ROT_SHELF_SHOW) ? 0 : 2;
+    }
+    if (opts->toggle && rot_shelf_notify(ROT_SHELF_TOGGLE)) {
+        return 0;
     }
     return serve(opts, cfg, NULL, (rot_image){0}, FOR_PILE, -1);
 }
