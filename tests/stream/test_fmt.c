@@ -153,6 +153,35 @@ static void test_geometry_of_a_shifted_neighbour(void) {
     }
 }
 
+/* Beside a sharper output one of scale 1 is stretched, and the slices still meet without a gap. */
+static void test_geometry_of_mixed_scales(void) {
+    const rot_pixel_grid grid = {.scale_x = 1.25, .scale_y = 1.25};
+    for (int32_t x = 1900; x < 1910; ++x) {
+        rot_rect region = {.x = x, .y = 101, .width = 401U, .height = 303U};
+        uint32_t w = 0U;
+        uint32_t h = 0U;
+        rot_slot_geom left = {0};
+        rot_slot_geom right = {0};
+        assert(rot_stream_region_pixels(region, &grid, &w, &h));
+        assert(rot_stream_compute_slot_geom(region, 0, 0, 2048, 1152, 2560U, 1440U, &grid, &left));
+        assert(rot_stream_compute_slot_geom(region, 2048, 0, 2560, 1440, 2560U, 1440U, &grid, &right));
+        assert(left.src_w == left.slice_w && left.src_h == left.slice_h && left.slice_h == h);
+        assert(left.dst_x0 == 0 && (uint32_t)right.dst_x0 == left.slice_w && left.slice_w + right.slice_w == w);
+        assert(right.dst_y0 == 0 && right.slice_h == h);
+        assert(right.src_x0 == 0 && right.src_y0 == 101 && right.src_h == 303U);
+        assert(right.src_w == 401U - (uint32_t)(2048 - x));
+        rot_grab got = rot_stream_grab(&right, 2560, 1440, 2560U, 1440U);
+        assert(got.px == 0U && got.py == 101U && got.pw == right.src_w && got.ph == 303U);
+    }
+    /* Flat colours stay as they are, and nothing outside the row is read. */
+    uint8_t row[2 * 4], out[5 * 4];
+    memset(row, 255, 4);
+    memset(row + 4, 7, 4);
+    rot_stretch_row(row, row, 77U, 2U, 5U, out);
+    assert(out[0] == 255U && out[3] == 255U && out[16] == 7U && out[8] == 131U);
+    assert(rot_stretch_at(0U, 5U, 2U) == 0U && rot_stretch_at(4U, 5U, 2U) == 256U);
+}
+
 /* Two outputs of nominally the same scale, whose logical sizes round apart. */
 static void test_geometry_of_a_neighbour_with_another_ratio(void) {
     const rot_pixel_grid grid = {.scale_x = 1920.0 / 1097.0, .scale_y = 1080.0 / 617.0};
@@ -524,6 +553,7 @@ int main(void) {
     test_endpoint_geometry_negative_and_invalid();
     test_geometry_ignores_the_position();
     test_geometry_of_a_shifted_neighbour();
+    test_geometry_of_mixed_scales();
     test_geometry_of_a_neighbour_with_another_ratio();
     test_transforms_and_damage_overflow();
     test_sdr_8_and_10bit_formats();

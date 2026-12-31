@@ -27,7 +27,7 @@ rot_status rot_wl_open(rot_wl_capture **out);
 void rot_wl_close(rot_wl_capture *cap);
 rot_wl_caps rot_wl_capabilities(const rot_wl_capture *cap);
 
-/* Finds the output name containing region; returns ROT_ERR_MIXED_SCALE if region spans different scales. */
+/* The name of the first output that region touches, and region from the corner of that output. */
 rot_status rot_wl_resolve_output(const rot_wl_capture *cap, rot_rect region, char *out_name, size_t out_name_cap,
                                  rot_rect *out_local_rect);
 

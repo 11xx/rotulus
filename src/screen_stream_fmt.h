@@ -50,6 +50,8 @@ typedef struct rot_slot_geom {
     int32_t dst_y0;
     uint32_t slice_w;
     uint32_t slice_h;
+    uint32_t src_w; /* Differs from slice_w where the output has another scale than the grid. */
+    uint32_t src_h;
 } rot_slot_geom;
 
 /* Pixels are counted from the corner of an output, which lies at a logical position. */
@@ -71,6 +73,9 @@ typedef struct rot_grab {
     uint32_t pw;
     uint32_t ph;
 } rot_grab;
+
+/* Logical sizes are whole, so outputs of one scale can differ by this much. */
+#define ROT_SAME_SCALE 0.01
 
 static inline bool rot_color_desc_is_sdr(rot_color_desc desc) {
     return desc.tf == ROT_COLOR_TF_SRGB && desc.primaries == ROT_COLOR_PRIM_BT709;
@@ -101,6 +106,12 @@ bool rot_stream_region_pixels(rot_rect region, const rot_pixel_grid *grid, uint3
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
                                   int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h,
                                   const rot_pixel_grid *grid, rot_slot_geom *out);
+/* COUNT pixels of a row between two rows of WIDTH pixels, whose colours are stretched or shrunk to COUNT. BELOW is how
+ * much of the second row counts, up to 256. */
+void rot_stretch_row(const uint8_t *above, const uint8_t *under, uint32_t below, uint32_t width, uint32_t count,
+                     uint8_t *dst);
+/* Where the middle of pixel AT of COUNT falls among SIZE pixels, in 1/256 of a pixel. */
+uint32_t rot_stretch_at(uint32_t at, uint32_t count, uint32_t size);
 /* The least part around a slot whose edges are whole pixels. Compositors round other edges each in its own way. */
 rot_grab rot_stream_grab(const rot_slot_geom *geom, int32_t out_logical_w, int32_t out_logical_h,
                          uint32_t out_upright_w, uint32_t out_upright_h);

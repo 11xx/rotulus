@@ -94,7 +94,8 @@ int32_t rot_wl_output_logical_h(const rot_wl_output *o);
 uint32_t rot_wl_output_upright_w(const rot_wl_output *o);
 uint32_t rot_wl_output_upright_h(const rot_wl_output *o);
 bool rot_wl_rects_intersect(rot_rect a, int32_t bx, int32_t by, int32_t bw, int32_t bh);
+/* The outputs that REGION touches, the largest scale among them, and which of them has it first. */
 rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_t *out_indices, size_t max_indices,
-                               size_t *out_count, double *out_scale);
+                               size_t *out_count, double *out_scale, size_t *out_sharpest);
 
 #endif

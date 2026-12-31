@@ -124,6 +124,7 @@ struct rot_screen_stream {
 
     uint8_t *conv_buf;
     size_t conv_stride;
+    uint8_t *stretch_rows; /* Two rows of an output that is stretched, or NULL. */
 };
 
 static int64_t monotonic_ns(void) {
@@ -459,6 +460,8 @@ static void free_conv_buf(rot_screen_stream *stream) {
     free(stream->conv_buf);
     stream->conv_buf = NULL;
     stream->conv_stride = 0U;
+    free(stream->stretch_rows);
+    stream->stretch_rows = NULL;
 }
 
 static rot_status poll_display_once(struct wl_display *dpy, int wait_ms) {
@@ -670,12 +673,14 @@ typedef struct slot_plan {
 } slot_plan;
 
 static rot_status plan_slots(const rot_screen_stream *stream, slot_plan *plan) {
-    rot_status st =
-        rot_wl_pick_outputs(stream->cap, stream->region, plan->indices, ROT_WL_MAX_OUTPUTS, &plan->count, &plan->scale);
+    size_t sharpest = 0U;
+    rot_status st = rot_wl_pick_outputs(stream->cap, stream->region, plan->indices, ROT_WL_MAX_OUTPUTS, &plan->count,
+                                        &plan->scale, &sharpest);
     if (st != ROT_OK) {
         return st;
     }
-    const rot_pixel_grid grid = output_grid(&stream->cap->outputs[plan->indices[0]], plan->scale);
+    /* The sharpest output keeps its own pixels, and what others show is stretched to its scale. */
+    const rot_pixel_grid grid = output_grid(&stream->cap->outputs[plan->indices[sharpest]], plan->scale);
     if (!rot_stream_region_pixels(stream->region, &grid, &plan->dst_w, &plan->dst_h)) {
         return ROT_ERR_OVERFLOW;
     }
@@ -703,6 +708,10 @@ static bool plan_shows_the_same(const rot_screen_stream *stream, const slot_plan
         }
     }
     return true;
+}
+
+static bool slot_is_stretched(const output_slot *s) {
+    return s->geom.src_w != s->geom.slice_w || s->geom.src_h != s->geom.slice_h;
 }
 
 /* Until the first frame the region goes with the layout. After it, the region must keep showing the same part of the
@@ -747,6 +756,14 @@ static rot_status setup_slots(rot_screen_stream *stream) {
     stream->conv_buf_needs_all_slots = plan.count > 1U;
     if (plan.count > 1U) {
         st = ensure_conv_buf(stream);
+        size_t widest = 0U;
+        for (size_t i = 0; i < plan.count; ++i) {
+            const output_slot *s = &stream->slots[i];
+            widest = slot_is_stretched(s) && s->geom.src_w > widest ? s->geom.src_w : widest;
+        }
+        if (st == ROT_OK && widest > 0U && (stream->stretch_rows = calloc(widest, 8U)) == NULL) {
+            st = ROT_ERR_NO_MEMORY;
+        }
         if (st != ROT_OK) {
             destroy_all_slots(stream);
         }
@@ -868,8 +885,8 @@ static bool slot_damage_touches_region(const output_slot *s) {
     }
     int64_t rx0 = (int64_t)s->geom.src_x0 - (int64_t)s->grab.px;
     int64_t ry0 = (int64_t)s->geom.src_y0 - (int64_t)s->grab.py;
-    int64_t rx1 = rx0 + (int64_t)s->geom.slice_w;
-    int64_t ry1 = ry0 + (int64_t)s->geom.slice_h;
+    int64_t rx1 = rx0 + (int64_t)s->geom.src_w;
+    int64_t ry1 = ry0 + (int64_t)s->geom.src_h;
     for (size_t i = 0; i < s->dmg_count; ++i) {
         int64_t ux0 = 0;
         int64_t uy0 = 0;
@@ -893,6 +910,45 @@ static const uint8_t *slot_pixel(const output_slot *s, uint32_t ux, uint32_t uy,
     return b->data + (size_t)raw_y * b->stride + (size_t)bx * bpp;
 }
 
+/* COUNT pixels of an upright row. Along it the buffer is walked in steps of one size, whatever the transform. */
+static void read_row(const rot_screen_stream *stream, const output_slot *s, uint32_t x, uint32_t y, uint32_t count,
+                     uint8_t *dst) {
+    const uint32_t bpp = rot_shm_format_bpp(s->buf.wl_format);
+    const uint8_t *first = slot_pixel(s, x, y, bpp);
+    ptrdiff_t step = count > 1U ? slot_pixel(s, x + 1U, y, bpp) - first : (ptrdiff_t)bpp;
+    rot_shm_convert_line(first, step, count, s->buf.wl_format, s->color, dst);
+    for (uint32_t i = 0; stream->windows_only && i < count; ++i) {
+        dst[(size_t)i * 4U + 3U] = first[(ptrdiff_t)i * step + 3];
+    }
+}
+
+static void stretch_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
+    const rot_slot_geom *g = &s->geom;
+    const uint32_t x = (uint32_t)g->src_x0 - s->grab.px;
+    const uint32_t y = (uint32_t)g->src_y0 - s->grab.py;
+    uint8_t *rows[2] = {stream->stretch_rows, stream->stretch_rows + (size_t)g->src_w * 4U};
+    uint32_t held[2] = {UINT32_MAX, UINT32_MAX};
+    for (uint32_t r = 0; r < g->slice_h; ++r) {
+        const uint32_t at = rot_stretch_at(r, g->slice_h, g->src_h);
+        const uint32_t want[2] = {at >> 8, (at >> 8) + ((at & 255U) != 0U)};
+        if (held[1] == want[0]) {
+            uint8_t *other = rows[0];
+            rows[0] = rows[1];
+            rows[1] = other;
+            held[1] = held[0];
+            held[0] = want[0];
+        }
+        for (int i = 0; i < (want[1] > want[0] ? 2 : 1); ++i) {
+            if (held[i] != want[i]) {
+                read_row(stream, s, x, y + want[i], g->src_w, rows[i]);
+                held[i] = want[i];
+            }
+        }
+        rot_stretch_row(rows[0], want[1] > want[0] ? rows[1] : rows[0], at & 255U, g->src_w, g->slice_w,
+                        stream->conv_buf + ((size_t)g->dst_y0 + r) * stream->conv_stride + (size_t)g->dst_x0 * 4U);
+    }
+}
+
 static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
     const shm_buf *b = &s->buf;
     bool swap = rot_transform_swaps_axes(s->last_transform);
@@ -903,6 +959,12 @@ static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
     int64_t dx0 = s->geom.dst_x0;
     uint32_t bpp = rot_shm_format_bpp(b->wl_format);
     if (bpp == 0U) {
+        return;
+    }
+    if (slot_is_stretched(s)) {
+        if (sx0 >= 0 && sy0 >= 0 && sx0 + s->geom.src_w <= upright_w && sy0 + s->geom.src_h <= upright_h) {
+            stretch_slot_to_conv(stream, s);
+        }
         return;
     }
     int64_t c0 = 0;
@@ -921,15 +983,8 @@ static void blit_slot_to_conv(rot_screen_stream *stream, const output_slot *s) {
         if (uy < 0 || dy < 0 || uy >= upright_h || dy >= (int64_t)stream->dst_h) {
             continue;
         }
-        /* Along an upright row the buffer is walked in steps of one size, whatever the transform. */
-        const uint8_t *first = slot_pixel(s, (uint32_t)(sx0 + c0), (uint32_t)uy, bpp);
-        ptrdiff_t step =
-            c1 - c0 > 1 ? slot_pixel(s, (uint32_t)(sx0 + c0) + 1U, (uint32_t)uy, bpp) - first : (ptrdiff_t)bpp;
-        uint8_t *dst = stream->conv_buf + (size_t)dy * stream->conv_stride + (size_t)(dx0 + c0) * 4U;
-        rot_shm_convert_line(first, step, (uint32_t)(c1 - c0), b->wl_format, s->color, dst);
-        for (int64_t i = 0; stream->windows_only && i < c1 - c0; ++i) {
-            dst[i * 4 + 3] = first[(ptrdiff_t)i * step + 3];
-        }
+        read_row(stream, s, (uint32_t)(sx0 + c0), (uint32_t)uy, (uint32_t)(c1 - c0),
+                 stream->conv_buf + (size_t)dy * stream->conv_stride + (size_t)(dx0 + c0) * 4U);
     }
 }
 

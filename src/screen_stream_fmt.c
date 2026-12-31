@@ -851,6 +851,18 @@ static bool fit_slice(int64_t from, int64_t end, int64_t length, double scale, u
     return true;
 }
 
+/* The pixels that a slice shows on an output of another scale than the common grid. */
+static bool cover_slice(int64_t from, int64_t end, double scale, uint32_t size, int64_t *start, int64_t *length) {
+    double first = floor((double)from * scale + PIXEL_MARGIN), limit = ceil((double)end * scale - PIXEL_MARGIN);
+    if (!isfinite(first) || !isfinite(limit) || limit > INT32_MAX) {
+        return false;
+    }
+    limit = fmin(limit, size);
+    *start = (int64_t)first;
+    *length = (int64_t)(limit - first);
+    return *length > 0;
+}
+
 bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_t out_logical_y, int32_t out_logical_w,
                                   int32_t out_logical_h, uint32_t out_upright_w, uint32_t out_upright_h,
                                   const rot_pixel_grid *grid, rot_slot_geom *out) {
@@ -891,6 +903,31 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
     /* The slices meet on the common grid, but where one starts in its output is counted on that output alone. */
     const double own_x = out_upright_w > 0U ? (double)out_upright_w / (double)out_logical_w : grid->scale_x;
     const double own_y = out_upright_h > 0U ? (double)out_upright_h / (double)out_logical_h : grid->scale_y;
+    /* The same difference that rot_wl_pick_outputs takes for a rounded size. */
+    if (fabs(own_x - grid->scale_x) > ROT_SAME_SCALE || fabs(own_y - grid->scale_y) > ROT_SAME_SCALE) {
+        int64_t w = 0;
+        int64_t h = 0;
+        if (!cover_slice(ix0 - ox0, ix1 - ox0, own_x, out_upright_w, &sx0, &w) ||
+            !cover_slice(iy0 - oy0, iy1 - oy0, own_y, out_upright_h, &sy0, &h) || !fits_i32(ipx1 - reg_px0) ||
+            !fits_i32(ipy1 - reg_py0) || ipx1 <= ipx0 || ipy1 <= ipy0) {
+            return false;
+        }
+        *out = (rot_slot_geom){
+            .local_x = (int32_t)(ix0 - ox0),
+            .local_y = (int32_t)(iy0 - oy0),
+            .local_w = (int32_t)(ix1 - ix0),
+            .local_h = (int32_t)(iy1 - iy0),
+            .src_x0 = (int32_t)sx0,
+            .src_y0 = (int32_t)sy0,
+            .dst_x0 = (int32_t)(ipx0 - reg_px0),
+            .dst_y0 = (int32_t)(ipy0 - reg_py0),
+            .slice_w = (uint32_t)(ipx1 - ipx0),
+            .slice_h = (uint32_t)(ipy1 - ipy0),
+            .src_w = (uint32_t)w,
+            .src_h = (uint32_t)h,
+        };
+        return true;
+    }
     if (!fit_slice(ix0 - ox0, ix1 - ox0, ipx1 - ipx0, own_x, out_upright_w, &sx0) ||
         !fit_slice(iy0 - oy0, iy1 - oy0, ipy1 - ipy0, own_y, out_upright_h, &sy0)) {
         return false;
@@ -936,8 +973,30 @@ bool rot_stream_compute_slot_geom(rot_rect region, int32_t out_logical_x, int32_
         .dst_y0 = (int32_t)dy0,
         .slice_w = (uint32_t)sw,
         .slice_h = (uint32_t)sh,
+        .src_w = (uint32_t)sw,
+        .src_h = (uint32_t)sh,
     };
     return true;
+}
+
+uint32_t rot_stretch_at(uint32_t at, uint32_t count, uint32_t size) {
+    int64_t middle = (int64_t)(2U * (uint64_t)at + 1U) * size * 128 / count - 128;
+    return (uint32_t)clamp_i64(middle, 0, ((int64_t)size - 1) * 256);
+}
+
+void rot_stretch_row(const uint8_t *above, const uint8_t *under, uint32_t below, uint32_t width, uint32_t count,
+                     uint8_t *dst) {
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t at = rot_stretch_at(i, count, width);
+        uint32_t right = at & 255U;
+        size_t p = (size_t)(at >> 8) * 4U;
+        size_t q = right != 0U ? p + 4U : p;
+        for (size_t k = 0; k < 4U; ++k) {
+            uint32_t first = above[p + k] * (256U - right) + above[q + k] * right;
+            uint32_t second = under[p + k] * (256U - right) + under[q + k] * right;
+            dst[(size_t)i * 4U + k] = (uint8_t)((first * (256U - below) + second * below + 32768U) >> 16);
+        }
+    }
 }
 
 static bool is_whole_pixel(int64_t v, const double scale[2]) {
@@ -970,8 +1029,8 @@ rot_grab rot_stream_grab(const rot_slot_geom *geom, int32_t out_logical_w, int32
         (double)out_upright_h / (double)out_logical_h,
     };
     rot_grab g = {.x = geom->local_x, .y = geom->local_y, .w = geom->local_w, .h = geom->local_h};
-    widen_to_pixels(&g.x, &g.w, out_logical_w, (int64_t)geom->src_x0 + (int64_t)geom->slice_w, scale);
-    widen_to_pixels(&g.y, &g.h, out_logical_h, (int64_t)geom->src_y0 + (int64_t)geom->slice_h, scale);
+    widen_to_pixels(&g.x, &g.w, out_logical_w, (int64_t)geom->src_x0 + (int64_t)geom->src_w, scale);
+    widen_to_pixels(&g.y, &g.h, out_logical_h, (int64_t)geom->src_y0 + (int64_t)geom->src_h, scale);
     g.px = (uint32_t)llround((double)g.x * scale[0]);
     g.py = (uint32_t)llround((double)g.y * scale[1]);
     g.pw = (uint32_t)llround((double)(g.x + g.w) * scale[0]) - g.px;

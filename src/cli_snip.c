@@ -222,7 +222,8 @@ static void finish_tidy(ahead *a) {
     }
 }
 
-static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_image *preview, bool *show) {
+static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_image *preview, bool *show,
+                   rot_status *status) {
     const rot_config *cfg = work->cfg;
     rot_rect region = {0};
     rot_selector *selector = NULL;
@@ -283,6 +284,7 @@ static int capture(const rot_cli_opts *opts, ahead *work, rot_item *item, rot_im
     }
     if (!item->record) {
         rc = rot_sig_cancel_requested() || st == ROT_ERR_CANCELLED ? 130 : 2;
+        *status = st;
         if (rc == 2) {
             fprintf(stderr, "rotulus: capture or publication failed (%s)\n", rot_status_name(st));
         }
@@ -313,10 +315,15 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
     rot_image preview = {0};
     bool show = false;
     ahead work = {.cfg = cfg};
-    int rc = capture(opts, &work, &item, &preview, &show);
+    rot_status status = ROT_ERR_WAYLAND;
+    int rc = capture(opts, &work, &item, &preview, &show, &status);
     rot_sig_close();
     finish_tidy(&work);
+    bool notify = opts->notify_set ? opts->notify : cfg->capture_notify;
     if (!item.record) {
+        if (rc == 2) {
+            rot_notify_failure(notify, status);
+        }
         rot_store_sweep(cfg);
         return rc;
     }
@@ -336,7 +343,6 @@ int rot_cmd_snip(const rot_cli_opts *opts, const rot_config *cfg) {
         fprintf(stderr, "rotulus: permanent save failed, temporary picture retained\n");
         rc = 2;
     }
-    bool notify = opts->notify_set ? opts->notify : cfg->capture_notify;
     if (opts->text) {
         if (notify) {
             rot_notify_snip();

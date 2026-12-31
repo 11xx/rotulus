@@ -38,7 +38,8 @@ static pid_t start_helper(int input, rot_copy_mode mode, const char *path) {
         } else if (mode == ROT_COPY_PATH) {
             execlp("wl-copy", "wl-copy", "--type", "text/plain", "--", path, (char *)NULL);
         } else {
-            execlp("notify-send", "notify-send", "--app-name=rotulus", "Picture captured", (char *)NULL);
+            execlp("notify-send", "notify-send", "--app-name=rotulus", path ? "Capture failed" : "Picture captured",
+                   path, (char *)NULL);
         }
         _exit(errno == ENOENT ? 127 : 126);
     }
@@ -108,6 +109,21 @@ bool rot_clipboard_text(const char *text) {
 
 void rot_notify_snip(void) {
     (void)start_helper(-1, ROT_COPY_NONE, NULL);
+}
+
+void rot_notify_failure(bool allowed, rot_status status) {
+    if (!allowed || isatty(STDERR_FILENO)) {
+        return;
+    }
+    const char *reason = "The screen could not be read. rotulus doctor tells more.";
+    if (status == ROT_ERR_NO_SPACE) {
+        reason = "The disk is full.";
+    } else if (status == ROT_ERR_IO) {
+        reason = "The picture could not be stored.";
+    } else if (status == ROT_ERR_NO_MEMORY || status == ROT_ERR_OVERFLOW) {
+        reason = "The region is too large.";
+    }
+    (void)start_helper(-1, ROT_COPY_NONE, reason);
 }
 
 static bool offer(const rot_item *item, rot_copy_mode mode) {

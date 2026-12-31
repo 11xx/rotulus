@@ -777,10 +777,11 @@ bool rot_wl_rects_intersect(rot_rect a, int32_t bx, int32_t by, int32_t bw, int3
 }
 
 rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_t *out_indices, size_t max_indices,
-                               size_t *out_count, double *out_scale) {
+                               size_t *out_count, double *out_scale, size_t *out_sharpest) {
     size_t picked[ROT_WL_MAX_OUTPUTS];
     size_t count = 0U;
-    double first_scale = 0.0;
+    double scale = 0.0;
+    size_t sharpest = 0U;
     for (size_t i = 0; i < cap->output_count; ++i) {
         const rot_wl_output *o = &cap->outputs[i];
         if (!o->active) {
@@ -792,13 +793,12 @@ rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_
             continue;
         }
         double sc = rot_wl_output_scale(o);
-        if (count == 0U) {
-            first_scale = sc;
-        } else if (fabs(sc - first_scale) > 0.01) {
-            return ROT_ERR_MIXED_SCALE;
-        }
         if (count >= ROT_WL_MAX_OUTPUTS) {
             return ROT_ERR_OVERFLOW;
+        }
+        if (count == 0U || sc > scale + ROT_SAME_SCALE) {
+            scale = sc;
+            sharpest = count;
         }
         picked[count] = i;
         count += 1U;
@@ -816,7 +816,10 @@ rot_status rot_wl_pick_outputs(const rot_wl_capture *cap, rot_rect region, size_
         *out_count = count;
     }
     if (out_scale != NULL) {
-        *out_scale = first_scale;
+        *out_scale = scale;
+    }
+    if (out_sharpest != NULL) {
+        *out_sharpest = sharpest;
     }
     return ROT_OK;
 }
@@ -828,7 +831,7 @@ rot_status rot_wl_resolve_output(const rot_wl_capture *cap, rot_rect region, cha
     }
     size_t indices[ROT_WL_MAX_OUTPUTS];
     size_t count = 0U;
-    rot_status st = rot_wl_pick_outputs(cap, region, indices, ROT_WL_MAX_OUTPUTS, &count, NULL);
+    rot_status st = rot_wl_pick_outputs(cap, region, indices, ROT_WL_MAX_OUTPUTS, &count, NULL, NULL);
     if (st != ROT_OK) {
         return st;
     }

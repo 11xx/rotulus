@@ -13,5 +13,8 @@ fi
 if [[ ${1:-} == beneath ]]; then
     exec python3 -u tests/beneath.py
 fi
+if [[ ${1:-} == monitors ]]; then
+    exec python3 -u tests/monitors.py
+fi
 ./rotulus config set select.tool slurp
 exec python3 -u tests/snip.py "$@"

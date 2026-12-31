@@ -20,6 +20,7 @@ OUT = Path("build/desktop")
 RETRIES = 4
 START = 0.6  # seconds between the first desktops, which are slowest while they start
 SELECT = ["build/rotulus", "build/e2e/scroll_client", "tests/e2e/snip.py", "tests/e2e/selector.py", "tests/e2e/verify.py"]
+MONITORS = [*SELECT, "tests/e2e/monitors.py"]
 BENEATH = [*SELECT, "tests/e2e/beneath.py"]
 SHELF = ["build/shelf/rotulus", "build/shelf/receiver", *SELECT[1:]]
 SHELF += ["tests/e2e/shelf.py", "tests/e2e/settings.py", "tests/text_fake.py"]
@@ -55,6 +56,7 @@ def usual():
         yield shelf(look, scale, "pixels")
     yield from basics("1")
     yield from basics("1.25")
+    yield "monitors", "tests/e2e/snip.sh", "1.25", MONITORS, ["monitors"]
     yield beneath("1.25")
     yield beneath("2")
     yield shelf("spines", "1", "text")

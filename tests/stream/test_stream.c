@@ -185,6 +185,36 @@ static bool rect_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, u
     return true;
 }
 
+/* The first W by H pixels show SW by SH pixels of the pattern from OX and OY on, blended between their middles. */
+static bool stretched_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, uint32_t oy, uint32_t sw,
+                                      uint32_t sh, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; ++y) {
+        const double v = fmin(fmax(((double)y + 0.5) * sh / h - 0.5, 0.0), sh - 1.0);
+        for (uint32_t x = 0; x < w; ++x) {
+            const double u = fmin(fmax(((double)x + 0.5) * sw / w - 0.5, 0.0), sw - 1.0);
+            double want[3] = {0};
+            for (uint32_t part = 0; part < 4U; ++part) {
+                const uint32_t px = (uint32_t)u + (part & 1U);
+                const uint32_t py = (uint32_t)v + (part >> 1U);
+                const double fx = u - floor(u);
+                const double fy = v - floor(v);
+                uint8_t rgb[3];
+                stream_pattern_rgb(id, ox + px, oy + py, rgb);
+                for (size_t k = 0; k < 3U; ++k) {
+                    want[k] += rgb[k] * (part & 1U ? fx : 1 - fx) * (part >> 1U ? fy : 1 - fy);
+                }
+            }
+            const uint8_t *got = f->pixels + (size_t)y * f->stride + (size_t)x * 4U;
+            for (size_t k = 0; k < 3U; ++k) {
+                if (fabs((double)got[f->bgr ? 2U - k : k] - want[k]) > 2.5) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool frame_matches_pattern(const rot_frame *f, uint32_t id, uint32_t ox, uint32_t oy) {
     return rect_matches_pattern(f, id, ox, oy, f->width, f->height);
 }
@@ -762,7 +792,7 @@ static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
     rot_wl_close(cap);
     printf("PASS scale_1_5_edge_and_wlr: zero-copy edge (1918x1080) + 3-frame odd wlr-screencopy OK\n");
 
-    /* Multi-monitor spanning + pacing when sibling monitor is static + mixed-scale rejection. */
+    /* Multi-monitor spanning + pacing when sibling monitor is static + mixed scales. */
     run_shell_ok("hyprctl output create headless SPAN2 >/dev/null");
     run_shell_ok("hyprctl eval \"hl.monitor({output='SPAN2', mode='1920x1080@60', position='1280x0', scale=1.5})\" "
                  ">/dev/null");
@@ -806,8 +836,15 @@ static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
     settle_ms(200);
     st = rot_wl_open(&mcap);
     assert(st == ROT_OK);
+    /* The sharper output keeps its pixels, and the other one is stretched to meet them. */
+    client_draw(cli, 226U);
+    settle_ms(80);
     st = rot_screen_stream_open(mcap, &mcfg, &s);
-    assert(st == ROT_ERR_MIXED_SCALE);
+    assert(st == ROT_OK && rot_screen_stream_scale(s) == 2.0);
+    st = rot_screen_stream_next(s, 1000, &f);
+    assert(st == ROT_OK && f.width == 640U && f.height == 400U);
+    assert(stretched_matches_pattern(&f, 226U, 1680U, 150U, 240U, 300U, 320U, 400U));
+    rot_screen_stream_close(s);
     rot_wl_close(mcap);
 
     /* An output that moves into the empty part of a region ends the stream too. */
@@ -829,8 +866,7 @@ static void test_scale_1_5_and_multi_monitor(client_proc *cli) {
     rot_wl_close(mcap);
 
     run_shell_ok("hyprctl output remove SPAN2 >/dev/null");
-    printf("PASS multi_monitor_spanning: 2-output 1.5x capture + 10fps pacing (%d frames/550ms) + mixed-scale check\n",
-           got);
+    printf("PASS multi_monitor_spanning: 2-output 1.5x capture + 10fps pacing (%d frames/550ms) + mixed scales\n", got);
 }
 
 static void test_full_output_memory(rot_wl_capture *cap, client_proc *cli) {

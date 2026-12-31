@@ -19,6 +19,7 @@
 #include "beneath.h"
 #include "cli_output.h"
 #include "cli_signals.h"
+#include "clipboard.h"
 #include "cli_snip.h"
 #include "engine/page.h"
 #include "lazy.h"
@@ -394,8 +395,6 @@ int rot_cmd_shot(const rot_cli_opts *opts, const rot_config *cfg) {
     selector = NULL;
     if (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) {
         rc = 130;
-    } else if (st == ROT_ERR_MIXED_SCALE) {
-        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
     } else if (st != ROT_OK) {
         fprintf(stderr, "rotulus: capture failed (%s)\n", rot_status_name(st));
     } else {
@@ -737,9 +736,7 @@ static rot_status open_screen(rot_wl_capture *wl, rot_rect rect, double fps, boo
     const rot_screen_stream_config cfg = {.region = rect, .max_fps = fps};
     rot_screen_stream *stream = NULL;
     rot_status st = rot_screen_stream_open(wl, &cfg, &stream);
-    if (st == ROT_ERR_MIXED_SCALE) {
-        fprintf(stderr, "rotulus: region spans monitors with different scales\n");
-    } else if (st != ROT_OK && st != ROT_ERR_CANCELLED) {
+    if (st != ROT_OK && st != ROT_ERR_CANCELLED) {
         fprintf(stderr, "rotulus: failed to open capture stream (%s)\n", rot_status_name(st));
     }
     if (st != ROT_OK) {
@@ -910,6 +907,9 @@ int rot_cmd_scroll_foreground(const rot_cli_opts *opts, const rot_config *cfg, r
                                          &ov, &init_h, &loop_st.origin);
     if (st != ROT_OK) {
         rc = (st == ROT_ERR_CANCELLED || rot_sig_cancel_requested()) ? 130 : 2;
+        if (rc == 2 && preclaimed != NULL) { /* A detached scroll has no other way to tell. */
+            rot_notify_failure(opts->notify_set ? opts->notify : cfg->capture_notify, st);
+        }
         goto cleanup;
     }
 
