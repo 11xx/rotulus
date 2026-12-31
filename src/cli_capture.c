@@ -796,7 +796,10 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         }
     }
     rot_page *page = NULL;
-    rot_page_config pcfg = {0};
+    enum { OUTPUTS = 8 };
+    rot_box outputs[OUTPUTS];
+    size_t output_count = rot_screen_stream_outputs(stream, outputs, OUTPUTS);
+    const rot_page_config pcfg = {.outputs = outputs, .output_count = output_count <= OUTPUTS ? output_count : 0U};
     st = rot_page_open(&pcfg, &page);
     if (st == ROT_OK) {
         rot_page_step step = {0};

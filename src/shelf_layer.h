@@ -8,6 +8,7 @@ typedef struct rot_shelf_layer {
     const struct rot_skin *skin;
     ush_layer *host;
     struct wp_presentation *presentation;
+    uint32_t opened; /* views so far */
 } rot_shelf_layer;
 
 typedef struct rot_shelf_view {
@@ -15,6 +16,7 @@ typedef struct rot_shelf_view {
     rot_layer_target target;
     ush_layer_output_info output;
     int left, top;
+    uint32_t order; /* A view lies over those with a lower one. */
     ush_layer *host;
     bool drawn, confirmed, has_glass;
     int64_t shown;

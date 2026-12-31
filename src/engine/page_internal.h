@@ -5,6 +5,7 @@
 #include "engine/crew.h"
 #include "engine/motion.h"
 #include "engine/page.h"
+#include "engine/panes.h"
 
 #ifndef ROT_HAVE_X86_AVX2
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -117,6 +118,9 @@ enum {
 };
 
 struct rot_page {
+    rot_panes *panes; /* NULL once the whole view is known to be the page */
+    bool paned; /* the panes hold everything */
+    bool has_outputs; /* they do from the first view on */
     size_t memory_limit;
     char *spill_dir;
     size_t canvas_budget;

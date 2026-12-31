@@ -94,6 +94,7 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
         .input_mode = USH_LAYER_INPUT_NONE,
     };
     view->host = layer->host;
+    view->order = ++layer->opened;
     view->output = *output;
     view->left = bounds.x;
     view->top = bounds.y;

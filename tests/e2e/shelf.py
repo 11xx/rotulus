@@ -591,6 +591,17 @@ def check_stop(p):
         rot("finish")
         until(lambda: not scrolling(), "scroll did not end")
         time.sleep(0.4)
+    # In the place of the pile it lies over it, whichever of the two came first.
+    rot("config", "set", "scroll.button", "100% 100%")
+    rot("shelf")
+    until(badge, "no pile")
+    begin()
+    until(offers, "the pile hides Stop")
+    time.sleep(0.6)
+    shot("stop-over-pile")
+    click(p, W - 40, H - 28)
+    until(lambda: not scrolling(), "Stop over the pile did not end the scroll")
+    time.sleep(0.4)
     rot("config", "set", "scroll.button", "box")
     del os.environ["CHECK_LABELS"]
     clear()

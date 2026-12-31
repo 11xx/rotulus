@@ -983,7 +983,7 @@ static bool shows_last_view(const rot_page *page, uint64_t ha, uint64_t hb) {
     return ha == page->prev_hash_a && hb == page->prev_hash_b && rot_plane_equal(&page->curr_plane, &page->prev_plane);
 }
 
-rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
+rot_status rot_page_open_plain(const rot_page_config *cfg, rot_page **out) {
     if (out == NULL) {
         return ROT_ERR_INVALID_ARG;
     }
@@ -1000,6 +1000,40 @@ rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
                 return ROT_ERR_NO_MEMORY;
             }
         }
+    }
+    *out = page;
+    return ROT_OK;
+}
+
+/* Outputs that mirror each other show one view, not two. */
+static size_t separate_outputs(const rot_page_config *cfg) {
+    if (cfg == NULL || cfg->outputs == NULL || cfg->output_count < 2U || cfg->output_count > ROT_PANES_MAX) {
+        return 0U;
+    }
+    for (size_t i = 0U; i < cfg->output_count; ++i) {
+        rot_box a = cfg->outputs[i];
+        for (size_t k = 0U; k < i; ++k) {
+            rot_box b = cfg->outputs[k];
+            if (a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1) {
+                return 0U;
+            }
+        }
+    }
+    return cfg->output_count;
+}
+
+rot_status rot_page_open(const rot_page_config *cfg, rot_page **out) {
+    rot_page *page = NULL;
+    size_t outputs = separate_outputs(cfg);
+    rot_status st = out == NULL ? ROT_ERR_INVALID_ARG : rot_page_open_plain(cfg, &page);
+    if (st == ROT_OK) {
+        page->has_outputs = outputs > 0U;
+        st = rot_panes_open(page->spill_dir, page->memory_limit, outputs > 0U ? cfg->outputs : NULL, outputs,
+                            &page->panes);
+    }
+    if (st != ROT_OK) {
+        rot_page_close(page);
+        return st;
     }
     *out = page;
     return ROT_OK;
@@ -1053,15 +1087,23 @@ static void free_capture_scratch(rot_page *page) {
     page->crew = NULL;
 }
 
-void rot_page_close(rot_page *page) {
-    if (page == NULL) {
-        return;
-    }
+static void close_page_parts(rot_page *page) {
     free_capture_scratch(page);
     for (size_t i = 0; i < page->part_count; ++i) {
         rot_canvas_close(page->parts[i].canvas);
     }
     free(page->parts);
+    page->parts = NULL;
+    page->part_count = 0U;
+    page->part_cap = 0U;
+}
+
+void rot_page_close(rot_page *page) {
+    if (page == NULL) {
+        return;
+    }
+    close_page_parts(page);
+    rot_panes_close(page->panes);
     free(page->final_parts);
     free(page->final_part_ids);
     free(page->final_marks);
@@ -1134,6 +1176,35 @@ static rot_status add_frame(rot_page *page, const rot_frame *frame, rot_page_ste
     return st;
 }
 
+/* Until it is known what scrolls, the whole view is followed and watched at the same time. */
+static rot_status add_watched_frame(rot_page *page, const rot_frame *frame, rot_page_step *out) {
+    rot_panes_state state = ROT_PANES_WATCHING;
+    if (page->paned || (page->has_outputs && page->state == ROT_STATE_EMPTY)) {
+        rot_status st = rot_panes_add(page->panes, frame, &state, out);
+        if (st == ROT_OK && !page->paned) {
+            page->paned = true;
+            page->state = ROT_STATE_TRACKING;
+            page->width = frame->width;
+            page->height = frame->height;
+        }
+        return st;
+    }
+    rot_status st = add_frame(page, frame, out);
+    if (st != ROT_OK || page->panes == NULL || out->event == ROT_PAGE_SAME) {
+        return st;
+    }
+    st = rot_panes_add(page->panes, frame, &state, out);
+    if (state == ROT_PANES_FOUND) {
+        page->paned = true;
+        rot_panes_count_frames(page->panes, page->stats.frames);
+        close_page_parts(page);
+    } else if (state == ROT_PANES_WHOLE) {
+        rot_panes_close(page->panes);
+        page->panes = NULL;
+    }
+    return st;
+}
+
 static bool frame_fits(const rot_page *page, const rot_frame *frame) {
     return page != NULL && !page->finished && frame != NULL && frame->pixels != NULL && frame->width > 0U &&
            frame->height > 0U && frame->stride >= (size_t)frame->width * 4U &&
@@ -1147,7 +1218,7 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
     /* A failure can come between two changes that belong together, so the page ends with what it has. */
     if (page->failed == ROT_OK) {
         rot_crew *before = rot_crew_enter(page->crew);
-        page->failed = add_frame(page, frame, out);
+        page->failed = add_watched_frame(page, frame, out);
         rot_crew_enter(before);
     }
     return page->failed;
@@ -1156,6 +1227,10 @@ rot_status rot_page_add(rot_page *page, const rot_frame *frame, rot_page_step *o
 rot_status rot_page_confirm(rot_page *page, const rot_frame *frame) {
     if (!frame_fits(page, frame)) {
         return ROT_ERR_INVALID_ARG;
+    }
+    if (page->failed == ROT_OK && page->paned) {
+        page->failed = rot_panes_confirm(page->panes, frame);
+        return page->failed;
     }
     if (page->failed != ROT_OK || !page->unconfirmed_change) {
         return page->failed;
@@ -1177,7 +1252,7 @@ rot_page_stats rot_page_statistics(const rot_page *page) {
     if (page == NULL) {
         return (rot_page_stats){0};
     }
-    return page->stats;
+    return page->paned ? rot_panes_statistics(page->panes) : page->stats;
 }
 
 void rot_page_live_info(const rot_page *page, rot_page_live *out) {
@@ -1186,6 +1261,10 @@ void rot_page_live_info(const rot_page *page, rot_page_live *out) {
     }
     *out = (rot_page_live){0};
     if (page == NULL) {
+        return;
+    }
+    if (page->paned) {
+        rot_panes_live_info(page->panes, out);
         return;
     }
     uint32_t alive = 0U;
@@ -1456,6 +1535,24 @@ rot_status rot_page_finish(rot_page *page, bool marks, double scale, rot_row_sou
     if (marks && (!(scale > 0.0) || !isfinite(scale))) {
         return ROT_ERR_INVALID_ARG;
     }
+    if (page->panes != NULL) {
+        rot_panes_state state = ROT_PANES_WATCHING;
+        rot_status st = rot_panes_settle(page->panes, &state);
+        if (st != ROT_OK) {
+            return st;
+        }
+        if (state == ROT_PANES_FOUND) {
+            if (!page->paned) {
+                rot_panes_count_frames(page->panes, page->stats.frames);
+            }
+            page->paned = true;
+            close_page_parts(page);
+            page->finished = true;
+            return rot_panes_finish(page->panes, marks, scale, out_source);
+        }
+        rot_panes_close(page->panes);
+        page->panes = NULL;
+    }
 
     size_t alive = 0U;
     for (size_t i = 0U; i < page->part_count; ++i) {
@@ -1535,6 +1632,9 @@ const rot_page_part *rot_page_parts(const rot_page *page, size_t *out_count) {
     if (page == NULL || !page->finished) {
         *out_count = 0U;
         return NULL;
+    }
+    if (page->paned) {
+        return rot_panes_parts(page->panes, out_count);
     }
     *out_count = page->final_count;
     return page->final_parts;

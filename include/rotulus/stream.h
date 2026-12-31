@@ -51,6 +51,8 @@ rot_status rot_screen_stream_open(rot_wl_capture *capture, const rot_screen_stre
 void rot_screen_stream_close(rot_screen_stream *stream);
 /* Output scale resolved for the stream's region (1.0 when unknown). */
 double rot_screen_stream_scale(const rot_screen_stream *stream);
+/* Where a frame shows each output that the region touches. Writes up to capacity boxes and returns how many there are. */
+size_t rot_screen_stream_outputs(const rot_screen_stream *stream, rot_box *out, size_t capacity);
 /* Waits up to timeout_ms; ROT_OK lends a frame, ROT_ERR_EMPTY times out, ROT_ERR_CANCELLED on signal.
  * After the first frame, ROT_ERR_UNSUPPORTED says that the region now shows another part of the outputs. */
 rot_status rot_screen_stream_next(rot_screen_stream *stream, int timeout_ms, rot_frame *out);

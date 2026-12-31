@@ -105,6 +105,55 @@ def check_stop_beside():
     print("a scroll of a whole output is stopped from the other one")
 
 
+def view(client, y):
+    client.stdin.write(f"VIEW 0 {y}\n".encode())
+    client.stdin.flush()
+    assert client.stdout.readline().startswith(b"SHOWN")
+
+
+def scroll_part(first, second, turns):
+    """Scrolls one window after the other during a capture across both outputs. Returns the picture as rows of bytes."""
+    for client in (first, second):
+        view(client, 0)
+    time.sleep(0.3)
+    before = recent()[0]["id"]
+    rot("scroll", "--geometry", f"{W-400},100 800x400")
+    until(lambda: b"capturing" in subprocess.run(["./rotulus", "status"], capture_output=True).stdout, "no scroll")
+    time.sleep(0.4)
+    for client in turns:
+        for i in range(1, 21):
+            view(client, i * 30)
+            time.sleep(0.03)
+        time.sleep(0.2)
+    rot("finish")
+    until(lambda: recent()[0]["id"] != before and recent()[0]["kind"] == "scroll", "no scroll picture")
+    width, height, data = pixels(recent()[0]["path"])
+    assert width == 800 * SCALE, width
+    return height, [data[y * width * 4 : (y + 1) * width * 4] for y in range(height)]
+
+
+def check_scroll_beside(first, second):
+    """Of a region across both outputs only one scrolls, or first one and then the other."""
+    view(first, 0)
+    view(second, 0)
+    time.sleep(0.3)
+    low = int(400 * SCALE)
+    half = low * 4
+    width, _, data = pixels(snip(f"{W-400},100 800x400")["path"])
+    still = [data[y * width * 4 : (y + 1) * width * 4] for y in range(low)]
+    long = low + 600 * SCALE
+    height, rows = scroll_part(first, second, [second])
+    assert abs(height - long) <= 2, (height, long)
+    assert all(rows[y][:half] == still[y][:half] for y in range(low)), "the still output is damaged"
+    height, rows = scroll_part(first, second, [first])
+    assert abs(height - low - 600) <= 40, (height, low + 600)
+    wrong = [y for y in range(low) if rows[y][half + 8 :] != still[y][half + 8 :]]
+    assert not wrong, ("the still output is damaged", len(wrong), wrong[:5])
+    height, rows = scroll_part(first, second, [first, second])
+    assert abs(height - long) <= 2, (height, long)
+    print("one output scrolls beside a still one, and both one after the other")
+
+
 def main():
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert client.stdout.readline().startswith(b"READY")
@@ -115,6 +164,16 @@ def main():
     p = Drag(W + SECOND[0], max(H, SECOND[1]))
     check_across(p)
     check_scroll_across()
+    ctl("eval", 'hl.dispatch(hl.dsp.focus({monitor="second"}))')
+    other = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert other.stdout.readline().startswith(b"READY")
+    time.sleep(0.5)
+    ctl("dismissnotify", "-1")
+    p.position(5, H - 5)
+    check_scroll_beside(client, other)
+    other.kill()
+    other.wait()
+    time.sleep(0.5)
     check_stays()
     check_stop_beside()
     rot("recent", "clear")

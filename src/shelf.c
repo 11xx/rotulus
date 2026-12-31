@@ -781,8 +781,10 @@ static bool render(shelf *s) {
         }
     }
     bool button = rot_shelf_button_show(&s->button, &s->layer, &s->bus, s->cfg.scroll_button);
-    if (button && !covered && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
-        button = false;
+    /* The button is there for a few seconds or to end a scroll, so it lies over the pile where the two meet. */
+    if (button && !covered && s->button.view.order < v->order && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
+        rot_shelf_view_close(&s->button.view);
+        button = rot_shelf_button_show(&s->button, &s->layer, &s->bus, s->cfg.scroll_button);
     }
     if (!button) {
         s->button.colour_due = 0;

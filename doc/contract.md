@@ -123,7 +123,7 @@ Copy text runs the same recognition and clipboard operation as `rotulus text ID 
 
 For five seconds after a default capture, a Scroll button sits just outside the region, or where `scroll.button` puts it. The next temporary screenshot dismisses it. A plain `shot` offers Scroll neither beside the region nor on its card. If the button would cross the output bounds or the picture, use Scroll on the card. Both actions invoke `scroll --geometry REGION --replaces ID` with the original region and ID. The shelf refreshes when scrolling ends.
 
-During every scroll the button is there as Stop, in the same place, and ends the capture as `rotulus finish` does. It says Saving until the picture is written. The pile folds meanwhile, carries the label Stop scroll and does the same when it is clicked. Neither gets into the picture: a button never stands on the region, and a pile that lies there leaves the screen. If a region fills its output, the button stands on another output. With only one output it has no place, unless the capture is of the [windows](#overlays-on-a-window) alone, and then it lies on the region. The key that started the scroll ends it in any case.
+During every scroll the button is there as Stop, in the same place, and ends the capture as `rotulus finish` does. It says Saving until the picture is written. The pile folds meanwhile, carries the label Stop scroll and does the same when it is clicked. Neither gets into the picture: a button never stands on the region, and a pile that lies there leaves the screen. Where the button and the pile meet, the button lies on top. If a region fills its output, the button stands on another output. With only one output it has no place, unless the capture is of the [windows](#overlays-on-a-window) alone, and then it lies on the region. The key that started the scroll ends it in any case.
 
 Without a running shelf, a scroll with a border starts a process that shows only the button and ends with the scroll. `--no-overlay` and `overlay.enabled = false` leave it out.
 
@@ -201,6 +201,12 @@ A reading exits 0 when it has a result, also if the picture holds no text (`"tex
 | 4 | `failed`, `timeout` | The reader failed or took too long, or the picture changed meanwhile. |
 
 If the text cannot be copied, a reading exits 4 after printing its result. SIGINT or SIGTERM stops the provider and exits 130 with nothing on standard output. Programs may rely on these fields of a result: `schema`, `image`, `provider`, `requested`, `text`, `warnings`, and in `spans` the `kind`, `range`, `polygon`, `direction` and `confidence`.
+
+## What a scroll follows
+
+A region may hold more than what scrolls: a sidebar, a scrolling box inside a window, or another output. The capture finds the parts that scroll, follows each by itself and draws it at full length in the first view of the region. What stands still beside a part stays whole at the top, and below it each column goes on in the colour that fills most of it. A bar across the bottom of the region moves to the bottom of the picture. Where a column has no such colour, the picture is transparent.
+
+Up to eight parts can scroll, one after the other or at the same time. Two movements show what scrolls, or one if no other follows. A region across several outputs has a part for each of them from the start. The parts are laid out by themselves, so a window that lies across two outputs is in line only if both halves could be followed. If several parts scroll, a break is marked by a bar as wide as its part, and strips can then contain one. A second scrolling area inside a page that already scrolls as a whole is not followed.
 
 ## Break Bars (`--marks` / `--no-marks`)
 

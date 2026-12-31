@@ -97,7 +97,7 @@ LIB_BASE_SRCS = src/image.c
 LIB_IO_SRCS = src/engine/writer.c src/engine/picture.c src/engine/strips.c src/engine/mark.c src/engine/datamatrix.c
 LIB_PAGE_SRCS = src/engine/crew.c src/engine/plane.c src/engine/anchors.c src/engine/canvas.c \
 	src/engine/motion.c src/engine/motion_fft.c src/engine/motion_verify.c src/engine/page.c src/engine/page_fixed.c \
-	src/engine/page_match.c
+	src/engine/page_match.c src/engine/pane_find.c src/engine/panes.c
 LIB_STREAM_SRCS = src/wayland_capture.c src/wayland_windows.c src/screen_stream.c src/screen_stream_fmt.c
 LIB_SRCS = $(LIB_BASE_SRCS) $(LIB_IO_SRCS) $(LIB_PAGE_SRCS) $(LIB_STREAM_SRCS)
 
@@ -113,7 +113,7 @@ IO_PUBLIC_SYMS = rot_picture_format rot_picture_write rot_picture_write_cancel r
 PAGE_PUBLIC_SYMS = rot_page_open rot_page_close rot_page_add rot_page_confirm rot_page_statistics rot_page_live_info \
 	rot_page_finish rot_page_parts
 STREAM_PUBLIC_SYMS = rot_wl_open rot_wl_close rot_wl_capabilities rot_wl_resolve_output rot_wl_grab \
-	rot_screen_stream_open rot_screen_stream_close rot_screen_stream_scale rot_screen_stream_next \
+	rot_screen_stream_open rot_screen_stream_close rot_screen_stream_scale rot_screen_stream_outputs rot_screen_stream_next \
 	rot_screen_stream_prepare_poll rot_screen_stream_finish_poll rot_screen_stream_cancel_poll
 ALL_PUBLIC_SYMS = $(BASE_PUBLIC_SYMS) $(IO_PUBLIC_SYMS) $(PAGE_PUBLIC_SYMS) $(STREAM_PUBLIC_SYMS)
 

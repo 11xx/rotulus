@@ -11,12 +11,18 @@ extern "C" {
  * A capture as it grows. Each frame is placed by exact matching when it can be proven, by approximate
  * matching when it cannot, and never by a guess: a view that fits nowhere starts a new part once capture
  * clearly went on there. A part that later meets an earlier one is joined to it.
+ * Where only an area of the view scrolls, that area is followed by itself. The finished picture has it at full length
+ * in the first view.
  */
 typedef struct rot_page rot_page;
 
 typedef struct rot_page_config {
     size_t memory_bytes; /* for the page and its index together; 0 selects a default for the view size */
     const char *spill_dir; /* NULL selects $XDG_CACHE_HOME/rotulus, then ~/.cache/rotulus */
+    /* Where a view that spans several outputs shows each of them, since they are not redrawn at the same time. Each is
+     * followed by itself. NULL or a single box for a view that changes as one. Copied. */
+    const rot_box *outputs;
+    size_t output_count;
 } rot_page_config;
 
 typedef enum rot_page_event {

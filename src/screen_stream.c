@@ -1348,6 +1348,20 @@ double rot_screen_stream_scale(const rot_screen_stream *stream) {
     return stream->scale;
 }
 
+size_t rot_screen_stream_outputs(const rot_screen_stream *stream, rot_box *out, size_t capacity) {
+    size_t count = stream != NULL ? stream->slot_count : 0U;
+    for (size_t i = 0; i < count && i < capacity; ++i) {
+        const rot_slot_geom *g = &stream->slots[i].geom;
+        int64_t x1 = (int64_t)g->dst_x0 + g->slice_w;
+        int64_t y1 = (int64_t)g->dst_y0 + g->slice_h;
+        out[i] = (rot_box){.x0 = g->dst_x0 > 0 ? (int32_t)g->dst_x0 : 0,
+                           .y0 = g->dst_y0 > 0 ? (int32_t)g->dst_y0 : 0,
+                           .x1 = (int32_t)(x1 < stream->dst_w ? x1 : stream->dst_w),
+                           .y1 = (int32_t)(y1 < stream->dst_h ? y1 : stream->dst_h)};
+    }
+    return count;
+}
+
 void rot_screen_stream_cancel_poll(rot_screen_stream *stream) {
     if (stream == NULL || !stream->read_prepared) {
         return;
