@@ -1,6 +1,6 @@
 # Capture Contract (`rotulus/capture-1`)
 
-Run `rotulus` and draw a box to take a picture. The picture joins the pile as a temporary PNG. The command prints its path or, with `--json`, its item record. Click **Scroll** to capture more of the page.
+Run `rotulus` and draw a box to take a picture. The picture joins the pile as a temporary PNG. The command prints its path or, with `--json`, its item record. Click **Scroll** to capture more of the page and **Stop** when you have seen enough.
 
 **During a global scroll, running `rotulus` finishes it without taking another picture.** This also applies with options such as `--save` or `--json`. Give `--geometry`, `--monitor`, `--screen` or `--boxes` to take a separate picture. A scroll started with `--no-session` is independent.
 
@@ -45,6 +45,7 @@ Configuration lives at `$ROTULUS_CONFIG`, else `$XDG_CONFIG_HOME/rotulus/config.
 - `[select]` sets `tool` to `"own"` (default) or `"slurp"` for interactive captures. The built-in selector falls back to slurp when layer shell, subsurfaces or Wayland presentation feedback is unavailable.
 - `[interface]` sets `motion` (default `true`). With `false` the pile, its settings card, the Scroll button, the region selector and the border of a scroll change at once instead of moving or fading.
 - `[shelf]` sets `enabled` (default `true`) for automatic opening after a temporary screenshot or scroll and `corner` (default `"bottom-right"`, also `"bottom-left"`, `"top-right"` and `"top-left"`). The pile and Scroll button use `skin = "spines"` by default. The other looks are `"pills"`, `"one-bit"`, `"roll"`, `"liquid-glass"` and `"water"`. The last two use real glass where the compositor offers it and paint their own background elsewhere. Water reads the brightness of the screen beneath its buttons when the pile opens, when its pictures move and when the Scroll button appears. The reading stays in memory. `size` is `"small"`, `"medium"` (default) or `"large"` and scales the whole pile by 0.8, 1 or 1.25. An output too small to open a large pile gets the medium one. In Spines, `colour` (also `color`) defaults to `"auto"`, which picks a colour from each picture. Set it to a quoted `#RRGGBB` to give the newest picture that colour and derive the others from it. The drag tip appears for four seconds each time the pile opens and pauses under the pointer. Set `hint = false` to hide it. The next capture or `rotulus shelf` applies these settings to an open pile. A choice on the settings card shows at once.
+- `[scroll]` sets `button`, the place of the [Scroll and Stop button](#capture-shelf). The default `"box"` is beside the region. A corner such as `"top-right"`, or two shares such as `"50% 90%"` across and down the output, is a fixed place. If the region lies there, the button stands beside it as by default.
 - `[text]` sets `languages` (a comma-separated string in preference order) and `provider` (a string of the form `ID/VARIANT`). Both default to empty. `ask_download` (default `true`) controls whether interactive consumers may offer a download beside a picture. The settings card always offers it. The CLI always requires explicit enablement.
 - `[actions]` sets `enabled`, a comma-separated string with the ids of [actions](#actions-of-other-programs) that a picture offers. It is empty by default.
 - `[recent]` sets `max_age_hours` (default `24`) and `max_mb` (default `500`, decimal megabytes). Each accepts an integer from 1 through 4294967295.
@@ -120,7 +121,11 @@ Languages are kept in the order in which they were chosen, and tags without a bu
 
 Copy text runs the same recognition and clipboard operation as `rotulus text ID --copy` in a separate process. If the chosen offer needs enabling, the shelf shows the download size while the pointer is on Enable text, and `rotulus text --providers` reports the license. Click Enable text to start the download and copy the result. Before downloading, the shelf checks that the provider, variant, exact byte count and license still match the offer. Progress appears beneath the actions in the same unit as the total, for example `12 of 39 MB`. Setting `text.ask_download = false` hides the offer. Opening the pile never starts a download.
 
-For five seconds after a default capture, a Scroll button sits just outside the region. The next temporary screenshot dismisses it. A plain `shot` offers Scroll neither beside the region nor on its card. If the button would cross the output bounds or the picture, use Scroll on the card. Both actions invoke `scroll --geometry REGION --replaces ID` with the original region and ID. The button clears before streaming. The shelf refreshes when scrolling ends.
+For five seconds after a default capture, a Scroll button sits just outside the region, or where `scroll.button` puts it. The next temporary screenshot dismisses it. A plain `shot` offers Scroll neither beside the region nor on its card. If the button would cross the output bounds or the picture, use Scroll on the card. Both actions invoke `scroll --geometry REGION --replaces ID` with the original region and ID. The shelf refreshes when scrolling ends.
+
+During every scroll the button is there as Stop, in the same place, and ends the capture as `rotulus finish` does. It says Saving until the picture is written. The pile folds meanwhile, carries the label Stop scroll and does the same when it is clicked. Neither gets into the picture: a button never stands on the region, and a pile that lies there leaves the screen. If a region fills its output, the button stands on another output. With only one output it has no place, unless the capture is of the [windows](#overlays-on-a-window) alone, and then it lies on the region. The key that started the scroll ends it in any case.
+
+Without a running shelf, a scroll with a border starts a process that shows only the button and ends with the scroll. `--no-overlay` and `overlay.enabled = false` leave it out.
 
 Drags offer COPY and `text/uri-list` with PNG files in capture order, oldest first. One picture also offers `image/png`. Dragging reserves the files for five minutes. Dropping leaves them in the pile.
 
@@ -213,7 +218,7 @@ Every record says what happened in `layers`: `excluded` means that no layer-shel
 - Where they do not, a single picture shows the windows laid over the screen, unless an overlay lies on a part without an opaque window. A scroll shows the screen.
 - A pinned window or an open special workspace in the region, an output in HDR and other compositors give the screen.
 
-Windows that forbid screen sharing stay hidden. During a scroll, a frame that windows no longer fill is skipped. The windows include neither the pointer nor what Hyprland draws itself, such as its own notifications. If one of those lies on a part without an opaque window, it can be in a picture marked `excluded`. The pile and the border of a scroll stay out in every case.
+Windows that forbid screen sharing stay hidden. During a scroll, a frame that windows no longer fill is skipped. The windows include neither the pointer nor what Hyprland draws itself, such as its own notifications. If one of those lies on a part without an opaque window, it can be in a picture marked `excluded`. The pile, the Stop button and the border of a scroll stay out in every case.
 
 ## Global Session Protocol (`rotulus/session-1`)
 

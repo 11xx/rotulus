@@ -17,6 +17,7 @@
 
 #include <linux/input-event-codes.h>
 
+#include "cli_signals.h"
 #include "session.h"
 #include "shelf_button.h"
 #include "shelf_colour.h"
@@ -65,7 +66,9 @@ typedef struct shelf {
     pid_t program;
     int shown_fd; /* Told once when the card is on the screen, for a command that waits. */
     bool alone; /* Only the settings card, for as long as nothing asks for the pile. */
-    bool unseen; /* Closed, and only here until a reader is installed or a text is copied. */
+    bool unseen; /* Closed, and only here until a scroll ends, a reader is installed or a text is copied. */
+    bool inside; /* the pointer */
+    int64_t awaited; /* Until then a scroll is expected to begin or its picture to come. */
     char place[64]; /* The output for the card alone, empty for any. */
 } shelf;
 
@@ -144,7 +147,9 @@ static bool refresh(shelf *s) {
                                  .expanded = model.expanded,
                                  .selected = model.selected,
                                  .first = model.first,
-                                 .standing = model.standing};
+                                 .standing = model.standing,
+                                 .stop = model.stop,
+                                 .stopping = model.stopping};
     s->aim = model.expanded;
     s->pressed = ROT_SHELF_NONE;
     s->dirty = true;
@@ -173,36 +178,18 @@ static bool choose_output(shelf *s, ush_layer_output_info *out) {
     if (keep_output(s, out)) {
         return true;
     }
-    const char *names = s->alone ? "" : rot_item_string(s->items, "outputs");
-    rot_rect r = {0};
+    if (s->alone) {
+        for (size_t i = 0; i < ush_layer_output_count(s->layer.host); i++) {
+            if (ush_layer_output_info_at(s->layer.host, i, out) && !strcmp(out->name, s->place)) {
+                return true;
+            }
+        }
+    }
+    rot_rect region = {0};
     if (!s->alone) {
-        rot_cli_parse_geometry(rot_item_string(s->items, "geometry"), &r);
+        rot_cli_parse_geometry(rot_item_string(s->items, "geometry"), &region);
     }
-    uint64_t best = 0;
-    bool found = false;
-    for (size_t i = 0; i < ush_layer_output_count(s->layer.host); i++) {
-        ush_layer_output_info o;
-        if (!ush_layer_output_info_at(s->layer.host, i, &o) || o.logical_w < 196 || o.logical_h < 176 ||
-            o.logical_w > INT_MAX || o.logical_h > INT_MAX) {
-            continue;
-        }
-        int64_t x = (int64_t)r.x - o.logical_x, y = (int64_t)r.y - o.logical_y;
-        int64_t w = (x + r.width < o.logical_w ? x + r.width : o.logical_w) - (x > 0 ? x : 0);
-        int64_t h = (y + r.height < o.logical_h ? y + r.height : o.logical_h) - (y > 0 ? y : 0);
-        uint64_t area = w > 0 && h > 0 ? (uint64_t)w * (uint64_t)h : 0;
-        size_t len = strlen(o.name);
-        if (s->alone && !strcmp(o.name, s->place)) {
-            area = 1;
-        }
-        if (len && !strncmp(names, o.name, len) && names[len] == '@' && !area) {
-            area = 1;
-        }
-        if (!found || area > best) {
-            best = area;
-            *out = o;
-            found = true;
-        }
-    }
+    bool found = rot_shelf_output_of(s->layer.host, region, s->alone ? "" : rot_item_string(s->items, "outputs"), out);
     s->moves_on &= !found;
     return found;
 }
@@ -342,7 +329,7 @@ static bool is_reading(const shelf *s) {
 
 /* What the text button was asked for goes on, and shows again when the card is opened meanwhile. */
 static void leave(shelf *s) {
-    s->done = !is_reading(s);
+    s->done = !is_reading(s) && !s->model.stop;
     s->alone = s->unseen = !s->done;
     s->settings.open = s->text.survey = s->model.expanded = false;
     s->model.selected = ROT_SHELF_NO_ROW;
@@ -408,6 +395,52 @@ static void toggle_settings(shelf *s) {
     rot_settings_open(&s->settings, &s->cfg);
 }
 
+/* A scroll folds the pile into a label that ends it. */
+static void follow_scroll(shelf *s) {
+    if (s->scroll_fd >= 0) {
+        /* Once the capture has connected, the connection tells of its end. */
+        rot_shelf_run run = s->bus.existing;
+        s->bus.existing = (rot_shelf_run){0};
+        if (rot_shelf_running(&s->bus).on) {
+            close(s->scroll_fd);
+            s->scroll_fd = -1;
+        } else {
+            s->bus.existing = run;
+        }
+    }
+    rot_shelf_run run = rot_shelf_running(&s->bus);
+    rot_shelf_button_follow(&s->button, run, s->cfg.overlay_color_rgba);
+    if (run.on == (s->model.stop != NULL)) {
+        return;
+    }
+    s->model.stopping = false;
+    s->model.stop = run.on ? "Stop scroll" : NULL;
+    s->dirty = true;
+    if (run.on) {
+        s->awaited = 0;
+        s->pressed = s->hover = ROT_SHELF_NONE;
+        s->moves.folding = false;
+        s->collapse = 0;
+        if (s->model.expanded && !s->settings.open) {
+            collapse(s);
+            s->moves.next = rot_shelf_now(); /* The open pile may have to clear the region, and the folded one not. */
+        }
+    } else if (s->unseen) {
+        s->awaited = rot_shelf_now() + 1500;
+    }
+}
+
+static void stop_scroll(shelf *s) {
+    if (s->model.stopping ||
+        !(rot_shelf_end_scroll(&s->bus) || (s->scroll_fd >= 0 && !pidfd_send_signal(s->scroll_fd, SIGUSR1, NULL, 0)))) {
+        return;
+    }
+    s->model.stopping = true;
+    s->model.stop = "Saving";
+    s->button.role = ROT_BUTTON_SAVING;
+    s->button.changed = s->dirty = true;
+}
+
 static void start_program(shelf *s, rot_shelf_action action, const rot_item *item) {
     json_t *shown[ROT_ACTIONS_SHOWN];
     size_t which = (size_t)(action - ROT_SHELF_PROGRAM);
@@ -431,6 +464,10 @@ static void start_program(shelf *s, rot_shelf_action action, const rot_item *ite
 static void run_action(shelf *s, rot_shelf_action action, size_t selected) {
     if (action == ROT_SHELF_CLOSE) {
         s->moves.leaving = s->dirty = true;
+        return;
+    }
+    if (action == ROT_SHELF_STOP) {
+        stop_scroll(s);
         return;
     }
     if (action == ROT_SHELF_SETTINGS) {
@@ -540,7 +577,7 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         } else if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_LEFT) {
             rot_shelf_box b = rot_button_box(s->button.view.skin);
             if (!ev->pressed && s->button.pressed && rot_shelf_inside(b, (int)floor(ev->x), (int)floor(ev->y))) {
-                run_action(s, ROT_SHELF_START_SCROLL, 0);
+                run_action(s, s->button.role ? ROT_SHELF_STOP : ROT_SHELF_START_SCROLL, 0);
             }
             s->button.pressed = ev->pressed;
         }
@@ -552,7 +589,8 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         return;
     }
     if (ev->kind == USH_LAYER_POINTER_LEAVE) {
-        s->collapse = s->settings.open ? 0 : rot_shelf_now() + ROT_LINGER_MS;
+        s->inside = false;
+        s->collapse = s->settings.open || s->model.stop ? 0 : rot_shelf_now() + ROT_LINGER_MS;
         if (s->settings.open) {
             rot_settings_leave(&s->settings);
         }
@@ -573,8 +611,14 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     if (ev->kind == USH_LAYER_POINTER_ENTER) {
         s->serial = ev->serial;
         s->on_card = false;
-        ush_layer_set_cursor_shape(s->layer.host, ev->serial, USH_LAYER_CURSOR_GRAB);
-        s->aim = !s->model.expanded;
+        s->inside = true;
+        ush_layer_set_cursor_shape(s->layer.host, ev->serial,
+                                   s->model.stop ? USH_LAYER_CURSOR_POINTER : USH_LAYER_CURSOR_GRAB);
+    }
+    /* After a scroll the pointer may still rest on the pile, which opens as soon as it moves. */
+    if (!s->model.expanded && !s->model.stop && s->inside) {
+        ush_layer_set_cursor_shape(s->layer.host, s->serial, USH_LAYER_CURSOR_GRAB);
+        s->aim = true;
         s->model.expanded = true;
         s->dirty = true;
     }
@@ -682,7 +726,7 @@ static bool render(shelf *s) {
     if (!covered && !s->early && !arrange(s)) {
         return false;
     }
-    covered |= rot_shelf_overlap(&s->bus, v, &s->layout);
+    covered = covered || rot_shelf_overlap(&s->bus, v, &s->layout);
     if (!covered && !s->early && (s->dirty || rot_shelf_stale(v))) {
         if (s->layout.rows && s->layer.skin->samples) {
             rot_ground_follow(&s->ground, v->host, v->output.name, v->left, v->top, &s->layout, s->model.count);
@@ -700,7 +744,7 @@ static bool render(shelf *s) {
             rot_ground_follow(&s->ground, v->host, v->output.name, v->left, v->top, &s->layout, s->model.count);
         }
     }
-    bool button = rot_shelf_button_show(&s->button, &s->layer, &v->output, &s->bus);
+    bool button = rot_shelf_button_show(&s->button, &s->layer, &s->bus, s->cfg.scroll_button);
     if (button && !covered && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
         button = false;
     }
@@ -775,6 +819,9 @@ static int timeout_ms(const shelf *s) {
     }
     if (s->collapse) {
         ms = deadline(ms, s->collapse - rot_shelf_now());
+    }
+    if (s->awaited) {
+        ms = deadline(ms, s->awaited - rot_shelf_now());
     }
     if (s->release) {
         ms = deadline(ms, s->release - rot_shelf_now());
@@ -856,7 +903,7 @@ static bool wait_events(shelf *s) {
     if (fds[EXISTING].revents) {
         close(s->scroll_fd);
         s->scroll_fd = -1;
-        s->bus.existing_scroll = (rot_rect){0};
+        s->bus.existing = (rot_shelf_run){0};
         s->bus.refresh = true;
     }
     if (fds[CHILD].revents) {
@@ -936,6 +983,7 @@ static int loop(shelf *s) {
         if (!follow_store(s)) {
             return 2;
         }
+        follow_scroll(s);
         bool over =
             s->hover == ROT_SHELF_PILE && rot_shelf_inside(rot_shelf_outer(&s->layout, s->layout.hint),
                                                            s->pointer_x - s->pile.left, s->pointer_y - s->pile.top);
@@ -960,7 +1008,9 @@ static int loop(shelf *s) {
                 toggle_settings(s);
             }
         }
-        bool idle = s->unseen ? !is_reading(s) : !s->model.count && !s->alone;
+        s->awaited = rot_shelf_now() < s->awaited ? s->awaited : 0;
+        bool kept = s->model.stop || s->awaited;
+        bool idle = !kept && (s->unseen ? !is_reading(s) : !s->model.count && !s->alone);
         if (idle && !ush_layer_drag_pending(s->layer.host)) {
             break;
         }
@@ -980,31 +1030,50 @@ static int loop(shelf *s) {
     return 0;
 }
 
-/* With SHOWN_FD the card opens alone, and a byte there says that it can be seen. */
-static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview, int shown_fd) {
-    bool alone = shown_fd >= 0;
+typedef enum purpose {
+    FOR_PILE,
+    FOR_CARD, /* The settings card opens alone, and a byte at SHOWN_FD says that it can be seen. */
+    FOR_SCROLL, /* Only the button that ends a scroll. A byte there says that the scroll can connect. */
+} purpose;
+
+static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id, rot_image preview, purpose what,
+                 int shown_fd) {
+    bool alone = what == FOR_CARD;
     shelf s = {.cfg = *cfg,
                .config_path = opts->config_path,
                .child_fd = -1,
                .scroll_fd = -1,
                .program_fd = -1,
-               .shown_fd = shown_fd,
-               .alone = alone,
+               .shown_fd = alone ? shown_fd : -1,
+               .alone = what != FOR_PILE,
+               .unseen = what == FOR_SCROLL,
+               .awaited = what == FOR_SCROLL ? rot_shelf_now() + 5000 : 0,
                .text.fd = -1,
                .settings = {.saved = *cfg, .child_fd = -1, .chooser_fd = -1},
                .model.selected = ROT_SHELF_NO_ROW};
     if (!rot_shelf_listen(&s.bus)) {
+        if (what == FOR_SCROLL) {
+            return 0;
+        }
         bool told = id      ? rot_shelf_announce(id, preview)
                     : alone ? rot_shelf_notify(ROT_SHELF_CONFIGURE)
                             : rot_shelf_notify(ROT_SHELF_SHOW);
         return told ? 0 : 2;
     }
+    if (what == FOR_SCROLL) {
+        (void)!write(shown_fd, "", 1);
+        close(shown_fd);
+    }
     s.bus.configure = alone;
     /* A scroll can predate this listener, so its process is the only live end of that capture. */
     rot_session_info info = {0};
-    if (rot_session_read_at(NULL, &info) == ROT_SESSION_OK && (s.scroll_fd = pidfd_open(info.pid, 0)) >= 0) {
-        if (!info.has_geometry || !rot_cli_parse_geometry(info.geometry, &s.bus.existing_scroll)) {
-            s.bus.existing_scroll = (rot_rect){.x = INT_MIN, .y = INT_MIN, .width = UINT32_MAX, .height = UINT32_MAX};
+    if (what != FOR_SCROLL && rot_session_read_at(NULL, &info) == ROT_SESSION_OK &&
+        (s.scroll_fd = pidfd_open(info.pid, 0)) >= 0) {
+        rot_shelf_run *run = &s.bus.existing;
+        run->on = true;
+        run->beneath = !strcmp(info.layers, "excluded");
+        if (!info.has_geometry || !rot_cli_parse_geometry(info.geometry, &run->region)) {
+            run->region = (rot_rect){.x = INT_MIN, .y = INT_MIN, .width = UINT32_MAX, .height = UINT32_MAX};
         }
     }
     s.bus.snip = id != NULL;
@@ -1059,34 +1128,51 @@ void rot_shelf_publish(const rot_cli_opts *opts, const rot_config *cfg, const ch
     }
     detach();
     close_range(3, UINT_MAX, 0);
-    _exit(serve(opts, cfg, id, preview, -1));
+    _exit(serve(opts, cfg, id, preview, FOR_PILE, -1));
+}
+
+/* Starts a process of the shelf that writes a byte to its descriptor. True once that has come. */
+static bool start_shelf(const rot_cli_opts *opts, const rot_config *cfg, purpose what, pid_t *child) {
+    int fds[2];
+    pid_t pid = pipe2(fds, O_CLOEXEC) ? -1 : fork();
+    if (pid == 0) {
+        rot_sig_close(); /* The capture that waits has its own signals. */
+        detach();
+        if (dup3(fds[1], 3, O_CLOEXEC) < 0 && fds[1] != 3) {
+            _exit(2);
+        }
+        close_range(4, UINT_MAX, 0);
+        _exit(serve(opts, cfg, NULL, (rot_image){0}, what, 3));
+    }
+    *child = pid;
+    if (pid < 0) {
+        return false;
+    }
+    close(fds[1]);
+    char byte;
+    ssize_t n;
+    while ((n = read(fds[0], &byte, 1)) < 0 && errno == EINTR) {
+    }
+    close(fds[0]);
+    return n == 1;
+}
+
+void rot_shelf_attend(const rot_cli_opts *opts, const rot_config *cfg) {
+    pid_t child;
+    if (!rot_shelf_listening()) {
+        start_shelf(opts, cfg, FOR_SCROLL, &child);
+    }
 }
 
 int rot_cmd_settings(const rot_cli_opts *opts, const rot_config *cfg) {
     if (rot_shelf_notify(ROT_SHELF_CONFIGURE)) {
         return 0;
     }
-    int fds[2];
-    pid_t pid = pipe2(fds, O_CLOEXEC) ? -1 : fork();
-    if (pid == 0) {
-        detach();
-        if (dup3(fds[1], 3, O_CLOEXEC) < 0 && fds[1] != 3) {
-            _exit(2);
-        }
-        close_range(4, UINT_MAX, 0);
-        _exit(serve(opts, cfg, NULL, (rot_image){0}, 3));
-    }
-    bool shown = false;
-    if (pid > 0) {
-        close(fds[1]);
-        char byte;
-        ssize_t n;
-        while ((n = read(fds[0], &byte, 1)) < 0 && errno == EINTR) {
-        }
-        int code = 0;
-        /* Without a byte it has ended, perhaps because a pile that started meanwhile shows the card. */
-        shown = n == 1 || (waitpid(pid, &code, 0) == pid && WIFEXITED(code) && !WEXITSTATUS(code));
-    }
+    pid_t pid;
+    int code = 0;
+    /* Without a byte it has ended, perhaps because a pile that started meanwhile shows the card. */
+    bool shown = start_shelf(opts, cfg, FOR_CARD, &pid) ||
+                 (pid > 0 && waitpid(pid, &code, 0) == pid && WIFEXITED(code) && !WEXITSTATUS(code));
     if (!shown) {
         fprintf(stderr, "rotulus: cannot show the settings (see rotulus doctor)\n");
     }
@@ -1097,5 +1183,5 @@ int rot_cmd_shelf(const rot_cli_opts *opts, const rot_config *cfg) {
     if (opts->hide || opts->show) {
         return rot_shelf_notify(opts->hide ? ROT_SHELF_HIDE : ROT_SHELF_SHOW) ? 0 : 2;
     }
-    return serve(opts, cfg, NULL, (rot_image){0}, -1);
+    return serve(opts, cfg, NULL, (rot_image){0}, FOR_PILE, -1);
 }

@@ -510,9 +510,12 @@ def check_button(p):
         lambda: b"capturing" in subprocess.run(["./rotulus", "status"], capture_output=True).stdout,
         "button click",
     )
-    assert area() == background
-    rot("finish")
+    stop = until(settled, "Stop did not settle")
+    assert stop not in (background, visible), "the button does not offer to stop"
+    shot("stop")
+    click(p, 304, 389)
     until(lambda: recent()[0]["kind"] == "scroll", "scroll publication")
+    until(lambda: area() == background, "Stop stayed after the scroll")
     (record,) = recent()
     assert record["replaces"] == source["id"] and record["digest"] == source["digest"]
     assert record["geometry"] == source["geometry"]
@@ -523,6 +526,75 @@ def check_button(p):
     assert b"namespace: rotulus-scroll-button" not in ctl("layers")
     clear()
     print("Scroll button, clean same-region replacement and no-room fallback passed")
+
+
+def scrolling():
+    return b"capturing" in subprocess.run(["./rotulus", "status"], capture_output=True).stdout
+
+
+def commands():
+    names = [path.read_bytes() for path in Path("/proc").glob("[0-9]*/cmdline") if path.exists()]
+    return [name for name in names if name.startswith(b"./rotulus")]
+
+
+def check_stop(p):
+    """Every scroll can be ended where it is captured, and from the pile."""
+    os.environ["CHECK_LABELS"] = "1"
+    offers = lambda: b"namespace: rotulus-scroll-button" in ctl("layers")
+    begin = lambda region=ELSEWHERE: (rot("scroll", "--geometry", region), until(scrolling, "no scroll"))
+    move(p, W // 2, H - 60)
+    plain_digest = snip(ELSEWHERE)["digest"]
+    clear()
+    for enabled in ("false", "true"):
+        rot("config", "set", "shelf.enabled", enabled)
+        begin()
+        until(offers, "a scroll without a pile offers no Stop")
+        time.sleep(0.5)
+        assert not pid(), "the pile came with the scroll"
+        shot("stop-alone")
+        click(p, 304, 389)
+        until(lambda: not scrolling(), "Stop did not end the scroll")
+        until(lambda: recent(), "no picture of the scroll")
+        (item,) = recent()
+        assert item["kind"] == "scroll" and item["digest"] == plain_digest, "Stop is in the picture"
+        if enabled == "false":
+            until(lambda: not commands() and not offers(), "something of the scroll goes on")
+            assert not pid()
+            rot("recent", "clear")
+    until(badge, "no pile after the scroll")
+    # The whole pile is a button during a scroll. It opens again with the next movement.
+    begin()
+    wait_label("Stop scroll")
+    time.sleep(0.4)
+    move(p, W - 100, H - 80)
+    time.sleep(0.5)
+    shot("stop-pile")
+    assert "Copy picture" not in shown() and "Drag to take this picture" not in shown()
+    click(p, W - 104, H - 84)
+    until(lambda: not scrolling() and len(recent()) == 2, "the pile did not end the scroll")
+    until(lambda: "Stop scroll" not in shown() and "Saving" not in shown(), "the pile still offers to stop")
+    assert recent()[0]["digest"] == plain_digest
+    move(p, W - 100, H - HANDLE)
+    move(p, W - 112, H - ROW)
+    wait_label("Copy picture")
+    # A button in a place of its own stays there, unless that is in the region.
+    rot("config", "set", "scroll.button", "50% 0%")
+    assert rot("config", "get", "scroll.button") == "50.0% 0.0%"
+    rot("shelf")
+    move(p, 50, H - 50)
+    for region, x in [(ELSEWHERE, (W - 112) // 2), (f"{W // 2 - 100},0 300x200", W // 2 + 200 - 112)]:
+        begin(region)
+        until(offers, "no Stop in a fixed place")
+        time.sleep(0.3)
+        line = next(l for l in ctl("layers").decode().splitlines() if "rotulus-scroll-button" in l)
+        assert int(re.search(r"xywh: (-?\d+)", line)[1]) == x, (line, x)
+        rot("finish")
+        until(lambda: not scrolling(), "scroll did not end")
+        time.sleep(0.4)
+    rot("config", "set", "scroll.button", "box")
+    del os.environ["CHECK_LABELS"]
+    clear()
+    print("a scroll ends from its own button and from the pile, and neither is in the picture")
 
 
 def check_pixels(p, client):
@@ -911,6 +983,10 @@ def main():
         check_glass(p)
     if sys.argv[2:3] == ["text"]:
         check_text(p)
+        client.communicate(b"QUIT\n", timeout=3)
+        return
+    if sys.argv[2:3] == ["stop"]:
+        check_stop(p)
         client.communicate(b"QUIT\n", timeout=3)
         return
     if sys.argv[2:3] == ["removal"]:

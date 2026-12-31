@@ -765,13 +765,16 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
         return st;
     }
 
+    const bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
+    if (*shelf < 0 && use_overlay && wl->has_layer_shell && wl->has_presentation) {
+        rot_shelf_attend(opts, cfg);
+    }
     const double fps = opts->fps_set ? opts->fps : cfg->fps;
     rot_frame first = {0};
     rot_screen_stream *stream = rot_layers_excluded(opts, cfg) ? rot_beneath_stream(wl, rect, fps, &first) : NULL;
     origin->layers_excluded = stream != NULL;
     if (stream != NULL) {
-        rot_shelf_release(*shelf);
-        *shelf = -1;
+        *shelf = rot_shelf_beneath(*shelf, rect);
     } else {
         *shelf = rot_shelf_frame(*shelf, rect, true);
         st = open_screen(wl, rect, fps, slurped, &stream, &first);
@@ -808,7 +811,6 @@ static rot_status open_scroll_pipeline(const rot_cli_opts *opts, const rot_confi
     }
 
     rot_overlay *ov = NULL;
-    bool use_overlay = opts->overlay_set ? opts->overlay : cfg->overlay_enabled;
     if (use_overlay) {
         rot_status ov_st = rot_overlay_open_region(rect, cfg->overlay_width, cfg->overlay_color_rgba,
                                                    ROT_LOST_BORDER_RGBA, !cfg->motion, &ov);
@@ -955,8 +957,6 @@ cleanup:
     rot_sig_close();
     if (arrival.id[0]) {
         rot_shelf_publish(opts, cfg, arrival.id, arrival.preview);
-    } else if (loop_st.origin.layers_excluded) {
-        rot_shelf_notify(ROT_SHELF_REFRESH); /* No connection to the pile ends here. */
     }
     rot_image_free(&arrival.preview);
     return rc;

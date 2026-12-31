@@ -35,6 +35,7 @@ rot_config rot_config_default(void) {
         .shelf_skin = "spines",
         .shelf_size = "medium",
         .shelf_corner = "bottom-right",
+        .scroll_button = "box",
         .text_ask_download = true,
         .max_age_hours = 24,
         .max_mb = 500,
@@ -245,6 +246,53 @@ bool rot_parse_layers(const char *value, bool *excluded) {
     return *excluded || !strcmp(value, "include");
 }
 
+static const char *const corners[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+
+/* Reads a share of at most one decimal. */
+static bool parse_share(const char **at, float *out) {
+    char *end = NULL;
+    if (!isdigit((unsigned char)**at)) {
+        return false;
+    }
+    errno = 0;
+    float v = strtof(*at, &end);
+    if (errno || end != *at + strspn(*at, "0123456789.") || *end != '%' || v > 100) {
+        return false;
+    }
+    *out = roundf(v * 10) / 1000;
+    *at = end + 1;
+    return true;
+}
+
+bool rot_parse_spot(const char *value, rot_spot *out) {
+    for (int i = 0; i < 4; i++) {
+        if (!strcmp(value, corners[i])) {
+            *out = (rot_spot){.across = (float)(i % 2), .down = (float)(i / 2)};
+            return true;
+        }
+    }
+    rot_spot place;
+    if (!parse_share(&value, &place.across) || *value != ' ') {
+        return false;
+    }
+    value += strspn(value, " ");
+    if (!parse_share(&value, &place.down) || *value) {
+        return false;
+    }
+    *out = place;
+    return true;
+}
+
+void rot_print_spot(rot_spot place, char out[ROT_SPOT_TEXT]) {
+    unsigned across = (unsigned)lroundf(fminf(1, fmaxf(0, place.across)) * 1000);
+    unsigned down = (unsigned)lroundf(fminf(1, fmaxf(0, place.down)) * 1000);
+    if (across % 1000 == 0 && down % 1000 == 0) {
+        snprintf(out, ROT_SPOT_TEXT, "%s", corners[across / 1000 + 2 * (down / 1000)]);
+    } else {
+        snprintf(out, ROT_SPOT_TEXT, "%u.%u%% %u.%u%%", across / 10 % 1000, across % 10, down / 10 % 1000, down % 10);
+    }
+}
+
 bool rot_parse_copy(const char *value, rot_copy_mode *out) {
     if (!strcmp(value, "auto")) {
         *out = ROT_COPY_AUTO;
@@ -389,6 +437,18 @@ static bool apply_kv(rot_config *cfg, const char *section, const char *key, char
             memcpy(cfg->shelf_corner, val, strlen(val) + 1);
             return true;
         }
+    }
+    if (!strcmp(section, "scroll") && !strcmp(key, "button")) {
+        rot_spot place;
+        if (!strcmp(val, "box")) {
+            memcpy(cfg->scroll_button, val, sizeof "box");
+        } else if (rot_parse_spot(val, &place)) {
+            rot_print_spot(place, cfg->scroll_button);
+        } else {
+            set_err(err_buf, err_cap, "invalid scroll.button (box, a corner or a place such as 50% 90%)", val);
+            return false;
+        }
+        return true;
     }
     if (!strcmp(section, "text")) {
         if (!strcmp(key, "languages")) {

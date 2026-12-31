@@ -15,6 +15,10 @@
 #include "shelf_layout.h"
 #include "shelf_text.h"
 
+static bool apart(rot_shelf_box a, rot_shelf_box b);
+static void in_surface(const rot_shelf_layout *l, rot_shelf_box b);
+static void check_box(const rot_shelf_layout *l, rot_shelf_box b, rot_shelf_action action, size_t item);
+
 static void messages(void) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds));
@@ -170,7 +174,7 @@ static void layout(void) {
 static void buttons(void) {
     rot_rect output = {.x = -1024, .width = 1024, .height = 576};
     rot_rect button = {0};
-    assert(!rot_shelf_button_position(output, output, &button));
+    assert(!rot_shelf_button_position(output, output, "box", false, &button));
     rot_rect crops[] = {
         {.x = -1024, .y = 100, .width = 320, .height = 180},
         {.x = -500, .y = 300, .width = 500, .height = 276},
@@ -178,10 +182,63 @@ static void buttons(void) {
         {.x = -600, .width = 600, .height = 576},
     };
     for (size_t i = 0; i < sizeof crops / sizeof *crops; i++) {
-        assert(rot_shelf_button_position(crops[i], output, &button));
+        assert(rot_shelf_button_position(crops[i], output, "box", false, &button));
         assert(!rot_shelf_intersects(button, crops[i]));
         assert(button.x >= output.x && button.y >= 0 && (int64_t)button.x + button.width <= 0 &&
                (int64_t)button.y + button.height <= output.height);
+    }
+}
+
+static bool clear_of(rot_rect a, rot_rect b) {
+    return !rot_shelf_intersects(a, b);
+}
+
+/* A place of its own holds wherever the region leaves it free, and nothing but a capture of windows has the button in
+ * its region. */
+static void fixed_button(void) {
+    rot_rect left = {.x = -1024, .width = 1024, .height = 576}, b;
+    rot_rect region = {.x = -900, .y = 100, .width = 300, .height = 200};
+    assert(rot_shelf_button_position(region, left, "100.0% 0.0%", false, &b) && b.x == -112 && b.y == 0);
+    assert(rot_shelf_button_position(region, left, "bottom-left", false, &b) && b.x == -1024 && b.y == 576 - 58);
+    rot_rect beside;
+    assert(rot_shelf_button_position(region, left, "box", false, &beside));
+    assert(rot_shelf_button_position(region, left, "20% 40%", false, &b) && b.x == beside.x && b.y == beside.y);
+    /* A region that fills its output leaves room only on the next one, at the end where the two meet. */
+    rot_rect right = {.width = 1920, .height = 1080};
+    assert(!rot_shelf_button_position(left, left, "50% 50%", false, &b));
+    assert(rot_shelf_button_position(left, right, "box", false, &b) && clear_of(b, left) && b.x == 0);
+    assert(rot_shelf_button_position(left, left, "box", true, &b) && b.x == -112 && b.y == 576 - 58);
+    assert(rot_shelf_button_position(left, left, "50% 50%", true, &b) && b.x == -568 && b.y == 259);
+    const char *good[] = {"top-left", "0% 0%", "bottom-right", "62.5% 40%", "62.54% 40%"};
+    const char *kept[] = {"top-left", "top-left", "bottom-right", "62.5% 40.0%", "62.5% 40.0%"};
+    for (size_t i = 0; i < 5; i++) {
+        rot_spot spot;
+        char text[ROT_SPOT_TEXT];
+        assert(rot_parse_spot(good[i], &spot));
+        rot_print_spot(spot, text);
+        assert(!strcmp(text, kept[i]));
+    }
+    const char *bad[] = {"", "box", "50%", "50% 50", "101% 0%", "-1% 0%", "50%50%", "nan% 1%", "5% 5% ", "0x1% 1%"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        rot_spot spot = {.across = 9};
+        assert(!rot_parse_spot(bad[i], &spot) && spot.across == 9);
+    }
+}
+
+/* During a scroll the pile is one button in every look, with its label clear of the number. */
+static void stopping(const rot_skin *skin, rot_item *items) {
+    const char *places[] = {"bottom-right", "top-left"};
+    for (int i = 0; i < 2 * 3; i++) {
+        rot_shelf_model m = {.skin = skin, .items = items, .count = (size_t[]){1, 3, 100}[i / 2], .expanded = true};
+        m.stop = "Stop scroll";
+        rot_shelf_layout l;
+        rot_shelf_arrange(&l, &m, 1280, 720, places[i % 2]);
+        assert(!l.rows && !l.close.w && apart(l.stop, l.badge));
+        in_surface(&l, l.stop);
+        check_box(&l, l.stop, ROT_SHELF_STOP, 0);
+        m.alone = true;
+        rot_shelf_arrange(&l, &m, 1280, 720, places[i % 2]);
+        assert(!l.stop.w);
     }
 }
 
@@ -478,7 +535,7 @@ static void clearing(const rot_skin *skin, rot_item *items) {
     rot_shelf_layout l;
     rot_shelf_arrange(&l, &m, 1280, 720, "bottom-right");
     rot_shelf_view v = {0};
-    rot_shelf_bus bus = {.existing_scroll = {.x = l.hint.x + 50, .y = l.hint.y + 12, .width = 1, .height = 1}};
+    rot_shelf_bus bus = {.existing.region = {.x = l.hint.x + 50, .y = l.hint.y + 12, .width = 1, .height = 1}};
     check_box(&l, l.hint, ROT_SHELF_PILE, 0);
     assert(rot_shelf_overlap(&bus, &v, &l));
     rot_shelf_box bar = l.bar, hint = l.hint;
@@ -490,10 +547,10 @@ static void clearing(const rot_skin *skin, rot_item *items) {
         assert(l.bar.x == bar.x && l.bar.y == bar.y);
         check_box(&l, hint, ROT_SHELF_NONE, 0);
     }
-    bus.existing_scroll.x = l.bar.x - skin->margin;
-    bus.existing_scroll.y = l.bar.y + 10;
+    bus.existing.region.x = l.bar.x - skin->margin;
+    bus.existing.region.y = l.bar.y + 10;
     assert(rot_shelf_overlap(&bus, &v, &l));
-    bus.existing_scroll.x--;
+    bus.existing.region.x--;
     assert(!rot_shelf_overlap(&bus, &v, &l));
 }
 
@@ -538,7 +595,8 @@ static void labels(const rot_skin *skin, rot_item *items) {
                                 .hint = "Drag the pile to take all 100"};
                 skin->draw(&c);
                 skin->caption(&c, 0);
-                skin->button(&c, rot_area(10, 10, 92, 38));
+                skin->button(&c, rot_area(10, 10, 92, 38), ROT_SHELF_START_SCROLL, "Scroll");
+                skin->button(&c, rot_area(10, 10, 92, 38), ROT_SHELF_NONE, "Saving");
                 size_t n = 0;
                 for (uint32_t k = 0; k < c.count; k++) {
                     const umber_command *cmd = &c.commands[k];
@@ -552,10 +610,10 @@ static void labels(const rot_skin *skin, rot_item *items) {
                     n++;
                 }
                 if (skin == &rot_spines) {
-                    assert(n == 5 && l.controls[l.wide].action == actions[j]);
+                    assert(n == 6 && l.controls[l.wide].action == actions[j]);
                     assert(!strcmp(l.controls[l.wide].label, result.label));
                 } else {
-                    assert(n >= l.actions + 4);
+                    assert(n >= l.actions + 5);
                 }
             }
         }
@@ -1168,9 +1226,9 @@ static void card(const rot_skin *skin, rot_item *items) {
         assert(!top || h < 720 || l.panel.y == before.y);
         /* The card belongs to the area that a capture clears, with its shadow. */
         rot_shelf_view v = {0};
-        rot_shelf_bus bus = {.existing_scroll = {.x = l.panel.x + 5, .y = l.panel.y + 5, .width = 1, .height = 1}};
+        rot_shelf_bus bus = {.existing.region = {.x = l.panel.x + 5, .y = l.panel.y + 5, .width = 1, .height = 1}};
         assert(rot_shelf_overlap(&bus, &v, &l));
-        bus.existing_scroll.x = l.panel.x + l.panel.w + (skin->card.blur ? skin->card.blur - 1 : skin->card.drop) - 1;
+        bus.existing.region.x = l.panel.x + l.panel.w + (skin->card.blur ? skin->card.blur - 1 : skin->card.drop) - 1;
         assert(rot_shelf_overlap(&bus, &v, &l));
     }
     /* Without a pile only the card is there, whether pictures exist or not. */
@@ -1329,6 +1387,7 @@ static void skins(void) {
         labels(skins[i], items);
         reach(skins[i], items);
         paths(skins[i]);
+        stopping(skins[i], items);
         assert(rot_skin_at(i) == skins[i]);
     }
     assert(!rot_skin_find("missing") && !rot_skin_at(6));
@@ -1444,6 +1503,7 @@ int main(void) {
     following();
     results();
     buttons();
+    fixed_button();
     layout();
     messages();
     states();

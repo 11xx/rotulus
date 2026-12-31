@@ -176,9 +176,9 @@ static void caption(rot_canvas *c, float progress) {
     }
 }
 
-static void button(rot_canvas *c, rot_shelf_box b) {
+static void button(rot_canvas *c, rot_shelf_box b, rot_shelf_action action, const char *text) {
     slip(c, b);
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", (rot_type){.px = 17, .weight = 400}, red);
+    rot_worded(c, b, action, text, (rot_type){.px = 17, .weight = 400}, red);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {

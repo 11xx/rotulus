@@ -56,7 +56,7 @@ typedef struct rot_skin {
     bool samples; /* the look depends on the brightness beneath its controls */
     void (*layout)(rot_shelf_layout *, const rot_shelf_model *);
     void (*draw)(rot_canvas *);
-    void (*button)(rot_canvas *, rot_shelf_box);
+    void (*button)(rot_canvas *, rot_shelf_box, rot_shelf_action, const char *); /* ACTION is also its icon. */
     void (*caption)(rot_canvas *, float);
 } rot_skin;
 

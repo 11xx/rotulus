@@ -13,6 +13,13 @@ typedef enum rot_copy_mode {
     ROT_COPY_AUTO,
 } rot_copy_mode;
 
+/* Where something stands on an output: from 0, touching the left or upper edge, to 1, touching the other one. */
+typedef struct rot_spot {
+    float across, down;
+} rot_spot;
+
+enum { ROT_SPOT_TEXT = 16 };
+
 typedef struct rot_config {
     double fps; /* most frames a second; 0 for every redraw of the screen */
     bool overlay_enabled;
@@ -34,6 +41,7 @@ typedef struct rot_config {
     char shelf_skin[16];
     char shelf_size[7];
     char shelf_corner[13];
+    char scroll_button[ROT_SPOT_TEXT]; /* "box" for beside the region, or a place. */
     char text_languages[1024];
     char text_provider[258];
     bool text_ask_download;
@@ -49,6 +57,9 @@ void rot_config_strip_comment(char *line);
 FILE *rot_config_open(const char *path);
 /* "include" or "exclude" */
 bool rot_parse_layers(const char *value, bool *excluded);
+/* The word of a corner, such as "bottom-right", or two shares such as "62.5% 100%", across and down. */
+bool rot_parse_spot(const char *value, rot_spot *out);
+void rot_print_spot(rot_spot place, char out[ROT_SPOT_TEXT]);
 bool rot_parse_copy(const char *value, rot_copy_mode *out);
 /* Set the value of a dotted name, as a line of the file would. */
 bool rot_config_apply(rot_config *cfg, const char *name, char *value);

@@ -5,6 +5,7 @@
 
 #include "shelf_settings.h"
 #include "shelf_skin.h"
+#include "shelf_socket.h"
 
 static int minimum(int a, int b) {
     return a < b ? a : b;
@@ -244,7 +245,7 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
     size_t first = m->first < m->count ? m->first : 0;
     int used = s->start;
     int available = height - s->start - s->tail;
-    while (m->expanded && !m->alone && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS &&
+    while (m->expanded && !m->alone && !m->stop && width >= 500 && available >= 100 && l->rows < ROT_SHELF_ROWS &&
            l->rows < m->count) {
         bool backfill = first + l->rows == m->count;
         size_t i = backfill ? first - 1 : first + l->rows;
@@ -292,6 +293,15 @@ void rot_shelf_arrange(rot_shelf_layout *l, const rot_shelf_model *m, int width,
         memset(l->pile, 0, sizeof l->pile);
         l->badge = l->close = (rot_shelf_box){0};
     }
+    if (m->stop && !m->alone && m->count) {
+        rot_shelf_box face = l->pile[s->sheet ? 1 : 0];
+        int w = minimum(124, l->width - 8), h = s->button_height ? s->button_height : 38;
+        l->stop = rot_area(face.x + (face.w - w) / 2, face.y + (face.h - h) / 2, w, h);
+        rot_shelf_box n = l->badge;
+        if (l->stop.x < n.x + n.w && n.x < l->stop.x + w && l->stop.y < n.y + n.h && n.y < l->stop.y + h) {
+            l->stop.y = l->top ? n.y + n.h + 2 : n.y - h - 2;
+        }
+    }
     if (!l->rows) {
         l->settings = (rot_shelf_box){0};
     } else if (!l->settings.w) {
@@ -318,7 +328,7 @@ static rot_shelf_box around(rot_shelf_box a, rot_shelf_box b) {
 }
 
 size_t rot_shelf_touched(const rot_shelf_layout *l, rot_shelf_box *out) {
-    rot_shelf_box pile = l->badge, beside = around(l->close, l->settings);
+    rot_shelf_box pile = around(l->badge, l->stop), beside = around(l->close, l->settings);
     for (int i = 0; i < 3; i++) {
         pile = around(pile, l->pile[i]);
     }
@@ -359,6 +369,14 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
     }
     x = (int)floorf((float)(x - l->origin_x) / l->size);
     y = (int)floorf((float)(y - l->origin_y) / l->size);
+    for (size_t i = 0; l->stop.w && i < 3; i++) {
+        if (rot_shelf_inside(l->pile[i], x, y)) {
+            return ROT_SHELF_STOP;
+        }
+    }
+    if (rot_shelf_inside(l->stop, x, y)) {
+        return ROT_SHELF_STOP;
+    }
     if (rot_shelf_inside(l->close, x, y)) {
         return ROT_SHELF_CLOSE;
     }
@@ -387,8 +405,10 @@ rot_shelf_action rot_shelf_hit(const rot_shelf_layout *l, int x, int y, size_t *
     return ROT_SHELF_NONE;
 }
 
-bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out) {
-    enum { W = 112, H = 58 };
+enum { BUTTON_W = 112, BUTTON_H = 58 };
+
+static bool beside(rot_rect region, rot_rect output, rot_rect *out) {
+    enum { W = BUTTON_W, H = BUTTON_H };
     int64_t left = output.x, top = output.y, right = left + output.width, bottom = top + output.height;
     if (output.width < W || output.height < H) {
         return false;
@@ -415,4 +435,35 @@ bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out) 
     }
     *out = (rot_rect){.x = (int32_t)x, .y = (int32_t)y, .width = W, .height = H};
     return true;
+}
+
+bool rot_shelf_button_position(rot_rect region, rot_rect output, const char *place, bool over, rot_rect *out) {
+    if (output.width < BUTTON_W || output.height < BUTTON_H) {
+        return false;
+    }
+    rot_spot at;
+    bool fixed = rot_parse_spot(place, &at);
+    if (fixed) {
+        *out = (rot_rect){.x = output.x + (int32_t)roundf(at.across * (float)(output.width - BUTTON_W)),
+                          .y = output.y + (int32_t)roundf(at.down * (float)(output.height - BUTTON_H)),
+                          .width = BUTTON_W,
+                          .height = BUTTON_H};
+        if (!rot_shelf_intersects(*out, region)) {
+            return true;
+        }
+    }
+    rot_rect inside = *out;
+    if (beside(region, output, out)) {
+        return true;
+    }
+    if (over && !fixed) {
+        int64_t right = (int64_t)region.x + region.width, bottom = (int64_t)region.y + region.height;
+        int64_t end = (int64_t)output.x + output.width, foot = (int64_t)output.y + output.height;
+        inside = (rot_rect){.x = (int32_t)((right < end ? right : end) - BUTTON_W),
+                            .y = (int32_t)((bottom < foot ? bottom : foot) - BUTTON_H),
+                            .width = BUTTON_W,
+                            .height = BUTTON_H};
+    }
+    *out = inside;
+    return over && inside.x >= output.x && inside.y >= output.y;
 }

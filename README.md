@@ -4,7 +4,7 @@ Wayland screenshots that grow as you scroll.
 
 <p align="center"><img src="docs/images/hero.webp" width="900" alt="On the left, an article about medieval scrolls moves through an amber frame. On the right, the capture grows to show the whole article."></p>
 
-Draw a box and you have a screenshot. If there is more to the page, click **Scroll** and keep scrolling. Run `rotulus` again when you have seen enough, and the whole page is one picture.
+Draw a box and you have a screenshot. If there is more to the page, click **Scroll** and keep scrolling. Click **Stop** when you have seen enough, and the whole page is one picture.
 
 <table><tr>
 <td width="50%"><img src="docs/images/stacked.webp" alt="Two screenshots of the same article stacked one under the other. The header and footer of the window repeat in the middle and cut through a drawing of a scroll."></td>

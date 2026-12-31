@@ -156,14 +156,14 @@ static void caption(rot_canvas *c, float progress) {
     }
 }
 
-static void button(rot_canvas *c, rot_shelf_box b) {
+static void button(rot_canvas *c, rot_shelf_box b, rot_shelf_action action, const char *text) {
     material(c);
     smoke(c, b);
-    float glow = rot_glow(c, ROT_SHELF_START_SCROLL);
+    float glow = rot_glow(c, action);
     if (glow > 0) {
         rot_put(c, b, UMBER_FILL, rot_mix(0xffffffU, 0x47ffffffU, glow), (float)b.h / 2);
     }
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, white);
+    rot_worded(c, b, action, text, face, white);
 }
 
 const rot_skin rot_liquid = {

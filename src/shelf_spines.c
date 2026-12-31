@@ -168,6 +168,7 @@ static const uint8_t *coarse_icon(rot_shelf_action action) {
     static const uint8_t send[] = {0x08, 0x04, 0x02, 0x7f, 0x02, 0x04, 0x08};
     static const uint8_t out[] = {0x1f, 0x03, 0x05, 0x09, 0x10, 0x20, 0x40};
     static const uint8_t edit[] = {0x02, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0x60};
+    static const uint8_t stop[] = {0x00, 0x3e, 0x3e, 0x3e, 0x3e, 0x3e, 0x00};
     static const uint8_t search[] = {0x38, 0x44, 0x44, 0x44, 0x38, 0x06, 0x03};
     switch (action) {
     case ROT_SHELF_START_SCROLL:
@@ -178,6 +179,8 @@ static const uint8_t *coarse_icon(rot_shelf_action action) {
         return copy;
     case ROT_SHELF_SAVE:
         return save;
+    case ROT_SHELF_STOP:
+        return stop;
     case ROT_ICON_PLAIN:
         return plain;
     case ROT_ICON_SOUND:
@@ -231,6 +234,8 @@ void rot_icon(rot_canvas *c, rot_shelf_action action, int x, int y, uint32_t ink
         if (save) {
             stroke(c, x, y + 6, 14, 2, 0, ink);
         }
+    } else if (action == ROT_SHELF_STOP) {
+        rot_put(c, rot_area(x - 5, y - 5, 10, 10), UMBER_FILL, ink, 2);
     } else if (action >= ROT_ICON_PLAIN) {
         program_icon(c, action, x, y, ink);
     } else {
@@ -345,12 +350,11 @@ static void caption(rot_canvas *c, float progress) {
     c->commands[c->count - 1].clip = 1;
 }
 
-static void button(rot_canvas *c, rot_shelf_box b) {
+static void button(rot_canvas *c, rot_shelf_box b, rot_shelf_action action, const char *text) {
     uint32_t ink = rot_paint(rot_stripe_ink(c->colour));
     rot_put(c, b, UMBER_FILL, rot_paint(c->colour), 0);
-    lit(c, b, ROT_SHELF_START_SCROLL);
-    rot_label(c, rot_area(b.x + 6, b.y, 58, b.h), "Scroll", 21, 600, 0, ink);
-    rot_icon(c, ROT_SHELF_START_SCROLL, b.x + 73, b.y + b.h / 2, ink);
+    lit(c, b, action);
+    rot_worded(c, b, action, text, (rot_type){.px = 21, .weight = 600}, ink);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {

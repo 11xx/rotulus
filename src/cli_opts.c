@@ -215,6 +215,7 @@ void rot_cli_print_usage(void) {
          "    Set shelf.hint to false to hide the drag tip, and interface.motion to false to stop all movement.\n"
          "    The Settings button on the open pile changes all of this, and what is copied and kept.\n"
          "    shelf.enabled defaults to true and shelf.corner to bottom-right.\n"
+         "    scroll.button is box, beside the region, or a fixed place such as top-right or 50% 90%.\n"
          "  rotulus recent list|clear [--json]\n"
          "  rotulus recent path|save|copy|remove|protect ID [--json]\n"
          "    Use last for the newest picture. Save to a file with recent save ID -o PATH.\n"

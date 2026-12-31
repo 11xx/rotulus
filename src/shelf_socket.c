@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,6 +122,18 @@ int rot_shelf_frame(int selection, rot_rect region, bool scroll) {
     return submit(selection, scroll ? ROT_SHELF_SCROLL : ROT_SHELF_FRAME, region, true, -1);
 }
 
+int rot_shelf_beneath(int selection, rot_rect region) {
+    return submit(selection, ROT_SHELF_BENEATH, region, false, -1);
+}
+
+bool rot_shelf_listening(void) {
+    struct sockaddr_un addr = {0};
+    int fd = address(&addr) ? open_socket() : -1;
+    bool found = fd >= 0 && !connect(fd, (struct sockaddr *)&addr, sizeof addr) && owned(fd, getuid());
+    rot_shelf_release(fd);
+    return found;
+}
+
 bool rot_shelf_notify(rot_shelf_op op) {
     int fd =
         submit(-1, op, (rot_rect){0}, op == ROT_SHELF_HIDE || op == ROT_SHELF_SHOW || op == ROT_SHELF_CONFIGURE, -1);
@@ -200,11 +213,11 @@ bool rot_shelf_receive(int fd, uid_t owner, rot_shelf_message *out, int *file) {
     rot_shelf_message msg;
     *file = -1;
     if (!receive_message(fd, owner, &msg, file) || msg.version != VERSION || msg.op < ROT_SHELF_SELECT ||
-        msg.op > ROT_SHELF_CONFIGURE) {
+        msg.op > ROT_SHELF_BENEATH) {
         return false;
     }
     rot_rect r = msg.region;
-    if (msg.op == ROT_SHELF_FRAME || msg.op == ROT_SHELF_SCROLL) {
+    if (msg.op == ROT_SHELF_FRAME || msg.op == ROT_SHELF_SCROLL || msg.op == ROT_SHELF_BENEATH) {
         if (!r.width || !r.height) {
             return false;
         }
@@ -267,8 +280,12 @@ void rot_shelf_prepare(const rot_shelf_bus *bus, struct pollfd *fds) {
     }
 }
 
+static bool is_scroll(uint32_t op) {
+    return op == ROT_SHELF_SCROLL || op == ROT_SHELF_BENEATH;
+}
+
 static void drop(rot_shelf_bus *bus, rot_shelf_peer *peer) {
-    bus->refresh |= peer->request.op == ROT_SHELF_SCROLL;
+    bus->refresh |= is_scroll(peer->request.op);
     close(peer->fd);
     *peer = (rot_shelf_peer){.fd = -1};
 }
@@ -282,7 +299,7 @@ static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
         close(file);
     }
     if (!ok || (peer->request.op &&
-                (peer->request.op != ROT_SHELF_SELECT || (msg.op != ROT_SHELF_FRAME && msg.op != ROT_SHELF_SCROLL)))) {
+                (peer->request.op != ROT_SHELF_SELECT || (msg.op != ROT_SHELF_FRAME && !is_scroll(msg.op))))) {
         drop(bus, peer);
         return;
     }
@@ -299,7 +316,7 @@ static void receive_peer(rot_shelf_bus *bus, rot_shelf_peer *peer) {
         bus->hidden = msg.op == ROT_SHELF_HIDE;
         bus->refresh |= !bus->hidden;
     }
-    peer->pending = msg.op != ROT_SHELF_SELECT;
+    peer->pending = msg.op != ROT_SHELF_SELECT && msg.op != ROT_SHELF_BENEATH;
 }
 
 void rot_shelf_dispatch(rot_shelf_bus *bus, const struct pollfd *fds) {
@@ -328,13 +345,37 @@ bool rot_shelf_intersects(rot_rect a, rot_rect b) {
            (int64_t)b.y < (int64_t)a.y + a.height;
 }
 
+rot_shelf_run rot_shelf_running(const rot_shelf_bus *bus) {
+    for (size_t i = 0; i < ROT_SHELF_CLIENTS; i++) {
+        rot_shelf_message m = bus->peers[i].request;
+        if (is_scroll(m.op)) {
+            return (rot_shelf_run){.on = true, .beneath = m.op == ROT_SHELF_BENEATH, .region = m.region};
+        }
+    }
+    return bus->existing;
+}
+
+bool rot_shelf_end_scroll(const rot_shelf_bus *bus) {
+    for (size_t i = 0; i < ROT_SHELF_CLIENTS; i++) {
+        struct ucred cred;
+        socklen_t len = sizeof cred;
+        char byte;
+        /* A capture that has let go of its connection may no longer listen to the signal. */
+        if (is_scroll(bus->peers[i].request.op) && recv(bus->peers[i].fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 &&
+            !getsockopt(bus->peers[i].fd, SOL_SOCKET, SO_PEERCRED, &cred, &len)) {
+            return !kill(cred.pid, SIGUSR1);
+        }
+    }
+    return false;
+}
+
 bool rot_shelf_covered(const rot_shelf_bus *bus, rot_rect rect) {
-    if (bus->hidden || rot_shelf_intersects(bus->existing_scroll, rect)) {
+    if (bus->hidden || (!bus->existing.beneath && rot_shelf_intersects(bus->existing.region, rect))) {
         return true;
     }
     for (size_t i = 0; i < ROT_SHELF_CLIENTS; i++) {
         rot_shelf_message m = bus->peers[i].request;
-        if (m.op == ROT_SHELF_SELECT || rot_shelf_intersects(m.region, rect)) {
+        if (m.op == ROT_SHELF_SELECT || (m.op != ROT_SHELF_BENEATH && rot_shelf_intersects(m.region, rect))) {
             return true;
         }
     }

@@ -20,6 +20,7 @@ typedef enum rot_shelf_action {
     ROT_SHELF_TEXT,
     ROT_SHELF_SETTINGS,
     ROT_SHELF_PANEL,
+    ROT_SHELF_STOP, /* Ends the scroll that is running. */
     ROT_SHELF_PROGRAM, /* The first action of another program that a picture shows, then the second. */
     ROT_SHELF_LAST_PROGRAM = ROT_SHELF_PROGRAM + ROT_ACTIONS_SHOWN - 1,
     /* Only drawn: the icons that a program can choose from. */
@@ -50,6 +51,7 @@ typedef struct rot_shelf_layout {
     bool left, top, leaving;
     rot_shelf_box travel; /* what a movement can pass over, in surface pixels */
     rot_shelf_box pile[3], badge, close, settings, hint, bar, terms, panel;
+    rot_shelf_box stop; /* the label on the pile while a scroll is running */
     rot_shelf_box cards[ROT_SHELF_ROWS];
     rot_shelf_control controls[ROT_SHELF_BUTTONS];
     size_t rows, actions, first, selected, wide;
@@ -95,6 +97,8 @@ typedef struct rot_shelf_model {
     bool alone; /* the settings card without a pile */
     bool sampling; /* nothing is known yet of the ground beneath the controls */
     const char *text, *terms;
+    const char *stop; /* what the pile says during a scroll, or NULL */
+    bool stopping; /* the scroll was asked to end */
 } rot_shelf_model;
 
 typedef struct rot_shelf_hint {
@@ -119,7 +123,9 @@ static inline bool rot_shelf_is_program(rot_shelf_action action) {
 /* The icon that a program chose, or the plain one. */
 rot_shelf_action rot_shelf_program_icon(const json_t *program);
 void rot_shelf_finish(rot_shelf_result *result, bool success, int64_t now);
-bool rot_shelf_button_position(rot_rect region, rot_rect output, rot_rect *out);
+/* Where the Scroll button for REGION stands on an output: at PLACE if that is one clear of the region, and else beside
+ * the region. With OVER it may cover the region if there is no room beside it. */
+bool rot_shelf_button_position(rot_rect region, rot_rect output, const char *place, bool over, rot_rect *out);
 void rot_shelf_arrange(rot_shelf_layout *layout, const rot_shelf_model *model, int width, int height,
                        const char *corner);
 /* Carry the open row and the scroll position over to a changed list. A picture that left is followed by its

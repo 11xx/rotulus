@@ -19,6 +19,9 @@ uint32_t rot_faded(const rot_canvas *c, uint32_t colour) {
 }
 
 float rot_glow(const rot_canvas *c, rot_shelf_action action) {
+    if (!action) {
+        return 0;
+    }
     return c->m->moves && !c->l->skin->stepped ? c->m->moves->glow[action] : c->hover == action;
 }
 
@@ -227,8 +230,9 @@ static rot_shelf_box corner(const rot_shelf_layout *l) {
 }
 
 size_t rot_shelf_boxes(const rot_shelf_layout *l, rot_shelf_box *out) {
-    rot_shelf_box areas[ROT_SHELF_BOXES] = {l->pile[0], l->pile[1], l->pile[2], l->badge,
-                                            l->hint,    corner(l),  l->bar,     l->terms};
+    /* The drag tip and the label of a running scroll are never there together. */
+    rot_shelf_box areas[ROT_SHELF_BOXES] = {l->pile[0], l->pile[1], l->pile[2], l->badge, l->stop.w ? l->stop : l->hint,
+                                            corner(l),  l->bar,     l->terms};
     size_t n = 0;
     memcpy(areas + 8, l->cards, l->rows * sizeof *l->cards);
     for (size_t i = 0; i < 8 + l->rows; i++) {
@@ -259,6 +263,9 @@ static size_t boxes(const rot_shelf_layout *l, bool input, ush_layer_rect *rects
 }
 
 bool rot_shelf_obstructs(const rot_shelf_view *pile, const rot_shelf_layout *layout, const rot_shelf_view *button) {
+    if (strcmp(pile->output.name, button->output.name) != 0) {
+        return false;
+    }
     ush_layer_rect rects[USH_LAYER_MAX_INPUT_RECTS];
     size_t count = boxes(layout, false, rects);
     uint32_t width, height;
@@ -393,6 +400,15 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
     if (!m->alone || l->skin->card.glass) {
         l->skin->draw(&c);
     }
+    if (l->stop.w) {
+        /* Glass would show the page there instead of the pile. */
+        bool glass = c.has_glass;
+        c.has_glass = false;
+        c.colour = m->shown->overlay_color_rgba >> 8;
+        rot_carry_none(&c);
+        l->skin->button(&c, l->stop, m->stopping ? ROT_SHELF_NONE : ROT_SHELF_STOP, m->stop);
+        c.has_glass = glass;
+    }
     rot_carry_open(&c);
     if (l->hint.w) {
         l->skin->caption(&c, m->departure);
@@ -419,10 +435,15 @@ bool rot_shelf_button_draw(rot_shelf_button *button) {
     button->changed = false;
     rot_canvas c = canvas(v);
     rot_shelf_moves moves = {.whole = 1};
-    moves.glow[ROT_SHELF_START_SCROLL] = button->glow;
+    static const char *const words[] = {
+        [ROT_BUTTON_SCROLL] = "Scroll", [ROT_BUTTON_STOP] = "Stop", [ROT_BUTTON_SAVING] = "Saving"};
+    rot_shelf_action action = button->role == ROT_BUTTON_SCROLL ? ROT_SHELF_START_SCROLL
+                              : button->role == ROT_BUTTON_STOP ? ROT_SHELF_STOP
+                                                                : ROT_SHELF_NONE;
+    moves.glow[action] = button->glow;
     rot_shelf_model model = {.moves = &moves};
     c.m = &model;
-    c.hover = button->over ? ROT_SHELF_START_SCROLL : ROT_SHELF_NONE;
+    c.hover = button->over ? action : ROT_SHELF_NONE;
     rot_shelf_layout alone = rot_button_alone;
     alone.skin = v->skin;
     c.l = &alone;
@@ -430,7 +451,7 @@ bool rot_shelf_button_draw(rot_shelf_button *button) {
     c.ground = &button->ground;
     rot_carry(&c, 0, 6 * (1 - button->show), button->show);
     rot_shelf_box b = rot_button_box(v->skin);
-    v->skin->button(&c, b);
+    v->skin->button(&c, b, action, words[button->role]);
     ush_layer_rect rect = {.x = b.x, .y = b.y, .width = b.w, .height = b.h};
     return commit(v, &c, &rect, 1);
 }

@@ -152,6 +152,18 @@ def check_scroll(page):
     assert scroll(page, "exclude", during=cover) == ("excluded", 0, clean)
     late[0].__exit__()
     page.scroll_to(0)
+    _, whole = shot("exclude", WHOLE)
+    corner = lambda: subprocess.check_output(["grim", "-g", f"{WIDTH-112},{HEIGHT-58} 112x58", "-t", "ppm", "-"])
+    rot("shelf", "--hide")
+    bare = corner()
+    rot("shelf", "--show")
+    for layers, inside in [("include", False), ("exclude", True)]:
+        rot("scroll", "--geometry", WHOLE, "--layers", layers, "-o", f"whole-{layers}.png")
+        time.sleep(0.8)
+        assert (corner() != bare) == inside, layers + ": a Stop button on the region, where only windows count"
+        rot("finish")
+        time.sleep(0.5)
+        assert decode_png_rgba(Path(f"whole-{layers}.png")) == whole
     print("a scroll beneath an overlay equals one without it")
 
 

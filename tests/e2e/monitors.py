@@ -91,6 +91,20 @@ def check_stays():
     print("the pile goes to a new picture and stays when one is removed")
 
 
+def check_stop_beside():
+    """A region that fills one output has its Stop button on the other one."""
+    place = f"{W},{H - 58} 112x58"
+    look = lambda: subprocess.check_output(["grim", "-g", place, "-t", "ppm", "-"])
+    bare = look()
+    where = lambda: [part.split(":")[0] for part in ctl("layers").decode().split("Monitor ")[1:] if "rotulus-scroll-button" in part]
+    rot("scroll", "--geometry", f"0,0 {W}x{H}")
+    until(lambda: where() == ["second"], "no Stop button on the other output")
+    until(lambda: look() != bare, "the button is not to be seen")
+    rot("finish")
+    until(lambda: look() == bare, "Stop stayed")
+    print("a scroll of a whole output is stopped from the other one")
+
+
 def main():
     client = subprocess.Popen(["./scroll_client"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert client.stdout.readline().startswith(b"READY")
@@ -102,6 +116,7 @@ def main():
     check_across(p)
     check_scroll_across()
     check_stays()
+    check_stop_beside()
     rot("recent", "clear")
     client.kill()
 

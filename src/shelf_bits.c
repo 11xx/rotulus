@@ -13,9 +13,11 @@ static void layout(rot_shelf_layout *l, const rot_shelf_model *m) {
     for (int i = 0; i < 3 && (size_t)i < m->count; i++) {
         l->pile[i] = rot_place(l, 25 + 6 * i, 22 + 6 * i, 154, 126);
     }
-    l->close = rot_place(l, 201, 58, 30, 30);
-    l->settings = rot_place(l, 201, 94, 30, 30);
-    l->hint = rot_place(l, 243, 74, 226, 34);
+    if (l->rows) {
+        l->close = rot_place(l, 201, 58, 30, 30);
+        l->settings = rot_place(l, 201, 94, 30, 30);
+        l->hint = rot_place(l, 243, 74, 226, 34);
+    }
 }
 
 bool rot_shelf_dither(rot_canvas *c, size_t index, rot_shelf_box b, umber_command *img) {
@@ -152,11 +154,11 @@ static void caption(rot_canvas *c, float progress) {
     free(pixels);
 }
 
-static void button(rot_canvas *c, rot_shelf_box b) {
+static void button(rot_canvas *c, rot_shelf_box b, rot_shelf_action action, const char *text) {
     rot_put(c, b, UMBER_FILL, white, 10);
     rot_put(c, b, UMBER_BORDER, black, 10)->p[0] = 3 * c->scale;
     rot_put(c, rot_expand(b, -5), UMBER_BORDER, black, 6)->p[0] = roundf(1.5f * c->scale);
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, black);
+    rot_worded(c, b, action, text, face, black);
 }
 
 static void sample(rot_canvas *c, rot_shelf_box b) {

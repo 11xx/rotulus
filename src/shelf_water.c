@@ -228,10 +228,10 @@ static void caption(rot_canvas *c, float progress) {
     }
 }
 
-static void button(rot_canvas *c, rot_shelf_box b) {
+static void button(rot_canvas *c, rot_shelf_box b, rot_shelf_action action, const char *text) {
     material(c);
-    uint32_t ink = drop(c, b, rot_glow(c, ROT_SHELF_START_SCROLL));
-    rot_worded(c, b, ROT_SHELF_START_SCROLL, "Scroll", face, ink);
+    uint32_t ink = drop(c, b, rot_glow(c, action));
+    rot_worded(c, b, action, text, face, ink);
 }
 
 const rot_skin rot_water = {
