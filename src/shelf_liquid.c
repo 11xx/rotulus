@@ -93,12 +93,14 @@ static void draw(rot_canvas *c) {
     rot_shelf_box top = rot_place(l, 27, 24, 150, 100);
     for (size_t i = rot_sheets(c, 3); i-- > 0;) {
         rot_carry_sheet(c, i);
+        rot_turn(c, top);
         if (i != 1 || (c->m->moves && c->m->moves->trailing)) {
             rot_shadow(c, top, 14, 3, 12, 0x73000000U);
         }
         rot_draw_card(c, i, top, (rot_card){.radius = 14, .degrees = pile[i < 2 ? i : 2], .place = ROT_CARD_PILE});
     }
     rot_carry_none(c);
+    rot_turn(c, l->badge);
     lit(c, l->badge, 0);
     rot_label(c, l->badge, c->number, 15, 600, 0, white);
     if (!l->rows) {

@@ -81,6 +81,8 @@ void rot_carry_bar(rot_canvas *c);
 size_t rot_sheets(const rot_canvas *c, size_t rest);
 /* What follows is picture I of them, which may be behind the pile. */
 void rot_carry_sheet(rot_canvas *c, size_t i);
+/* Together with any of these: what follows is B, a part of the pile, which may be on its way to the other side. */
+void rot_turn(rot_canvas *c, rot_shelf_box b);
 /* A second colour of what is drawn. rot_put does this to the first one. */
 uint32_t rot_faded(const rot_canvas *c, uint32_t colour);
 /* From 0 to 1, how much ACTION is lit. */

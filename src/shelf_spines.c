@@ -321,11 +321,14 @@ static void draw(rot_canvas *c) {
         } else {
             rot_carry_none(c);
         }
-        rot_put(c, beside(l->pile[0], l->left, 0, 12 * (i < 3 ? (int)i + 1 : 4)), UMBER_FILL, rot_paint(colours[i]), 0);
+        rot_shelf_box spine = beside(l->pile[0], l->left, 0, 12 * (i < 3 ? (int)i + 1 : 4));
+        rot_turn(c, spine);
+        rot_put(c, spine, UMBER_FILL, rot_paint(colours[i]), 0);
     }
     rot_carry_newest(c);
     rot_draw_picture(c, 0, l->pile[0], 0, false);
     rot_carry_none(c);
+    rot_turn(c, l->badge);
     rot_put(c, l->badge, UMBER_FILL, rot_paint(ROT_COAL), 0);
     rot_label(c, l->badge, c->number, 27, 700, 0, UINT32_MAX);
     if (!l->rows) {

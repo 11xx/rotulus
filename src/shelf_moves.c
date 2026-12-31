@@ -126,6 +126,22 @@ static bool move_trail(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_
     return v->trailing;
 }
 
+/* A pile that passes the middle of the screen hangs at the other side, and every part of it glides there. */
+static bool move_sides(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_shelf_model *m, float ms) {
+    if (!v->sided || m->still || (!m->carried && !m->settings)) {
+        v->turn[0] = v->turn[1] = 0;
+    } else {
+        v->turn[0] = l->left != v->left ? 1 - v->turn[0] : v->turn[0];
+        v->turn[1] = l->top != v->top ? 1 - v->turn[1] : v->turn[1];
+    }
+    v->left = l->left;
+    v->top = l->top;
+    v->sided = true;
+    v->turning = shift(&v->turn[0], 0, .01f, ms, 55);
+    v->turning |= shift(&v->turn[1], 0, .01f, ms, 55);
+    return v->turning;
+}
+
 /* A place that was chosen is reached in a glide, and one that is dragged at once. */
 static bool move_home(rot_shelf_moves *v, const rot_shelf_layout *l, const rot_shelf_model *m, float ms) {
     if (!m->settings) {
@@ -177,6 +193,9 @@ static rot_shelf_box reach(const rot_shelf_moves *v, const rot_shelf_layout *l) 
         top += (int)fminf(0, last[1]);
         bottom += (int)fmaxf(0, last[1]);
     }
+    if (v->turning) { /* The widest part that changes sides is a pile of spines. */
+        pad += (int)(48 * l->size);
+    }
     left = left > pad ? left - pad : 0;
     top = top > pad ? top - pad : 0;
     right = right + pad < l->surface_width ? right + pad : l->surface_width;
@@ -197,6 +216,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
             move_bar(v, l, m, 0);
             move_home(v, l, m, 0);
             move_trail(v, l, m, 0);
+            move_sides(v, l, m, 0);
             l->travel = reach(v, l);
             return;
         }
@@ -217,6 +237,7 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
     moving |= move_bar(v, l, m, ms);
     moving |= move_home(v, l, m, ms);
     moving |= move_trail(v, l, m, ms);
+    moving |= move_sides(v, l, m, ms);
     v->last = moving ? now : 0;
     v->paced = stepped || !moving;
     v->next = moving ? now + (stepped ? STEP_MS : 16) : reading ? now + 33 : 0;
@@ -226,6 +247,13 @@ void rot_shelf_move(rot_shelf_moves *v, rot_shelf_layout *l, const rot_shelf_mod
 float rot_shelf_card_drift(const rot_shelf_moves *v, const rot_shelf_layout *l, size_t row) {
     float d = v->cards[row].rise - rise_of(l, l->cards[row]);
     return l->top ? d : -d;
+}
+
+float rot_shelf_turn(const rot_shelf_moves *v, const rot_shelf_layout *l, rot_shelf_box b, int axis) {
+    int middle = axis      ? l->top ? l->skin->middle : l->height - l->skin->middle
+                 : l->left ? l->skin->center
+                           : l->width - l->skin->center;
+    return (float)(axis ? 2 * (middle - b.y) - b.h : 2 * (middle - b.x) - b.w) * v->turn[axis];
 }
 
 float rot_shelf_bar_drift(const rot_shelf_moves *v, const rot_shelf_layout *l) {

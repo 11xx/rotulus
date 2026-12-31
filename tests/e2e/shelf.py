@@ -671,8 +671,10 @@ def check_carry(p):
     clear()
     snip(ELSEWHERE)
     until(pid, "no pile")
+    # The time of the Scroll button runs out meanwhile, which must not end the drag.
     pull(hold, (hold[0] - 170, hold[1] - 90), wait=0.2, pause=0.3)
-    time.sleep(0.3)
+    time.sleep(5.5)
+    assert place() == "bottom-right", "the pile was let go with the button still down"
     p.event(2, 273, 0)
     until(lambda: place() != "bottom-right", "the third place was not saved")
     after = until(folded, "the pile did not stay folded", 0.6)

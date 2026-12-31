@@ -9,6 +9,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint32_t rot_faded(const rot_canvas *c, uint32_t colour) {
@@ -66,6 +67,14 @@ void rot_carry_sheet(rot_canvas *c, size_t i) {
     if (v && v->trailing && i <= ROT_TRAIL) {
         c->shift_x = roundf(c->shift_x + v->trail[i - 1][0] * c->surface);
         c->shift_y = roundf(c->shift_y + v->trail[i - 1][1] * c->surface);
+    }
+}
+
+void rot_turn(rot_canvas *c, rot_shelf_box b) {
+    const rot_shelf_moves *v = c->m->moves;
+    if (v && v->turning) {
+        c->shift_x = roundf(c->shift_x + rot_shelf_turn(v, c->l, b, 0) * c->scale);
+        c->shift_y = roundf(c->shift_y + rot_shelf_turn(v, c->l, b, 1) * c->scale);
     }
 }
 
@@ -353,14 +362,11 @@ static rot_canvas canvas(const rot_shelf_view *v) {
                         .has_glass = ush_layer_has_glass(v->host)};
 }
 
-static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect *input, size_t count) {
-    ush_layer_surface *surface = v->target.surface;
+static umber_frame framed(const rot_canvas *c) {
     if (c->material.transmission > 0 && !umber_cpu_has_backdrop(c->cpu)) {
         umber_cpu_set_backdrop(c->cpu, &(umber_cpu_backdrop){0});
     }
-    ush_glass glass = {.materials = c->glass, .material_count = 2, .shapes = c->panes, .shape_count = c->pane_count};
-    ush_status shown = ush_layer_surface_set_glass(surface, c->pane_count ? &glass : NULL);
-    umber_frame frame = {.commands = c->commands,
+    return (umber_frame){.commands = c->commands,
                          .count = c->count,
                          .clips = c->clip,
                          .clip_count = 3,
@@ -368,6 +374,13 @@ static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect 
                          .material_count = 1,
                          .placements = &c->lens,
                          .placement_count = 1};
+}
+
+static bool commit(rot_shelf_view *v, const rot_canvas *c, const ush_layer_rect *input, size_t count) {
+    ush_layer_surface *surface = v->target.surface;
+    ush_glass glass = {.materials = c->glass, .material_count = 2, .shapes = c->panes, .shape_count = c->pane_count};
+    ush_status shown = ush_layer_surface_set_glass(surface, c->pane_count ? &glass : NULL);
+    umber_frame frame = framed(c);
     ush_layer_cpu_stats before, after;
     ush_layer_cpu_target_stats(c->target, &before);
     if (shown != USH_OK ||
@@ -403,19 +416,55 @@ bool rot_shelf_stale(const rot_shelf_view *v) {
     return !v->drawn || ush_layer_surface_is_dirty(v->target.surface) || v->has_glass != ush_layer_has_glass(v->host);
 }
 
-bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_images *images,
-                    rot_shelf_action hover, const rot_shelf_ground *ground) {
+static rot_canvas pile_canvas(const rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m,
+                              rot_shelf_images *images, const rot_shelf_ground *ground) {
     rot_canvas c = canvas(v);
     c.scale *= l->size;
     c.snap = l->size != 1;
     c.l = l;
     c.m = m;
     c.images = images;
-    c.hover = hover;
     c.ground = ground;
     rot_carry_none(&c);
     snprintf(c.number, sizeof c.number, "%zu", m->count);
     snprintf(c.title, sizeof c.title, "%s shot%s", c.number, m->count == 1 ? "" : "s");
+    return c;
+}
+
+void rot_shelf_warm(rot_shelf_view *v, const rot_shelf_model *m, rot_shelf_images *images,
+                    const rot_shelf_ground *ground) {
+    /* With all pictures that can follow a pile, in the place they have at rest. */
+    rot_shelf_moves moves = {.whole = 1, .land = 1, .trailing = true};
+    rot_shelf_model model = {.skin = m->skin,
+                             .items = m->items,
+                             .count = m->count,
+                             .selected = ROT_SHELF_NO_ROW,
+                             .size = m->size,
+                             .shown = m->shown,
+                             .colour_rgba = m->colour_rgba,
+                             .now = m->now,
+                             .moves = &moves};
+    rot_shelf_layout l;
+    rot_shelf_arrange(&l, &model, (int)v->output.logical_w, (int)v->output.logical_h, "0% 0%");
+    rot_canvas c = pile_canvas(v, &l, &model, images, ground);
+    l.skin->draw(&c);
+    umber_frame frame = framed(&c);
+    umber_cpu_target aside = {.width = (int)ceilf((float)l.surface_width * c.surface),
+                              .height = (int)ceilf((float)l.surface_height * c.surface),
+                              .format = UMBER_CPU_FORMAT_ARGB8888};
+    aside.stride = (size_t)aside.width * 4;
+    aside.pixels = calloc((size_t)aside.height, aside.stride);
+    if (aside.pixels) {
+        umber_cpu_draw_target(c.cpu, &frame, &aside);
+    }
+    free(aside.pixels);
+    ush_layer_cpu_target_draw(v->target.cpu, &(umber_frame){0});
+}
+
+bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shelf_model *m, rot_shelf_images *images,
+                    rot_shelf_action hover, const rot_shelf_ground *ground) {
+    rot_canvas c = pile_canvas(v, l, m, images, ground);
+    c.hover = hover;
     snprintf(c.hint, sizeof c.hint, m->count == 1 ? "Drag to take this picture" : "Drag the pile to take all %s",
              c.number);
     if (!m->alone || l->skin->card.glass) {
@@ -427,6 +476,7 @@ bool rot_shelf_draw(rot_shelf_view *v, const rot_shelf_layout *l, const rot_shel
         c.has_glass = false;
         c.colour = m->shown->overlay_color_rgba >> 8;
         rot_carry_none(&c);
+        rot_turn(&c, l->stop);
         l->skin->button(&c, l->stop, m->stopping ? ROT_SHELF_NONE : ROT_SHELF_STOP, m->stop);
         c.has_glass = glass;
     }

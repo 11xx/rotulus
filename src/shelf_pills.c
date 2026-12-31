@@ -54,10 +54,12 @@ static void draw(rot_canvas *c) {
     for (size_t i = rot_sheets(c, 3); i-- > 0;) {
         size_t at = i < 2 ? i : 2;
         rot_carry_sheet(c, i);
+        rot_turn(c, l->pile[at]);
         rot_shadow(c, l->pile[at], 8, 3, 10, 0x79000000U);
         rot_draw_card(c, i, l->pile[at], (rot_card){.radius = 8, .degrees = angles[at], .place = ROT_CARD_PILE});
     }
     rot_carry_none(c);
+    rot_turn(c, l->badge);
     rot_put(c, l->badge, UMBER_FILL, blue, 16);
     label(c, l->badge, c->number, 15, 700);
     if (!l->rows) {

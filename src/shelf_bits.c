@@ -82,6 +82,7 @@ static void draw(rot_canvas *c) {
     for (size_t i = rot_sheets(c, 3); i-- > 1;) {
         rot_shelf_box sheet = l->pile[i < 2 ? i : 2];
         rot_carry_sheet(c, i);
+        rot_turn(c, sheet);
         rot_put(c, sheet, UMBER_FILL, white, 0);
         rot_put(c, sheet, UMBER_BORDER, black, 0)->p[0] = 2 * c->scale;
         if (c->m->moves && c->m->moves->trailing) {
@@ -89,6 +90,7 @@ static void draw(rot_canvas *c) {
         }
     }
     rot_carry_none(c);
+    rot_turn(c, w);
     plate(c, w, 2);
     stripes(c, w);
     int tw = c->m->count >= 100 ? 94 : c->m->count >= 10 ? 76 : 64;

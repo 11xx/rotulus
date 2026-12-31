@@ -193,6 +193,28 @@ void rot_shelf_images_forget(rot_shelf_images *images) {
     }
 }
 
+void rot_shelf_images_swap(rot_shelf_images *images, rot_shelf_known *known) {
+    umber_cpu *cpu = known->cpu;
+    known->cpu = images->cpu;
+    images->cpu = cpu;
+    for (size_t i = 0; i < ROT_SHELF_SLOTS; i++) {
+        rot_shelf_thumb *slot = &images->slots[i];
+        rot_shelf_thumb was = *slot;
+        const uint8_t *pixels = known->slots[i].pixels;
+        slot->ref = known->slots[i].ref;
+        memcpy(slot->copies, known->slots[i].copies, sizeof slot->copies);
+        known->slots[i].pixels = was.image.rgba;
+        known->slots[i].ref = was.ref;
+        memcpy(known->slots[i].copies, was.copies, sizeof was.copies);
+        if (pixels != was.image.rgba) { /* Another picture has taken the place meanwhile. */
+            drop(images, &slot->ref);
+            for (size_t at = 0; at < 3; at++) {
+                drop(images, &slot->copies[at].ref);
+            }
+        }
+    }
+}
+
 uint32_t *rot_shelf_icon(const rot_shelf_images *images, const char *id, uint32_t scale, ush_layer_drag_icon *icon) {
     for (size_t i = 0; i < sizeof images->slots / sizeof *images->slots; i++) {
         const rot_shelf_thumb *slot = &images->slots[i];

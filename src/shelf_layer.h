@@ -25,6 +25,9 @@ typedef struct rot_shelf_view {
 
 bool rot_shelf_layer_open(rot_shelf_layer *layer);
 void rot_shelf_layer_close(rot_shelf_layer *layer);
+/* The first part of opening, which does not wait for the compositor. Once it has answered, dress the view. */
+bool rot_shelf_view_begin(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
+                          ush_layer_rect bounds, const char *name);
 bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
                          ush_layer_rect bounds, const char *name);
 /* Give an open view the fonts of the layer's look. Its images have to be uploaded again. */

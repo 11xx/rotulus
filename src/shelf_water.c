@@ -171,11 +171,14 @@ static void draw(rot_canvas *c) {
     rot_carry_none(c);
     for (size_t i = rot_sheets(c, 3); i-- > 0;) {
         int at = i < 2 ? (int)i : 2;
+        rot_shelf_box b = rot_place(l, 27 + 5 * at, 24 + 7 * at, 150, 100);
         rot_carry_sheet(c, i);
-        slab(c, i, rot_place(l, 27 + 5 * at, 24 + 7 * at, 150, 100), false, true);
+        rot_turn(c, b);
+        slab(c, i, b, false, true);
     }
     rot_carry_none(c);
     rot_shelf_box n = l->badge;
+    rot_turn(c, n);
     rot_shadow(c, rot_expand(n, -3), 22, 4, 8, 0x80000000U);
     /* The count rests on the pile and bends the picture beneath it. */
     c->lens = umber_default_placement(0);

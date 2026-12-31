@@ -105,15 +105,18 @@ static void draw(rot_canvas *c) {
     for (size_t i = rot_sheets(c, 1); i-- > 1;) {
         rot_shelf_box b = rot_area(s.x + 13, l->top ? 55 : l->height - 135, s.w - 26, 80);
         rot_carry_sheet(c, i);
+        rot_turn(c, b);
         slip(c, rot_expand(b, 5));
         rot_draw_picture(c, i, b, 0, false);
     }
     rot_carry_none(c);
+    rot_turn(c, s);
     rot_shadow(c, s, 0, 4, 16, 0x69000000U);
     if (l->rows) {
         actions(c);
     }
     rot_carry_none(c);
+    rot_turn(c, s);
     rot_gradient(c, s, 0, edge, vellum)->p[0] = 0;
     rot_gradient(c, rot_area(s.x + 60, s.y, s.w - 60, s.h), 0, vellum & 0xffffffU, edge)->p[0] = 0;
     for (int i = 0; i < 2; i++) {
@@ -127,6 +130,9 @@ static void draw(rot_canvas *c) {
             rot_carry(c, 0, 0, c->m->moves ? c->m->moves->land : 1);
         }
         rot_shelf_box b = l->rows ? l->cards[i] : rot_area(s.x + 13, l->top ? 55 : l->height - 135, s.w - 26, 80);
+        if (!l->rows) {
+            rot_turn(c, b);
+        }
         bool on = l->rows && l->first + i == l->selected;
         rot_put(c, rot_expand(b, 3), UMBER_FILL, 0xfff0faffU, 0);
         rot_draw_picture(c, l->rows ? l->first + i : 0, b, 0, false);
@@ -159,9 +165,12 @@ static void draw(rot_canvas *c) {
     }
     rot_shelf_box far = l->pile[2];
     far.y += l->top ? -hidden : hidden;
-    rod(c, far);
-    rod(c, l->pile[0]);
-    seal(c, l->badge);
+    const rot_shelf_box parts[] = {far, l->pile[0], l->badge};
+    for (int i = 0; i < 3; i++) {
+        rot_carry_none(c);
+        rot_turn(c, parts[i]);
+        (i < 2 ? rod : seal)(c, parts[i]);
+    }
 }
 
 static void caption(rot_canvas *c, float progress) {

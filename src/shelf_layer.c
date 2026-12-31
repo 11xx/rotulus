@@ -79,8 +79,8 @@ bool rot_shelf_layer_focus(rot_shelf_layer *layer, char *name, size_t cap) {
     return n > 0 && (size_t)n < cap;
 }
 
-bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
-                         ush_layer_rect bounds, const char *name) {
+bool rot_shelf_view_begin(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
+                          ush_layer_rect bounds, const char *name) {
     ush_layer_surface_config config = {
         .namespace_name = name,
         .output_name = output->name,
@@ -98,11 +98,13 @@ bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush
     view->output = *output;
     view->left = bounds.x;
     view->top = bounds.y;
-    if (ush_layer_surface_open(layer->host, &config, &view->target.surface) != USH_OK ||
-        ush_layer_roundtrip(layer->host) != USH_OK || !ush_layer_surface_is_configured(view->target.surface)) {
-        return false;
-    }
-    return rot_shelf_view_dress(layer, view);
+    return ush_layer_surface_open(layer->host, &config, &view->target.surface) == USH_OK;
+}
+
+bool rot_shelf_view_open(rot_shelf_layer *layer, rot_shelf_view *view, const ush_layer_output_info *output,
+                         ush_layer_rect bounds, const char *name) {
+    return rot_shelf_view_begin(layer, view, output, bounds, name) && ush_layer_roundtrip(layer->host) == USH_OK &&
+           ush_layer_surface_is_configured(view->target.surface) && rot_shelf_view_dress(layer, view);
 }
 
 bool rot_shelf_view_dress(rot_shelf_layer *layer, rot_shelf_view *view) {

@@ -26,6 +26,7 @@
 #include "shelf_draw.h"
 #include "shelf_settings.h"
 #include "shelf_skin.h"
+#include "shelf_stage.h"
 #include "shelf_text.h"
 
 /* How long a closed pile keeps the buffers it opens with. After that it holds nothing and never wakes. */
@@ -82,7 +83,7 @@ typedef struct shelf {
     bool lifted; /* The right button is down on the pile and has not moved yet. */
     rot_shelf_box placed; /* the surface on its output */
     int64_t gliding; /* Until then it may still be on the way there. */
-    rot_shelf_view held; /* Where the drag began, which gets the pointer until it ends, once the pile is elsewhere. */
+    rot_shelf_stages stages; /* the other outputs, while the pile may go there */
     char stand[64]; /* the output the pile was carried to, or empty */
     bool put_down; /* The button that carries the pile is up. */
     bool behind; /* The pointer has moved since the pile followed it. */
@@ -303,7 +304,7 @@ static bool arrange(shelf *s) {
     s->model.shown = &s->cfg;
     s->model.programs = s->settings.programs = s->programs;
     s->model.settings = s->settings.open ? &s->settings : NULL;
-    s->model.carried = s->settings.carried || s->moves.trailing ? &s->settings : NULL;
+    s->model.carried = s->settings.carried || s->moves.trailing || s->moves.turning ? &s->settings : NULL;
     s->model.desk_x = output.logical_x;
     s->model.desk_y = output.logical_y;
     s->model.alone = s->settings.alone = s->alone;
@@ -368,7 +369,8 @@ static void leave(shelf *s) {
     s->done = !is_reading(s) && !s->model.stop;
     s->alone = s->unseen = !s->done;
     s->settings.open = s->settings.carried = s->text.survey = s->model.expanded = false;
-    rot_shelf_view_close(&s->held);
+    s->lifted = false;
+    rot_shelf_stages_close(&s->stages);
     s->model.selected = ROT_SHELF_NO_ROW;
     s->collapse = 0;
     s->moves = (rot_shelf_moves){0};
@@ -581,8 +583,22 @@ static void keep_quiet(bool on) {
                           &len));
 }
 
-/* The pile goes to the output under the pointer. A compositor sends the rest of a drag to the surface where it began,
- * so that one stays, with nothing on it. */
+/* The pile may be carried from here on. */
+static void prepare(shelf *s) {
+    if (!s->quiet) {
+        keep_quiet(true);
+    }
+    s->quiet = INT64_MAX;
+    rot_shelf_stages_open(&s->stages, &s->layer, &s->pile);
+}
+
+/* It is not carried any more, or was not at all. */
+static void dismiss(shelf *s) {
+    rot_shelf_stages_close(&s->stages);
+    s->quiet = rot_shelf_now() + 2 * ROT_REST_MS;
+}
+
+/* The pile goes to the output under the pointer. */
 static void cross_over(shelf *s) {
     ush_layer_output_info from = s->pile.output, to = {0};
     int x = from.logical_x + s->pointer_x, y = from.logical_y + s->pointer_y;
@@ -594,20 +610,12 @@ static void cross_over(shelf *s) {
     if (!found || !strcmp(from.name, to.name)) {
         return;
     }
-    if (s->held.target.surface) {
-        rot_shelf_view_close(&s->pile);
-    } else {
-        s->held = s->pile;
-        /* It would lose the pointer without a place that takes it. */
-        ush_layer_surface_set_input_region(s->held.target.surface, USH_LAYER_INPUT_FULL, NULL, 0);
-        ush_layer_surface_set_glass(s->held.target.surface, NULL);
-        ush_layer_cpu_target_draw(s->held.target.cpu, &(umber_frame){0});
+    if (!rot_shelf_stages_enter(&s->stages, &s->layer, &s->pile, &s->images, &to)) {
+        return;
     }
-    s->pile = (rot_shelf_view){.output = to};
     memcpy(s->stand, to.name, sizeof s->stand);
     s->pointer_x = x - to.logical_x;
     s->pointer_y = y - to.logical_y;
-    rot_shelf_images_forget(&s->images);
     rot_ground_reset(&s->ground);
     if (s->model.expanded && !s->settings.open) {
         s->moves.folding = false;
@@ -626,10 +634,9 @@ static void carry(shelf *s, bool pressed) {
     rot_settings_place(&s->cfg, ROT_SET_PLACE, spot);
     if (!pressed) {
         st->carried = false;
-        rot_shelf_view_close(&s->held);
+        dismiss(s);
         s->pressed = ROT_SHELF_NONE;
         s->rest = rot_shelf_now() + ROT_REST_MS;
-        s->quiet = s->rest + ROT_REST_MS;
         rot_settings_change(st, ROT_SET_PLACE);
         ush_layer_set_cursor_shape(s->layer.host, s->serial, USH_LAYER_CURSOR_GRAB);
     }
@@ -644,8 +651,8 @@ static void pick_up(shelf *s, uint32_t button) {
     st->half[0] = (float)l->skin->center * l->size;
     st->half[1] = (float)l->skin->middle * l->size;
     s->grip = button;
-    s->quiet = INT64_MAX;
-    keep_quiet(true);
+    prepare(s);
+    s->stages.grabbed = s->pile.target.surface;
     s->lifted = false;
     s->grip_x = (float)(l->screen_x + l->corner_x - s->hold_x) + (l->left ? st->half[0] : -st->half[0]);
     s->grip_y = (float)(l->screen_y + l->corner_y - s->hold_y) + (l->top ? st->half[1] : -st->half[1]);
@@ -752,9 +759,10 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
         }
         return;
     }
-    if (s->held.target.surface) {
-        if (ev->surface == s->held.target.surface && s->settings.carried) {
-            follow(s, &s->held, ev);
+    const rot_shelf_view *held = rot_shelf_stages_held(&s->stages);
+    if (held) {
+        if (ev->surface == held->target.surface && s->settings.carried) {
+            follow(s, held, ev);
         }
         return;
     }
@@ -842,6 +850,9 @@ static void pointer(void *data, const ush_layer_pointer_event *ev) {
     if (ev->kind == USH_LAYER_POINTER_BUTTON && ev->button == BTN_RIGHT && ev->pressed && !s->pressed) {
         s->lifted = !s->alone && !s->model.stop;
         press(s);
+        if (s->lifted) {
+            prepare(s);
+        }
     }
     if (s->lifted) {
         if (pulled(s)) {
@@ -921,6 +932,17 @@ static bool button_ready(shelf *s) {
     return true;
 }
 
+/* Hyprland lets go of the pile when another surface is cleared in the drag. A button whose time is over has faded, and
+ * only a capture cannot wait for the rest. */
+static bool waits(const shelf *s) {
+    const rot_shelf_view *v = &s->button.view;
+    rot_rect area = {.x = v->output.logical_x + v->left,
+                     .y = v->output.logical_y + v->top,
+                     .width = (uint32_t)rot_button_alone.width,
+                     .height = (uint32_t)rot_button_alone.height};
+    return s->settings.carried && v->drawn && !s->button.expires && !rot_shelf_covered(&s->bus, area);
+}
+
 static bool render(shelf *s) {
     rot_shelf_view *v = &s->pile;
     /* A drag can outlive the last picture. */
@@ -950,7 +972,8 @@ static bool render(shelf *s) {
     }
     bool button = rot_shelf_button_show(&s->button, &s->layer, &s->bus, s->cfg.scroll_button);
     /* The button is there for a few seconds or to end a scroll, so it lies over the pile where the two meet. */
-    if (button && !covered && s->button.view.order < v->order && rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
+    if (button && !covered && !s->settings.carried && s->button.view.order < v->order &&
+        rot_shelf_obstructs(v, &s->layout, &s->button.view)) {
         rot_shelf_view_close(&s->button.view);
         button = rot_shelf_button_show(&s->button, &s->layer, &s->bus, s->cfg.scroll_button);
     }
@@ -964,7 +987,7 @@ static bool render(shelf *s) {
     if (covered) {
         clear[n++] = v;
     }
-    if (!button && s->button.view.target.surface) {
+    if (!button && s->button.view.target.surface && !waits(s)) {
         clear[n++] = &s->button.view;
     }
     bool ok = rot_shelf_clear(&s->layer, clear, n, &s->bus);
@@ -1034,6 +1057,9 @@ static int timeout_ms(const shelf *s) {
     }
     if (s->release) {
         ms = deadline(ms, s->release - rot_shelf_now());
+    }
+    if (s->stages.due) {
+        ms = 0;
     }
     if (s->bus.refresh) {
         ms = s->early ? ms : 0;
@@ -1207,9 +1233,12 @@ static int loop(shelf *s) {
                 malloc_trim(0);
             }
         }
-        if (s->model.carried && !s->settings.carried && !s->moves.trailing) { /* All have arrived. */
+        if (s->model.carried && !s->settings.carried && !s->moves.trailing && !s->moves.turning) { /* All are there. */
             s->model.carried = NULL;
             s->dirty = true;
+        }
+        if (s->quiet == INT64_MAX && !s->lifted && !s->settings.carried) {
+            dismiss(s);
         }
         if (s->quiet && !s->model.carried && rot_shelf_now() >= s->quiet) {
             s->quiet = 0;
@@ -1255,6 +1284,7 @@ static int loop(shelf *s) {
         if (!render(s)) {
             return 2;
         }
+        rot_shelf_stages_step(&s->stages, &s->layer, &s->model, &s->images, &s->ground);
         if (s->shown_fd >= 0 && s->pile.drawn) {
             (void)!write(s->shown_fd, "", 1);
             close(s->shown_fd);
@@ -1347,7 +1377,7 @@ static int serve(const rot_cli_opts *opts, const rot_config *cfg, const char *id
     rot_shelf_images_close(&s.images);
     free_items(&s);
     rot_shelf_view_close(&s.pile);
-    rot_shelf_view_close(&s.held);
+    rot_shelf_stages_close(&s.stages);
     if (s.quiet) {
         keep_quiet(false);
     }

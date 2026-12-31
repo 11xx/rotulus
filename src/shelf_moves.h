@@ -27,6 +27,8 @@ typedef struct rot_shelf_moves {
     float trail[ROT_TRAIL][2]; /* how far each picture is behind the pile, in surface pixels, the nearest first */
     int trail_x, trail_y; /* where the pile was then, across all outputs */
     bool carried, trailing; /* those are known, and not all have arrived */
+    float turn[2]; /* across and down, how much of a change of sides is to come: from 1, all mirrored, to 0 */
+    bool left, top, sided, turning; /* the sides the pile hangs at, once they are known, and that it changes them */
     float near; /* the control of the card under the pointer */
     float glow[ROT_SHELF_LAST_PROGRAM + 1]; /* how much each action is lit */
     size_t rows;
@@ -41,6 +43,8 @@ typedef struct rot_shelf_moves {
 void rot_shelf_move(rot_shelf_moves *moves, rot_shelf_layout *layout, const rot_shelf_model *model, int64_t now);
 /* How far picture ROW is above its place, down being positive. */
 float rot_shelf_card_drift(const rot_shelf_moves *moves, const rot_shelf_layout *layout, size_t row);
+/* How far B, a part of the pile, is from its place across (0) or down (1) while the pile changes sides. */
+float rot_shelf_turn(const rot_shelf_moves *moves, const rot_shelf_layout *layout, rot_shelf_box b, int axis);
 float rot_shelf_bar_drift(const rot_shelf_moves *moves, const rot_shelf_layout *layout);
 
 #endif

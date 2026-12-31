@@ -7,6 +7,9 @@
 
 bool rot_shelf_draw(rot_shelf_view *view, const rot_shelf_layout *layout, const rot_shelf_model *model,
                     rot_shelf_images *images, rot_shelf_action hover, const rot_shelf_ground *ground);
+/* Does the work on a folded pile that only the first frame of a view needs, and leaves the view empty. */
+void rot_shelf_warm(rot_shelf_view *view, const rot_shelf_model *model, rot_shelf_images *images,
+                    const rot_shelf_ground *ground);
 /* Milliseconds to wait at most before another frame, because the compositor has not used the last one yet. A screen
  * that is off never answers. */
 int rot_shelf_wait(const rot_shelf_view *view);

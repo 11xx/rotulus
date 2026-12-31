@@ -1582,6 +1582,53 @@ static void moving(const rot_skin *skin) {
     }
 }
 
+/* A pile that passes the middle of the screen begins as it was, and every part glides to the other side from there. */
+static void sides(const rot_skin *skin) {
+    rot_item items[3] = {0};
+    rot_config cfg = rot_config_default();
+    rot_shelf_settings st = {.carried = true};
+    rot_shelf_model m = {.skin = skin, .items = items, .count = 3, .selected = ROT_SHELF_NO_ROW, .carried = &st};
+    m.shown = &cfg;
+    for (int i = 0; i < 3; i++) {
+        snprintf(items[i].id, sizeof items[i].id, "%d", i);
+    }
+    rot_shelf_moves v = {.whole = 1, .land = 1, .newest = "0"};
+    rot_shelf_layout l, was;
+    int64_t now = 1000;
+    rot_shelf_arrange(&was, &m, 1280, 720, "51% 51%");
+    assert(!was.left && !was.top);
+    rot_shelf_move(&v, &was, &m, now);
+    assert(!v.turning);
+    rot_shelf_arrange(&l, &m, 1280, 720, "49% 49%");
+    assert(l.left && l.top);
+    rot_shelf_move(&v, &l, &m, now + 1);
+    assert(v.turning && v.turn[0] > .9f && v.turn[1] > .9f && v.next);
+    v.turn[0] = v.turn[1] = 1;
+    const rot_shelf_box here[] = {l.pile[0], l.pile[1], l.pile[2], l.badge};
+    const rot_shelf_box there[] = {was.pile[0], was.pile[1], was.pile[2], was.badge};
+    /* Both count from their own corner, so the middle of the pile is what they have in common. */
+    int across = 2 * skin->center - l.width, down = 2 * skin->middle - l.height;
+    for (int i = 0; i < 4; i++) {
+        assert(!here[i].w || (here[i].x + (int)rot_shelf_turn(&v, &l, here[i], 0) == there[i].x + across &&
+                              here[i].y + (int)rot_shelf_turn(&v, &l, here[i], 1) == there[i].y + down));
+    }
+    /* Half way back, it turns around where it is. */
+    v.turn[0] = .75f;
+    rot_shelf_arrange(&l, &m, 1280, 720, "51% 49%");
+    rot_shelf_move(&v, &l, &m, now + 1);
+    assert(v.turn[0] <= .25f && v.turn[0] > .2f && v.turn[1] > .9f);
+    int64_t began = now;
+    while (v.next) {
+        now = v.next;
+        rot_shelf_move(&v, &l, &m, now);
+    }
+    assert(!v.turning && v.turn[0] <= 0 && v.turn[1] <= 0 && now - began < 600);
+    m.still = true;
+    rot_shelf_arrange(&l, &m, 1280, 720, "49% 51%");
+    rot_shelf_move(&v, &l, &m, now + 16);
+    assert(!v.turning && !v.next);
+}
+
 /* The pictures follow a pile that is carried, each behind the one before it, also from one output to the next. */
 static void trailing(const rot_skin *skin) {
     rot_item items[3] = {0};
@@ -1628,6 +1675,7 @@ int main(void) {
     for (size_t i = 0; rot_skin_at(i); i++) {
         moving(rot_skin_at(i));
         trailing(rot_skin_at(i));
+        sides(rot_skin_at(i));
     }
     folding();
     hint_clock();
